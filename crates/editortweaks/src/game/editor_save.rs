@@ -1,0 +1,193 @@
+//! Saving the open vehicle as Ctrl+S does: the editor input's reflected
+//! `FBrActionResult UBaseEditorInputComponent::Action_SaveItem(const FBrActionParams& Params)`
+//! (BRMK 0x223950), called through `ProcessEvent` with the mode `Real`. Found 2026-12-06 in BRMK
+//! 1.11.6, see `docs/re/brv-save-import.md`.
+//!
+//! - A vehicle saved before is written in place, synchronously (`Vehicle.brv` in its folder is
+//!   complete when the call returns); with no unsaved changes nothing happens (the file is
+//!   already the vehicle).
+//! - A vehicle never saved (no local id, or the autosave's) opens the game's Save dialog, asking
+//!   for a name: nothing is written until the player confirms there.
+//!
+//! The result struct holds texts, which the call fills: they're released afterwards. It also holds
+//! an icon (`IconTextureOverride`, a soft object pointer in game 1.11.8; BRMK's notes didn't say its
+//! kind, and the first build refused it): zeroed it's a null pointer, and a path the call may put
+//! there is freed afterwards. It's checked to hold nothing else that needs freeing, and the
+//! parameters nothing that needs making.
+
+use brickrust::ue::coreuobject::UObjectBase;
+use brickrust::ue::uclass::UStruct;
+
+use crate::game::reflection::{self, Function, Parameters};
+use crate::game::slider_text::FString;
+use crate::game::text::Text;
+
+/// Kinds of fields that zeroed memory makes valid and that need no freeing: plain values, and
+/// object pointers (null), strong or weak.
+const PLAIN_FIELDS: &[&str] = &[
+    "EnumProperty",
+    "ByteProperty",
+    "BoolProperty",
+    "FloatProperty",
+    "IntProperty",
+    "ObjectProperty",
+    "WeakObjectProperty",
+];
+
+/// UE 4.27's `TSoftObjectPtr`: `FWeakObjectPtr` (8 bytes), `int32 TagAtLastTest` (and padding),
+/// then the `FSoftObjectPath`: `FName AssetPathName` (8) and `FString SubPathString`, the only
+/// part needing freeing. Zeroed, it's a null pointer with an empty path.
+const SOFT_POINTER_SIZE: i32 = 40;
+const SOFT_POINTER_STRING: usize = 24;
+
+pub struct SaveAction {
+    function: Function,
+    /// Offsets of the `Params` parameter and of its `Mode`, and `EBrActionMode::Real`.
+    params: usize,
+    mode: usize,
+    real: u8,
+    /// Offset of the return value, of its `State`, and `EBrActionState::Enabled`.
+    result: usize,
+    state: usize,
+    enabled: u8,
+    /// Offsets of the result's texts, within it.
+    texts: Vec<usize>,
+    /// Offsets of the strings of the result's soft object pointers, within it.
+    strings: Vec<usize>,
+    /// Offset of the editor's (`ABrickEditor`'s) `InputComponent`.
+    input: usize,
+}
+
+// SAFETY: reflection records living as long as the game; only used on the game thread.
+unsafe impl Send for SaveAction {}
+unsafe impl Sync for SaveAction {}
+
+impl SaveAction {
+    /// After engine init.
+    pub fn find() -> Result<Self, String> {
+        let class = |name| reflection::find_class(name).ok_or(format!("class {name} not found"));
+        let function = Function::find(class("BaseEditorInputComponent")?, "Action_SaveItem")?;
+        let script_struct = |name| {
+            reflection::find_object(name, "ScriptStruct")
+                .map(|found| found.cast_const().cast::<UStruct>())
+                .ok_or(format!("struct {name} not found"))
+        };
+        let params_struct = script_struct("BrActionParams")?;
+        let result_struct = script_struct("BrActionResult")?;
+        // SAFETY: live reflected structs.
+        let size = |ustruct| unsafe { reflection::struct_size(ustruct) } as i32;
+        let params = function.parameter("Params", "StructProperty", size(params_struct))?;
+        let result = function.parameter("ReturnValue", "StructProperty", size(result_struct))?;
+        let byte = |enumeration, entry| {
+            reflection::enum_value(enumeration, entry)?
+                .try_into()
+                .map_err(|_| format!("{entry}: unexpected value"))
+        };
+        // SAFETY: live reflected structs.
+        let (texts, strings) = unsafe {
+            check_plain(params_struct, &[])?;
+            check_plain(result_struct, &["TextProperty", "SoftObjectProperty"])?;
+            let offsets = |kind| -> Vec<usize> {
+                reflection::properties(result_struct)
+                    .filter(|&field| reflection::is_kind(field, kind))
+                    .map(|field| (*field).offset_internal as usize)
+                    .collect()
+            };
+            for field in reflection::properties(result_struct) {
+                if reflection::is_kind(field, "SoftObjectProperty")
+                    && (*field).element_size != SOFT_POINTER_SIZE
+                {
+                    return Err(format!(
+                        "BrActionResult: a soft object pointer of {} bytes",
+                        (*field).element_size
+                    ));
+                }
+            }
+            let strings = offsets("SoftObjectProperty")
+                .into_iter()
+                .map(|offset| offset + SOFT_POINTER_STRING)
+                .collect();
+            (offsets("TextProperty"), strings)
+        };
+        Ok(Self {
+            params,
+            mode: reflection::struct_field_offset(params_struct, "Mode", "EnumProperty", 1)?,
+            real: byte("EBrActionMode", "EBrActionMode::Real")?,
+            result,
+            state: reflection::struct_field_offset(result_struct, "State", "EnumProperty", 1)?,
+            enabled: byte("EBrActionState", "EBrActionState::Enabled")?,
+            texts,
+            strings,
+            input: reflection::field_offset(
+                class("BrickEditor")?,
+                "InputComponent",
+                "ObjectProperty",
+                8,
+            )?,
+            function,
+        })
+    }
+
+    /// Saves the vehicle open in `editor` as Ctrl+S does. Whether the game's Save ran (it doesn't
+    /// with no unsaved changes, or outside of the editor's normal mode).
+    ///
+    /// # Safety
+    /// `editor` must be the live editor. Game thread only.
+    pub unsafe fn save(&self, editor: *mut UObjectBase) -> Result<bool, String> {
+        // SAFETY: per the contract; the field is an object pointer of editors.
+        let input = unsafe {
+            editor
+                .cast::<u8>()
+                .add(self.input)
+                .cast::<*mut UObjectBase>()
+                .read()
+        };
+        if input.is_null() {
+            return Err("the editor has no input component".into());
+        }
+        let mut parameters = Parameters::new();
+        // SAFETY: the parameters checked in `find`: zeroed, they're valid but for the mode set
+        // here; the call fills the result's texts, released after (ProcessEvent destroys nothing).
+        unsafe {
+            reflection::put(&mut parameters, self.params + self.mode, self.real);
+            self.function.call(input, &mut parameters);
+            for &text in &self.texts {
+                reflection::take::<Text>(&parameters, self.result + text).release();
+            }
+            for &string in &self.strings {
+                reflection::take::<FString>(&parameters, self.result + string).free();
+            }
+            Ok(reflection::take::<u8>(&parameters, self.result + self.state) == self.enabled)
+        }
+    }
+}
+
+/// Checks that `ustruct` holds only fields of [`PLAIN_FIELDS`] or `also`.
+///
+/// # Safety
+/// `ustruct` must be a live reflected struct.
+unsafe fn check_plain(ustruct: *const UStruct, also: &[&'static str]) -> Result<(), String> {
+    // SAFETY: per the contract.
+    unsafe {
+        for field in reflection::properties(ustruct) {
+            let plain = PLAIN_FIELDS
+                .iter()
+                .chain(also)
+                .any(|&kind| reflection::is_kind(field, kind));
+            if !plain {
+                let class = (*field).field.class_private;
+                let kind = if class.is_null() {
+                    "?".to_owned()
+                } else {
+                    reflection::name_text(&(*class).name)
+                };
+                return Err(format!(
+                    "{} has a field of another kind now: {} ({kind})",
+                    reflection::name_text(reflection::struct_name(ustruct)),
+                    reflection::name_text(&(*field).field.name_private),
+                ));
+            }
+        }
+    }
+    Ok(())
+}

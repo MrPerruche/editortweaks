@@ -40,6 +40,11 @@ struct Geometry {
     geometry: usize,
     local: usize,
     pixel: usize,
+    /// `USlateBlueprintLibrary::GetLocalSize(const FGeometry& Geometry)`: a widget's size in its
+    /// own units, and its parameters' offsets.
+    local_size: Function,
+    size_geometry: usize,
+    size_result: usize,
 }
 
 /// Makes and places borders over the editor's 3D view (after engine init).
@@ -97,6 +102,11 @@ impl PanelSpace {
     pub fn units(&self, pixel: [f32; 2]) -> [f32; 2] {
         [0, 1].map(|axis| (pixel[axis] - self.origin[axis]) / self.scale[axis])
     }
+
+    /// `units` (the panel's) in viewport pixels.
+    pub fn pixel(&self, units: [f32; 2]) -> [f32; 2] {
+        [0, 1].map(|axis| self.origin[axis] + units[axis] * self.scale[axis])
+    }
 }
 
 pub fn find() -> Result<ViewCanvas, String> {
@@ -112,6 +122,7 @@ pub fn find() -> Result<ViewCanvas, String> {
     let add_child = Function::find(canvas, "AddChildToCanvas")?;
     let get = Function::find(widget, "GetCachedGeometry")?;
     let to_viewport = Function::find(class("SlateBlueprintLibrary")?, "LocalToViewport")?;
+    let local_size = Function::find(class("SlateBlueprintLibrary")?, "GetLocalSize")?;
     let geometry_struct =
         reflection::find_object("Geometry", "ScriptStruct").ok_or("struct Geometry not found")?;
     // SAFETY: a live struct found through reflection.
@@ -158,6 +169,9 @@ pub fn find() -> Result<ViewCanvas, String> {
                 "SlateBlueprintLibrary",
             )
             .ok_or("SlateBlueprintLibrary's default object not found")?,
+            size_geometry: local_size.parameter("Geometry", "StructProperty", size_i32)?,
+            size_result: local_size.parameter("ReturnValue", "StructProperty", 8)?,
+            local_size,
             get,
             to_viewport,
         },
@@ -373,6 +387,29 @@ impl ViewCanvas {
         if let Some(widget) = border.widget.get() {
             // SAFETY: per the contract; the widget is live (`WeakObject::get`).
             unsafe { self.hide_widget(widget) };
+        }
+    }
+
+    /// `widget`'s size in its own units, as it was last laid out; `None` before it was.
+    ///
+    /// # Safety
+    /// `widget` must be a live widget. Game thread only.
+    pub unsafe fn local_size(&self, widget: *mut UObjectBase) -> Option<[f32; 2]> {
+        let geometry = &self.geometry;
+        // SAFETY: per the contract; the geometry is copied as plain data (no pointers) from one
+        // call's result to the other's parameter, at their reflected offsets.
+        unsafe {
+            let mut got = Parameters::new();
+            geometry.get.call(widget, &mut got);
+            let mut asked = Parameters::new();
+            core::ptr::copy_nonoverlapping(
+                got.as_mut_ptr().cast_const().add(geometry.result),
+                asked.as_mut_ptr().add(geometry.size_geometry),
+                geometry.size,
+            );
+            geometry.local_size.call(geometry.library, &mut asked);
+            let size: [f32; 2] = take(&asked, geometry.size_result);
+            (size[0] > 0.0 && size[1] > 0.0).then_some(size)
         }
     }
 

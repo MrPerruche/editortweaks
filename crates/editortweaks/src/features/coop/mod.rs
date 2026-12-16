@@ -91,6 +91,7 @@ use crate::framework::timings;
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::brick_groups::{self, BrickGroups};
 use crate::game::chat::{self, Chat, Tone};
+use crate::game::editor_file::EditorFile;
 use crate::game::editor_mode::{self, EditorModes, Selector};
 use crate::game::editor_object::SpawnTransforms;
 use crate::game::editor_view::{self, Bricks};
@@ -140,6 +141,8 @@ pub static SETTINGS: [Section; 1] = [Section {
         Setting::Count(&MAX_PLAYERS),
         Setting::Toggle(&REQUEST_OPENS_PAGE),
         Setting::Toggle(&cameras::THROUGH_BRICKS),
+        Setting::Count(&cameras::MARKER_SIZE),
+        Setting::Count(&cameras::SPHERE_SIZE),
         Setting::Choice(&share::QUALITY),
         #[cfg(feature = "coop-test")]
         Setting::Toggle(&LOCAL_TEST),
@@ -208,6 +211,9 @@ pub struct Game {
     presence: Result<presence::Kit, String>,
     /// What shows others' cameras (or why not found: then they don't show, nor ours go out).
     cameras: Result<cameras::Kit, String>,
+    /// The editor's file info, to make the session's vehicle an unsaved one when it comes (or why
+    /// not found: then Save may overwrite the vehicle that was open before).
+    file: Result<EditorFile, String>,
 }
 
 static GAME: OnceLock<Result<Game, String>> = OnceLock::new();
@@ -242,6 +248,9 @@ fn game() -> Option<&'static Game> {
             }),
             cameras: cameras::find().inspect_err(|reason| {
                 coop_log!("others' cameras won't show: {reason}");
+            }),
+            file: EditorFile::find().inspect_err(|reason| {
+                coop_log!("Save may overwrite the vehicle open before the session's: {reason}");
             }),
             chat: chat::find().inspect_err(|reason| {
                 coop_log!("coop's news won't show in the chat: {reason}");

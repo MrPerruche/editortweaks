@@ -5,10 +5,9 @@
 use core::ffi::c_void;
 use core::mem::offset_of;
 
-/// `FModifierKeysState` bits for the left and right Shift keys (Control is 0b1100, Alt 0b11_0000).
-pub const SHIFT: u16 = 0b00_0011;
-/// `FModifierKeysState` bits for the left and right Control keys.
-pub const CONTROL: u16 = 0b00_1100;
+/// `FModifierKeysState` bits for the left and right Shift keys (Control is 0b1100, Alt 0b11_0000;
+/// the drag maths has them all: `slider_math`).
+pub const SHIFT: u16 = slider_math::SHIFT;
 
 /// `FPointerEvent` (a mouse event): `FInputEvent`'s fields, then the positions in screen space.
 #[repr(C)]

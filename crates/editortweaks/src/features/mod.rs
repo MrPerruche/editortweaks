@@ -7,9 +7,11 @@ use crate::framework::settings::{Section, Setting};
 use crate::framework::timings;
 
 mod actuator_arrows;
+mod axis_gizmo;
 mod axis_permutations;
 mod brick_names;
 mod brick_resize;
+mod brv_files;
 mod camera_speed;
 mod camera_view;
 mod click_swap;
@@ -47,6 +49,7 @@ mod precise_moves;
 mod precise_sliders;
 mod property_limits;
 mod references;
+mod removal_delay;
 /// Shared hook of the game's settings list, where features add rows (not a feature).
 mod settings_list;
 mod settings_menu;
@@ -75,6 +78,7 @@ pub static ALL: &[&dyn Feature] = &[
     &free_pitch::FreePitch,
     &editor_frame::EditorFrame,
     &ortho_view::OrthoView,
+    &axis_gizmo::AxisGizmo,
     &editor_bounds::EditorBounds,
     &editor_floor::EditorFloor,
     &editor_lighting::EditorLighting,
@@ -96,9 +100,11 @@ pub static ALL: &[&dyn Feature] = &[
     &spawn_mode::SpawnMode,
     &settings_menu::SettingsMenu,
     &model_export::ModelExport,
+    &brv_files::BrvFiles,
     &editor_menu::EditorMenu,
     &coop::Coop,
     &update_check::UpdateCheck,
+    &removal_delay::RemovalDelay,
     #[cfg(feature = "vehicle-menu")]
     &vehicle_menu::VehicleMenu,
 ];
@@ -118,8 +124,7 @@ pub static SETTINGS: &[&[Section]] = &[
 
 /// The settings of the editor itself: which buttons select, the camera's pitch, what a box picks,
 /// how selected bricks' connectors show, how far sliders drag, how many decimals a slider shows
-/// when typing, how compact the side
-/// panel is.
+/// when typing, how compact the side panel is, whether bricks get distinct names.
 static EDITOR: [Section; 1] = [Section {
     title: "Editor",
     settings: &[
@@ -130,6 +135,8 @@ static EDITOR: [Section; 1] = [Section {
         Setting::Toggle(&slider_drag::LIFT_SLIDER_LIMITS),
         Setting::Count(&precise_sliders::EDIT_DECIMALS),
         Setting::Choice(&compact_panel::COMPACT_PANEL),
+        Setting::Toggle(&brick_names::RENAME_BRICKS),
+        Setting::Toggle(&axis_gizmo::AXIS_GIZMO),
     ],
     // The side panel's "Spawn mode" and "Disable lighting" rows set them; the others are only in
     // `EditorTweaks.ini`, too rarely wanted to show.

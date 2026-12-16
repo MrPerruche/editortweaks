@@ -282,6 +282,22 @@ pub fn direct_calls_in_all_parts(function: *const u8) -> Vec<*const u8> {
         .collect()
 }
 
+/// The data that `function` reads 8 bytes of with `mov r64, [rip + disp32]`, in every part of it
+/// (as [`direct_calls_in_all_parts`]: a function's first unwind entry can be a few bytes long, e.g.
+/// `AddCategoriesAndActions`' stub's, 7), in order: each address whose 8 bytes lie in the game
+/// exe's data sections (so they can be read), e.g. a static `FName` an event stub looks its event
+/// up by. Like [`direct_calls`], every byte counts, so check what's read.
+pub fn rip_loads(function: *const u8) -> Vec<*const u8> {
+    let image = GameImage::get();
+    let Some(rva) = image.rva_in(function) else {
+        return Vec::new();
+    };
+    image
+        .parts_of(rva)
+        .flat_map(|(begin, end)| image.rip_loads_between(begin, end))
+        .collect()
+}
+
 /// Every pointer-sized slot of the game exe's data sections holding `address`: where a function is
 /// listed in virtual function tables (a table's other entries lie around it).
 pub fn pointers_to(address: *const u8) -> Vec<*const usize> {
@@ -434,6 +450,44 @@ impl GameImage {
             let start = self.rva_of(code.as_ptr()) as usize;
             let offset = rva.checked_sub(start)?;
             code.get(offset..offset.checked_add(length)?)
+        })
+    }
+
+    /// The `mov r64, [rip + disp32]` loads from the data sections in the code from RVA `begin` to
+    /// `end` (see [`rip_loads`]).
+    fn rip_loads_between(&self, begin: u32, end: u32) -> Vec<*const u8> {
+        let start = self.base.wrapping_add(begin as usize);
+        // A load starting in the part may end a few bytes past it.
+        let Some(code) = self.code_at(start, (end.saturating_sub(begin) + 6) as usize) else {
+            return Vec::new();
+        };
+        let starts = end.saturating_sub(begin) as usize;
+        // REX.W (48 or 4C), 8B, ModRM with mod 00 and r/m 101 (rip-relative), then disp32.
+        code.windows(7)
+            .take(starts)
+            .enumerate()
+            .filter(|(_, bytes)| matches!(bytes[0], 0x48 | 0x4C) && bytes[1] == 0x8B)
+            .filter(|(_, bytes)| bytes[2] & 0xC7 == 0x05)
+            .map(|(at, bytes)| {
+                let displacement = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+                start
+                    .wrapping_add(at + 7)
+                    .wrapping_offset(displacement as isize)
+            })
+            .filter(|&target| self.is_data(target, 8))
+            .collect()
+    }
+
+    /// Whether the `length` bytes at `address` all lie in one of the data sections.
+    fn is_data(&self, address: *const u8, length: usize) -> bool {
+        let Some(rva) = (address as usize).checked_sub(self.base as usize) else {
+            return false;
+        };
+        self.data_sections().any(|data| {
+            let start = self.rva_of(data.as_ptr()) as usize;
+            rva.checked_sub(start)
+                .and_then(|offset| data.get(offset..offset.checked_add(length)?))
+                .is_some()
         })
     }
 

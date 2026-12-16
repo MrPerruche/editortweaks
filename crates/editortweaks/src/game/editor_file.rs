@@ -43,6 +43,8 @@ pub struct EditorFile {
     ugc_type: usize,
     local_id: usize,
     title: usize,
+    /// `Mass` (kg): the vehicle's, as the editor's bottom row shows it.
+    mass: usize,
 }
 
 // SAFETY: offsets living as long as the game; only used on the game thread.
@@ -78,7 +80,47 @@ impl EditorFile {
             ugc_type: field("UGCType", "EnumProperty", 1)?,
             local_id: field("LocalItemId", "StrProperty", size_of::<FString>() as i32)?,
             title: field("Title", "StrProperty", size_of::<FString>() as i32)?,
+            mass: field("Mass", "FloatProperty", 4)?,
         })
+    }
+
+    /// Makes `editor`'s vehicle an unsaved one, as far as saving goes: empties its `LocalItemId`,
+    /// which is all `UBrickEditorDefaultMode::HasToSaveAsNewItem` looks at (BRMK 0xB8FB0: Save
+    /// asks where to save while it's empty), and which names the folder the game's autosave writes
+    /// to. The rest stays (title, type, Workshop id). Whether it named an item.
+    ///
+    /// # Safety
+    /// `editor` must be the live `ABrickEditor`. Game thread only.
+    pub unsafe fn forget_item(&self, editor: *mut UObjectBase) -> bool {
+        // SAFETY: per the contract; the struct's place was checked in `find`, the field's offset
+        // comes from reflection, and emptying keeps its memory, which the game frees as before.
+        unsafe {
+            let id = &mut *editor
+                .cast::<u8>()
+                .add(self.offset + self.local_id)
+                .cast::<FString>();
+            if id.to_string().is_empty() {
+                return false;
+            }
+            id.make_empty();
+            true
+        }
+    }
+
+    /// The mass (kg) of `editor`'s vehicle, as the editor's bottom row shows it.
+    ///
+    /// # Safety
+    /// `editor` must be the live `ABrickEditor`. Game thread only.
+    pub unsafe fn mass(&self, editor: *const UObjectBase) -> f32 {
+        // SAFETY: per the contract; the struct's place was checked in `find`, the field's offset
+        // comes from reflection.
+        unsafe {
+            editor
+                .cast::<u8>()
+                .add(self.offset + self.mass)
+                .cast::<f32>()
+                .read()
+        }
     }
 
     /// The file info of `editor`, copied.

@@ -1,0 +1,10 @@
+[package]
+name = "slider_math"
+description = "The maths of dragging the editor's sliders: drag modes, drags past the ends, Alt-drags (no game code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: pure logic, so `cargo test -p slider_math` runs anywhere.
+[dependencies]

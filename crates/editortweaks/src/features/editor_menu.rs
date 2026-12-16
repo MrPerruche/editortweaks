@@ -14,7 +14,13 @@
 //! An entry given [`on_click_when`] is grey while it isn't available, and while it is it also shows
 //! as a row of the editor's bottom bar, added after the bar's own widgets the same way;
 //! [`refresh_bottom_bar`] has the bar list its widgets again when that changes.
+//!
+//! Entries made for the game's File menu ([`keybinds::file_menu_keybinds`]) go there instead: the
+//! stub of the input help's `AddCategoriesAndActions` is hooked, and when it lists the File
+//! category, ours are put after the game's Save actions ([`file_position`]). Without the stub they
+//! stay in the Editor tweaks menu.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use brickrust::ue::coreuobject::UObjectBase;
@@ -23,7 +29,10 @@ use brickrust::ue::fname::FName;
 use super::keybinds::{self, Keybind};
 use crate::framework::{hook, timings};
 use crate::game::brick_editor;
-use crate::game::input_help::{self, ExecuteActionFn, InputHelp, PopulateFn, UpdateActionsFn};
+use crate::game::input_help::{
+    self, AddActionsFn, ExecuteActionFn, InfoArray, InputHelp, PopulateFn, UpdateActionsFn,
+};
+use crate::game::reflection;
 use crate::game::weak_object::WeakObject;
 use crate::prelude::*;
 
@@ -108,6 +117,10 @@ unsafe impl Send for Kept {}
 static ORIGINAL_POPULATE: OnceLock<PopulateFn> = OnceLock::new();
 static ORIGINAL_UPDATE_ACTIONS: OnceLock<UpdateActionsFn> = OnceLock::new();
 static ORIGINAL_EXECUTE: OnceLock<ExecuteActionFn> = OnceLock::new();
+static ORIGINAL_ADD_ACTIONS: OnceLock<AddActionsFn> = OnceLock::new();
+/// The File menu's entries go there (its listing is hooked); else they're in the Editor tweaks menu.
+static FILE_HOOKED: AtomicBool = AtomicBool::new(false);
+static LOG_FILE: Once = Once::new();
 
 static LOG_ADDED: Once = Once::new();
 static LOG_NOT_MOVED: Once = Once::new();
@@ -157,14 +170,43 @@ fn engine_init() -> Result<(), String> {
             execute,
             execute_action as ExecuteActionFn,
             &ORIGINAL_EXECUTE,
-        )
+        )?;
+        let file_hooked = game.add_actions_stub.clone().and_then(|stub| {
+            hook::install_typed(
+                "UInputHelpWidget::AddCategoriesAndActions",
+                stub,
+                add_actions as AddActionsFn,
+                &ORIGINAL_ADD_ACTIONS,
+            )
+        });
+        match file_hooked {
+            Ok(()) => FILE_HOOKED.store(true, Ordering::Relaxed),
+            Err(reason) => log!("File menu entries go in the Editor tweaks menu: {reason}"),
+        }
     }
+    Ok(())
 }
 
-/// The menu's actions that something runs, in the menu's order.
+/// The menu's actions that something runs, in the menu's order (with the File menu's when that
+/// isn't hooked).
 fn menu_actions() -> Vec<FName> {
+    let file_hooked = FILE_HOOKED.load(Ordering::Relaxed);
+    let file = keybinds::file_menu_keybinds().filter(|_| !file_hooked);
+    handled_actions(keybinds::menu_keybinds().chain(file))
+}
+
+/// The File menu's actions that something runs, in their order, if it's hooked.
+fn file_actions() -> Vec<FName> {
+    if !FILE_HOOKED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    handled_actions(keybinds::file_menu_keybinds())
+}
+
+/// The actions of `keybinds` that something runs.
+fn handled_actions(keybinds: impl Iterator<Item = &'static Keybind>) -> Vec<FName> {
     let entries = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
-    keybinds::menu_keybinds()
+    keybinds
         .filter(|keybind| {
             entries
                 .iter()
@@ -341,6 +383,73 @@ unsafe extern "C" fn update_actions(help: *mut UObjectBase, force: bool) {
         Ok(()) => LOG_SHOWN.call_once(|| log!("menu opened: {} entries", actions.len())),
         Err(reason) => LOG_SHOWN.call_once(|| log!("menu entries not shown: {reason}")),
     }
+}
+
+/// Where the File menu's entries go among the game's `actions` there: after its last Save action
+/// (Save, Save as), else in the middle.
+fn file_position(actions: &[String]) -> usize {
+    actions
+        .iter()
+        .rposition(|name| name.to_ascii_lowercase().contains("save"))
+        .map_or(actions.len() / 2, |last| last + 1)
+}
+
+/// The input help lists a category's actions: in the File category, ours are put among the game's.
+unsafe extern "C" fn add_actions(
+    help: *mut UObjectBase,
+    categories: *const u8,
+    actions: *const u8,
+) {
+    let _span = timings::span("editor_menu::add_actions");
+    let Some(original) = ORIGINAL_ADD_ACTIONS.get() else {
+        return;
+    };
+    // SAFETY: the caller's live help and arrays, on the game thread.
+    let mut ours = unsafe { file_listing(help, actions) };
+    let actions = ours.as_mut().map_or(actions, InfoArray::as_array);
+    // SAFETY: forwards the caller's arguments, or its info array with ours added (alive until the
+    // call returns; the stub only copies it).
+    unsafe {
+        timings::game("UInputHelpWidget::AddCategoriesAndActions", || {
+            original(help, categories, actions)
+        })
+    };
+}
+
+/// The File category's actions with ours added, if `help` lists it.
+///
+/// # Safety
+/// `help` must be a live input help, `actions` its live info array. Game thread only.
+unsafe fn file_listing(help: *mut UObjectBase, actions: *const u8) -> Option<InfoArray> {
+    let game = GAME.get()?;
+    // SAFETY: per the contract.
+    if !unsafe { game.shows_file(help) } {
+        return None;
+    }
+    let ours = file_actions();
+    if ours.is_empty() {
+        return None;
+    }
+    let input = EDITOR_INPUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|input| input.0.get_live())?;
+    // SAFETY: per the contract; names of the live name pool.
+    let names: Vec<String> = unsafe { game.action_names(actions) }
+        .iter()
+        .map(|name| unsafe { reflection::name_text(name) })
+        .collect();
+    let at = file_position(&names);
+    LOG_FILE.call_once(|| {
+        log!(
+            "File menu: {} entries of ours after {at} of the game's ({})",
+            ours.len(),
+            names.join(", ")
+        )
+    });
+    // SAFETY: per the contract; the component is alive.
+    Some(unsafe { game.insert_actions(actions, at, input, &ours) })
 }
 
 /// An action widget runs or asks about its action: the menu's are enabled while available, and run

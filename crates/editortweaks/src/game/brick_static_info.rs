@@ -123,6 +123,25 @@ impl StaticInfos {
         }
     }
 
+    /// A reference to `kind`'s name as a text, as the game made it (e.g. translated): to give it
+    /// back later with [`Self::set_name_text`].
+    ///
+    /// # Safety
+    /// As [`Self::name`].
+    pub unsafe fn name_text(&self, kind: &Kind) -> Text {
+        // SAFETY: per the contract; `type_name` is the place of its FText `ObjectTypeDisplayName`.
+        unsafe { Text::copy_of(kind.object.byte_add(self.type_name).cast::<Text>()) }
+    }
+
+    /// Makes `kind` called `name`, a text kept by the caller (the field takes its own reference).
+    ///
+    /// # Safety
+    /// As [`Self::name`].
+    pub unsafe fn set_name_text(&self, kind: &Kind, name: &Text) {
+        // SAFETY: per the contract; `type_name` is the place of its FText `ObjectTypeDisplayName`.
+        unsafe { name.assign_to(kind.object.byte_add(self.type_name).cast::<Text>()) }
+    }
+
     /// The size `kind`'s name ends with, if it does.
     ///
     /// # Safety

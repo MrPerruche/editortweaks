@@ -3,7 +3,12 @@
 //! of drag (a red marker, see `super::Kind::Drag`), and the airflow's handle ([`airflow`]): a white
 //! arrow outside the vehicle, pointing at it from where the air comes, which the mouse drags, and
 //! whose speed the mouse wheel steps over it. The tooltip tells the forces in newtons at that speed,
-//! and the top speed the thrusters give against that drag.
+//! and the top speed the thrusters give against that drag. Over lift, it also tells how much of
+//! the vehicle's weight that lift holds up (the whole vehicle's weight, also with a selection: how
+//! much of it the selected bricks hold), and the stall speed: the slowest level flight, at the angle
+//! of attack holding it up best (`forces::takeoff`; 2026-12-06, player suggestion). The weight is
+//! the vehicle's mass as the editor's bottom row shows it (`game::editor_file`) times the map's
+//! gravity (`game::gravity`).
 //!
 //! The arrows' lengths are to a scale per vehicle or selection, the biggest forces any airflow gives
 //! it at full length ([`forces::Scale`]): turning the airflow, they grow and shrink with the forces.
@@ -24,13 +29,15 @@ use super::aero::Coefficients;
 use super::airflow::{self, Airflow, Ball};
 use super::arrows::{Arrow, Mesh};
 use super::centers::Force;
-use super::forces::{self, Forces, Inputs, Scale, Shows};
+use super::forces::{self, Forces, Inputs, Scale, Shows, Takeoff};
 use super::tooltip;
 use crate::framework::settings::{Alternative, Choice};
 use crate::game::air_density::{self, AirDensity};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::console_variable::{self, ConsoleVariables};
+use crate::game::editor_file::EditorFile;
 use crate::game::editor_object::{LocalBounds, Transform};
+use crate::game::gravity::{self, Gravity};
 use crate::game::mesh_component::MeshComponents;
 use crate::game::procedural_mesh::ProceduralMeshes;
 use crate::game::reflection::{self, Getter};
@@ -100,6 +107,10 @@ pub struct Code {
     /// `None` if not found (logged): the default coefficients and Earth's air.
     variables: Option<ConsoleVariables>,
     density: Option<AirDensity>,
+    /// The vehicle's mass and the map's gravity, for its weight; `None` if not found (logged): no
+    /// weight, stall speed or share of it.
+    file: Option<EditorFile>,
+    gravity: Option<Gravity>,
 }
 
 // SAFETY: reflection records living as long as the game; only used on the game thread.
@@ -119,6 +130,12 @@ pub fn find() -> Result<Code, String> {
             .ok(),
         density: air_density::find()
             .map_err(|reason| log!("lift and drag assume Earth's air: {reason}"))
+            .ok(),
+        file: EditorFile::find()
+            .map_err(|reason| log!("lift and drag without the vehicle's mass: {reason}"))
+            .ok(),
+        gravity: gravity::find()
+            .map_err(|reason| log!("lift and drag assume Earth's gravity: {reason}"))
             .ok(),
     })
 }
@@ -233,6 +250,9 @@ pub struct State {
     coefficients: Coefficients,
     /// The map's air (kg/cm³), as of the last [`State::set_inputs`].
     density: f64,
+    /// The vehicle's weight (kg cm/s²) and stall speed, as of the last [`State::set_inputs`].
+    weight: Option<f64>,
+    takeoff: Option<Takeoff>,
     /// Whether the forces must be worked out again (the inputs changed).
     dirty: bool,
     /// [`together`] as the arrows were last made.
@@ -264,6 +284,8 @@ impl State {
             ball: None,
             coefficients: Coefficients::DEFAULT,
             density: air_density::DEFAULT_DENSITY,
+            weight: None,
+            takeoff: None,
             dirty: false,
             together: false,
             forces: Forces {
@@ -284,11 +306,17 @@ impl State {
         }
     }
 
-    /// New bricks to work out the forces of, within `ball`.
+    /// New bricks to work out the forces of, within `ball`, of the vehicle in `editor`.
     ///
     /// # Safety
-    /// Game thread only.
-    pub unsafe fn set_inputs(&mut self, code: &Code, inputs: Inputs, ball: Option<Ball>) {
+    /// `editor` must be the live editor. Game thread only.
+    pub unsafe fn set_inputs(
+        &mut self,
+        code: &Code,
+        editor: *mut UObjectBase,
+        inputs: Inputs,
+        ball: Option<Ball>,
+    ) {
         self.inputs = inputs;
         self.ball = ball;
         // SAFETY: per the contract.
@@ -299,12 +327,29 @@ impl State {
                 .as_ref()
                 .and_then(|density| density.current())
                 .unwrap_or(air_density::DEFAULT_DENSITY);
+            let mass = code
+                .file
+                .as_ref()
+                .map_or(0.0, |file| f64::from(file.mass(editor)));
+            let gravity = code
+                .gravity
+                .as_ref()
+                .map_or(gravity::DEFAULT_GRAVITY_Z, |gravity| gravity.z());
+            let weight = mass * -gravity;
+            self.weight = (weight > 0.0).then_some(weight);
         }
+        self.takeoff = self.weight.and_then(|weight| {
+            forces::takeoff(&self.inputs, &self.coefficients, self.density, weight)
+        });
         self.scale = Scale::of(&self.inputs, &self.coefficients);
         self.dirty = true;
         static LOGGED: Once = Once::new();
-        let (coefficients, density) = (self.coefficients, self.density);
-        LOGGED.call_once(|| log!("lift and drag: {coefficients:?}, air {density} kg/cm³"));
+        let (coefficients, density, weight) = (self.coefficients, self.density, self.weight);
+        LOGGED.call_once(|| {
+            log!(
+                "lift and drag: {coefficients:?}, air {density} kg/cm³, weight {weight:?} kg cm/s²"
+            )
+        });
     }
 
     /// Where the drag acts, if there's any.
@@ -576,10 +621,11 @@ impl State {
                 ];
                 ("Airflow".to_owned(), lines)
             }
-            Hit::Arrow(Shows::Lift) => (
-                format!("Lift{of}"),
-                vec![self.newtons(size(self.forces.lift), imperial)],
-            ),
+            Hit::Arrow(Shows::Lift) => {
+                let mut lines = vec![self.newtons(size(self.forces.lift), imperial)];
+                lines.extend(self.weight_lines(imperial, selected));
+                (format!("Lift{of}"), lines)
+            }
             Hit::Arrow(Shows::Drag) => {
                 let drag = size(self.forces.drag);
                 let mut lines = vec![self.newtons(drag, imperial)];
@@ -613,6 +659,34 @@ impl State {
             lines.push("No air on this map".to_owned());
         }
         tooltip::Description { title, lines }
+    }
+
+    /// The lift tooltip's lines about the vehicle's weight: how much of it the lift (its upward
+    /// part, the vehicle level) holds at the airflow's speed, and the stall speed. None without a
+    /// weight.
+    fn weight_lines(&self, imperial: bool, selected: bool) -> Vec<String> {
+        let Some(weight) = self.weight else {
+            return Vec::new();
+        };
+        let (speed, unit, per_cm_s) = self.speed(imperial);
+        let upward = self.forces.lift.map_or(0.0, |lift| lift.force[2]);
+        // Newtons are a hundredth of the weight's kg cm/s²: a share in percent.
+        let held = forces::newtons(upward, self.density, speed) * 100.0 * 100.0 / weight;
+        let mut lines = vec![format!("Holds up {held:.0}% of the vehicle's weight")];
+        let what = if selected {
+            "Stall speed (on these bricks)"
+        } else {
+            "Stall speed"
+        };
+        match self.takeoff {
+            Some(takeoff) => lines.push(format!(
+                "{what}: {:.0} {unit} at {}° nose up",
+                takeoff.speed * per_cm_s,
+                takeoff.angle
+            )),
+            None => lines.push(format!("{what}: never lifts off")),
+        }
+        lines
     }
 
     /// The tooltip line for the center of drag: its drag in newtons.

@@ -281,8 +281,34 @@ pub static CAMERA_VIEW: Keybind = Keybind::menu(
     "/Game/BrickRigs/UI/Textures/Icons/T_Camera.T_Camera",
 );
 
+/// Saves the vehicle, then puts its `.brv` file on the clipboard (`brv_files`). An entry of the
+/// editor's File menu; no key by default.
+pub static SAVE_AND_COPY: Keybind = Keybind::file_menu(
+    "EditorTweaks_SaveAndCopyBrv",
+    "Save and copy .brv",
+    "Press in the editor (or pick it in the editor's File menu) to save the vehicle, as Ctrl+S does, then put its .brv file on the clipboard: paste it in Discord or a folder. A vehicle never saved asks for a name first.",
+    &[],
+    "/Game/BrickRigs/UI/Textures/Icons/T_CopyFile.T_CopyFile",
+);
+
+/// Picks a `.brv` file anywhere and adds its bricks to the open vehicle (`brv_files`). An entry of
+/// the editor's File menu; no key by default.
+pub static QUICK_IMPORT: Keybind = Keybind::file_menu(
+    "EditorTweaks_QuickImportBrv",
+    "Import .brv file",
+    "Press in the editor (or pick it in the editor's File menu) to pick a .brv file anywhere on your computer and add its bricks to the open vehicle, as the vehicle browser's Import does. One undo step.",
+    &[],
+    "/Game/BrickRigs/UI/Textures/Icons/T_ImportFile.T_ImportFile",
+);
+
 /// The Tools section's keybinds (with coop's).
-const TOOLS: &[&Keybind] = &[&EXPORT_MODEL, &CAMERA_VIEW, &COOP_MENU];
+const TOOLS: &[&Keybind] = &[
+    &EXPORT_MODEL,
+    &SAVE_AND_COPY,
+    &QUICK_IMPORT,
+    &CAMERA_VIEW,
+    &COOP_MENU,
+];
 
 /// Every keybind, by section, in the order the settings list them. The sections are the
 /// changelog's headers (those having keys).
@@ -342,7 +368,12 @@ struct Section {
 
 /// The keybinds of the editor menu, in its order.
 pub fn menu_keybinds() -> impl Iterator<Item = &'static Keybind> {
-    all().filter(|keybind| keybind.menu_icon.is_some())
+    all().filter(|keybind| keybind.menu_icon.is_some() && !keybind.in_file_menu)
+}
+
+/// The keybinds added to the game's File menu, in their order there.
+pub fn file_menu_keybinds() -> impl Iterator<Item = &'static Keybind> {
+    all().filter(|keybind| keybind.menu_icon.is_some() && keybind.in_file_menu)
 }
 
 /// The editor menu's category, once made (see [`menu_keybinds`]).
@@ -382,8 +413,10 @@ pub struct Keybind {
     description: &'static str,
     /// Its default keys: `FKey` names, after the modifier keys each needs (see [`DefaultKey`]).
     keys: &'static [&'static str],
-    /// For an entry of the editor menu: its icon's path there.
+    /// For an entry of the editor menu (or of the File menu): its icon's path there.
     menu_icon: Option<&'static str>,
+    /// An entry of the game's File menu rather than of the editor menu.
+    in_file_menu: bool,
     /// The action's name, once in the game's input tables.
     action: OnceLock<FName>,
 }
@@ -401,6 +434,7 @@ impl Keybind {
             description,
             keys,
             menu_icon: None,
+            in_file_menu: false,
             action: OnceLock::new(),
         }
     }
@@ -420,6 +454,27 @@ impl Keybind {
             description,
             keys,
             menu_icon: Some(icon),
+            in_file_menu: false,
+            action: OnceLock::new(),
+        }
+    }
+
+    /// A keybind that's also an entry of the game's File menu in the editor's top bar, shown there
+    /// with the texture at the path `icon` (`editor_menu` adds it).
+    const fn file_menu(
+        name: &'static str,
+        label: &'static str,
+        description: &'static str,
+        keys: &'static [&'static str],
+        icon: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            label,
+            description,
+            keys,
+            menu_icon: Some(icon),
+            in_file_menu: true,
             action: OnceLock::new(),
         }
     }

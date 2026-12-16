@@ -25,7 +25,7 @@ use brickrust::ue::fmalloc;
 use brickrust::ue::fname::FName;
 use brickrust::ue::tarray::TArray;
 
-use crate::framework::settings::{Choice, Count, Setting, Toggle};
+use crate::framework::settings::{Choice, Count, CountUnit, Setting, Toggle};
 use crate::framework::sig::{CodeShape, FunctionSig, StringRefSig, VtableSig};
 use crate::game::kismet::{self, Texts};
 use crate::game::numeric_property::NumericValue;
@@ -198,25 +198,38 @@ impl List for Choice {
     }
 }
 
+/// How many of a count's units the slider's value is: the game shows percentages as fractions.
+fn count_scale(count: &Count) -> f32 {
+    match count.unit {
+        CountUnit::Percent => 100.0,
+        CountUnit::Plain | CountUnit::Centimeters => 1.0,
+    }
+}
+
 impl Number for Count {
     fn values(&self) -> Vec<f32> {
-        vec![self.get() as f32]
+        vec![self.get() as f32 / count_scale(self)]
     }
 
     fn set_values(&self, values: &[f32]) {
         if let Some(value) = values.first() {
             // The slider gives any float: a count is the nearest whole number (negatives and
             // NaN give 0, which `set` raises to the smallest).
-            self.set(value.round() as u32);
+            self.set((value * count_scale(self)).round() as u32);
         }
     }
 
     fn range(&self) -> (f32, f32) {
-        (self.min as f32, self.max as f32)
+        let scale = count_scale(self);
+        (self.min as f32 / scale, self.max as f32 / scale)
     }
 
     fn unit(&self) -> Unit {
-        Unit::Integer
+        match self.unit {
+            CountUnit::Plain => Unit::Integer,
+            CountUnit::Percent => Unit::Percent,
+            CountUnit::Centimeters => Unit::Distance,
+        }
     }
 
     /// One slider, not a size's axes: no lock, no value order button.

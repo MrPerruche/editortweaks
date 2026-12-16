@@ -279,6 +279,63 @@ pub fn arrows(forces: &Forces, scale: &Scale, ball: &Ball, together: bool) -> Ve
     arrows
 }
 
+/// The slowest the vehicle can fly level: at the angle of attack its bricks hold it up best, the
+/// speed at which they hold its weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Takeoff {
+    /// cm/s.
+    pub speed: f64,
+    /// Nose up, in degrees (negative: down).
+    pub angle: f64,
+}
+
+/// The angles of attack [`takeoff`] tries, in degrees: from nose down to well past any stall.
+const TAKEOFF_ANGLES: core::ops::RangeInclusive<i32> = -20..=90;
+/// Its steps between them.
+const TAKEOFF_STEPS_PER_DEGREE: i32 = 2;
+
+/// The [`Takeoff`] of `inputs` for a weight of `weight` (kg cm/s²) in air of `density` (kg/cm³),
+/// the vehicle flying along +X, level in roll, nose up by the angle tried. The upward force is
+/// lift and drag together, perpendicular to the ground (drag pushes along the flight, so it adds
+/// nothing in level flight). `None` if no angle holds it up at all, or without weight or air.
+pub fn takeoff(
+    inputs: &Inputs,
+    coefficients: &Coefficients,
+    density: f64,
+    weight: f64,
+) -> Option<Takeoff> {
+    if weight <= 0.0 || density <= 0.0 {
+        return None;
+    }
+    let (best, angle) = (TAKEOFF_ANGLES.start() * TAKEOFF_STEPS_PER_DEGREE
+        ..=TAKEOFF_ANGLES.end() * TAKEOFF_STEPS_PER_DEGREE)
+        .map(|step| {
+            let degrees = f64::from(step) / f64::from(TAKEOFF_STEPS_PER_DEGREE);
+            (upward(inputs, coefficients, degrees.to_radians()), degrees)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (best > 0.0).then(|| Takeoff {
+        speed: (weight / (best * density)).sqrt(),
+        angle,
+    })
+}
+
+/// The force (per unit of `density * speed^2`) holding up `inputs` flying nose up by `angle`
+/// (radians): in the vehicle's space, it moves along `(cos, 0, -sin)` and up is `(sin, 0, cos)`.
+fn upward(inputs: &Inputs, coefficients: &Coefficients, angle: f64) -> f64 {
+    let (sin, cos) = angle.sin_cos();
+    let direction = [cos, 0.0, -sin];
+    let up = [sin, 0.0, cos];
+    inputs
+        .surfaces
+        .iter()
+        .map(|(surface, _)| {
+            let push = aero::push(surface, direction, coefficients);
+            math::dot(math::add(push.lift, push.drag), up)
+        })
+        .sum()
+}
+
 /// A force of `per_unit` (cm², per unit of `density * speed^2`) in newtons, at `density` (kg/cm³)
 /// and `speed` (cm/s): kg cm/s² are a hundredth of a newton.
 pub fn newtons(per_unit: f64, density: f64, speed: f64) -> f64 {

@@ -104,7 +104,6 @@ fn empty_rect() -> RECT {
 
 /// Whether the primary mouse button is down now: the left one, or the right one when the user
 /// swapped them (`GetAsyncKeyState` reads the physical buttons).
-#[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]
 pub fn primary_button_down() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,

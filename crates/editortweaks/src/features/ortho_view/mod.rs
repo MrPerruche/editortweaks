@@ -128,6 +128,11 @@ static ORTHOGRAPHIC: AtomicBool = AtomicBool::new(false);
 static ZOOM_LISTENERS: Mutex<Vec<ZoomListener>> = Mutex::new(Vec::new());
 /// The editor's camera was put somewhere else since the last frame ([`camera_placed`]).
 static PLACED: AtomicBool = AtomicBool::new(false);
+/// What the view turns around once the camera is placed (cm in front of it), if the placer said
+/// ([`camera_placed_around`]).
+static PLACED_PIVOT: Mutex<Option<f32>> = Mutex::new(None);
+/// The orthographic view was asked for ([`request_orthographic`]): switched to at the next frame.
+static WANT_ORTHOGRAPHIC: AtomicBool = AtomicBool::new(false);
 /// What the editor's code tells, found at load.
 static CODE: OnceLock<EditorCode> = OnceLock::new();
 /// Set once reflection is available; until then (or if it fails) the view stays the game's.
@@ -297,6 +302,33 @@ pub fn listen_zoom_steps(listener: ZoomListener) {
 /// would swing the camera around what the view turned around before.
 pub fn camera_placed() {
     PLACED.store(true, Ordering::Relaxed);
+}
+
+/// [`camera_placed`], looking at what it turns around from `depth` cm away (the axis gizmo turns
+/// the camera around the point the view turned around): that stays what it turns around, rather
+/// than the brick now in the middle. That brick's face is nearer than the point, so each click
+/// brought the point nearer, until the camera was inside the vehicle.
+pub fn camera_placed_around(depth: f32) {
+    *PLACED_PIVOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(depth);
+    camera_placed();
+}
+
+/// Asks for the orthographic view (the axis gizmo's click): the next frame switches to it, as the
+/// key does, unless it's orthographic already (or on its way).
+pub fn request_orthographic() {
+    WANT_ORTHOGRAPHIC.store(true, Ordering::Relaxed);
+}
+
+/// While the view is orthographic (or on its way): how far in front of the camera what it turns
+/// around is (cm), to turn the camera around the same point. `None` too while the camera's update
+/// holds the state.
+pub fn pivot_depth() -> Option<f32> {
+    let state = match STATE.try_lock() {
+        Ok(state) => state,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    matches!(state.mode, Mode::Orthographic | Mode::Entering { .. }).then_some(state.pivot)
 }
 
 /// Finds the parts and hooks the zoom steps and the zoom notification.
@@ -650,6 +682,10 @@ impl Parts {
                 self.switch(state, &mut frame);
             }
             state.key_held = held;
+            let wanted = WANT_ORTHOGRAPHIC.swap(false, Ordering::Relaxed);
+            if wanted && matches!(state.mode, Mode::Perspective | Mode::Leaving { .. }) {
+                self.switch(state, &mut frame);
+            }
 
             let pan = core::mem::take(&mut state.pan);
             if pan != [0.0; 2] {
@@ -901,7 +937,13 @@ impl Parts {
     unsafe fn placed(&self, state: &mut State, frame: &Frame) {
         state.last = None;
         state.pan = [0.0; 2];
-        if matches!(state.mode, Mode::Orthographic) {
+        let given = PLACED_PIVOT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(depth) = given {
+            state.pivot = depth;
+        } else if matches!(state.mode, Mode::Orthographic) {
             // SAFETY: per the contract.
             state.pivot =
                 unsafe { self.middle_brick(frame, frame.axes[0]) }.unwrap_or(NOTHING_DEPTH);

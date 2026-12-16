@@ -61,6 +61,12 @@ impl FString {
         String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(self.data, len) })
     }
 
+    /// Empties the string, keeping its characters' memory for the game to free with it (as
+    /// `FString::Empty(Slack)` does).
+    pub fn make_empty(&mut self) {
+        self.num = 0;
+    }
+
     /// A new string with its characters in the game's allocator (`FMemory`), as the game makes
     /// them: it can go into the game's structs, which free it like their own. Game thread only.
     #[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]

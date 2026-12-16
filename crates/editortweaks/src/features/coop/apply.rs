@@ -119,6 +119,7 @@ impl Target<'_> {
             created.len(),
             ids.len()
         );
+        self.forget_file();
         if created.len() != ids.len() {
             log_classes(&vehicle.archive);
         }
@@ -126,6 +127,19 @@ impl Target<'_> {
             drifted: made.is_none(),
             skipped: skipped_of(ids, made.as_deref()),
             ..Outcome::default()
+        }
+    }
+
+    /// Makes the editor's vehicle an unsaved one once the session's replaced it: else the editor
+    /// would still name the vehicle open before (a load from an archive doesn't change it), and
+    /// Save, or the game's autosave, would write the session's vehicle over it.
+    fn forget_file(&self) {
+        let Ok(file) = &self.game.file else {
+            return;
+        };
+        // SAFETY: the live editor; game thread.
+        if unsafe { file.forget_item(self.editor) } {
+            coop_log!("the session's vehicle is unsaved here: Save asks where to save it");
         }
     }
 

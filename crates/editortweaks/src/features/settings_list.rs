@@ -116,6 +116,13 @@ static REWORKERS: Mutex<Vec<Reworker>> = Mutex::new(Vec::new());
 static ADD_ORIGINAL: OnceLock<AddPropertyFn> = OnceLock::new();
 /// Whether `AddProperty` is hooked, or why not.
 static ADD_HOOKED: OnceLock<Result<(), String>> = OnceLock::new();
+/// Rows of the game watched wherever they're added ([`watch`]): the field's name, and what to call
+/// with its `TSharedRef<FBrickProperty>`.
+static WATCHERS: Mutex<Vec<(&'static str, WatchFn)>> = Mutex::new(Vec::new());
+
+/// Called with a watched row's property (a `TSharedRef<FBrickProperty>`, live during the call)
+/// before the game adds it.
+pub type WatchFn = fn(property: *const c_void);
 
 /// The game listing its rows with some reworked, on this thread.
 struct Reworking {
@@ -154,6 +161,17 @@ pub fn rework(tag: &str, rework: ReworkFn) -> Result<(), String> {
             tag: kismet::string_to_name(tag)?,
             rework,
         });
+    Ok(())
+}
+
+/// Calls `watch` with the property of each row the game adds for the field `name`, in any panel
+/// (the options, the match settings, the editor's), before it's added: to change its limits, say.
+pub fn watch(name: &'static str, watch: WatchFn) -> Result<(), String> {
+    ADD_HOOKED.get_or_init(hook_add_property).clone()?;
+    WATCHERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((name, watch));
     Ok(())
 }
 
@@ -384,12 +402,24 @@ unsafe extern "C" fn add_property(
             original(reflection, property, name, display_name)
         })
     };
+    let watchers = WATCHERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let reworks = REWORKING.with_borrow(|state| state.as_ref().map(|state| state.reworks.clone()));
+    if watchers.is_empty() && reworks.is_none() {
+        return add();
+    }
+    // SAFETY: the game passes the field's name as a live string.
+    let field = unsafe { (*name).to_string() };
+    for (watched, watch) in watchers {
+        if watched == field {
+            watch(property);
+        }
+    }
     let Some(reworks) = reworks else {
         return add();
     };
-    // SAFETY: the game passes the field's name as a live string.
-    let field = unsafe { (*name).to_string() };
     let wanted: Vec<Rework> = reworks
         .iter()
         .map(|rework| rework(&field))

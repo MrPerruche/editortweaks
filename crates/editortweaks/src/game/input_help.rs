@@ -51,6 +51,16 @@ pub type ExecuteActionFn = unsafe extern "C" fn(
     params: *const u8,
 ) -> *mut u8;
 
+/// `void UInputHelpWidget::AddCategoriesAndActions(const TArray<UInputCategory*>& Categories, const
+/// TArray<FInputActionInfo>& Actions)`: the C++ stub of the Blueprint event, which copies both
+/// arrays into the event's parameters and calls it (`ProcessEvent`). `UpdateActions` calls it once
+/// it collected a category's actions (game 1.11.8: 0xFD2F90, its only caller 0xF3FE90 + 0x2DB).
+pub type AddActionsFn =
+    unsafe extern "C" fn(help: *mut UObjectBase, categories: *const u8, actions: *const u8);
+
+/// The game's File category of the editor's top bar (`IC_BrickEditor_File`).
+const FILE_CATEGORY: &str = "IC_BrickEditor_File";
+
 /// `void UDashboardWidget::PopulateDashboard()`: the C++ stub of the Blueprint event.
 pub type PopulateFn = unsafe extern "C" fn(dashboard: *mut UObjectBase);
 
@@ -77,6 +87,8 @@ pub struct InputHelp {
     pub populate: *const u8,
     /// `UInputHelpWidget::UpdateActions` (game 0xF3ED30), to hook.
     pub update_actions: *const u8,
+    /// `AddCategoriesAndActions`' stub ([`AddActionsFn`]), to hook, or why it wasn't found.
+    pub add_actions_stub: Result<*const u8, String>,
     /// Offset of the editor's (`ABrickEditor`'s) `InputComponent`, its `UEditorInputComponent`.
     editor_input: usize,
     /// Offset of `UInputHelpWidget::InputCategoryStack` (`TArray<UInputCategory*>`).
@@ -202,6 +214,13 @@ impl InputHelp {
             .ok_or("UpdateActions' thunk calls no function last")?;
 
         let add_actions = Function::find(help, "AddCategoriesAndActions")?;
+        // SAFETY: a live function record.
+        let event_name = unsafe {
+            *reflection::struct_name(
+                reflection::find_function(help, "AddCategoriesAndActions")?.cast(),
+            )
+        };
+        let add_actions_stub = add_actions_stub(update_actions, event_name);
         let info = script_struct("InputActionInfo")?;
         let params = script_struct("BrActionParams")?;
         let result = script_struct("BrActionResult")?;
@@ -212,6 +231,7 @@ impl InputHelp {
         Ok(Self {
             populate,
             update_actions,
+            add_actions_stub,
             editor_input: reflection::field_offset(
                 class("BrickEditor")?,
                 "InputComponent",
@@ -562,6 +582,94 @@ impl InputHelp {
         }
     }
 
+    /// Whether `help` shows the game's File category.
+    ///
+    /// # Safety
+    /// `help` must be a live input help widget. Game thread only.
+    pub unsafe fn shows_file(&self, help: *mut UObjectBase) -> bool {
+        // SAFETY: per the contract; the category is a live object.
+        unsafe {
+            self.shown_category(help).is_some_and(|category| {
+                reflection::name_is(&(*category).name_private, FILE_CATEGORY)
+            })
+        }
+    }
+
+    /// The action names in `actions` (a `const TArray<FInputActionInfo>&` given to
+    /// [`AddActionsFn`]), in order.
+    ///
+    /// # Safety
+    /// `actions` must point to a live array of action infos. Game thread only.
+    pub unsafe fn action_names(&self, actions: *const u8) -> Vec<FName> {
+        // SAFETY: per the contract; each info is `info.size` bytes, its name at its reflected offset.
+        unsafe {
+            let array = actions.cast::<RawArray>().read();
+            if array.data.is_null() || array.num <= 0 {
+                return Vec::new();
+            }
+            (0..array.num as usize)
+                .map(|index| {
+                    array
+                        .data
+                        .add(index * self.info.size + self.info.name)
+                        .cast::<FName>()
+                        .read_unaligned()
+                })
+                .collect()
+        }
+    }
+
+    /// `actions` (as for [`Self::action_names`]) with infos for `ours` inserted before the info at
+    /// `at` (or at the end), run through `component`: the bytes of a new info array, for
+    /// [`InfoArray::new`].
+    ///
+    /// # Safety
+    /// As for [`Self::action_names`]; `component` must be a live input component.
+    pub unsafe fn insert_actions(
+        &self,
+        actions: *const u8,
+        at: usize,
+        component: *mut UObjectBase,
+        ours: &[FName],
+    ) -> InfoArray {
+        let size = self.info.size;
+        // SAFETY: per the contract; the game's infos are copied as plain bytes (a component
+        // pointer, a name and a flag: nothing owned), ours made as in `show_actions`.
+        unsafe {
+            let array = actions.cast::<RawArray>().read();
+            let count = if array.data.is_null() {
+                0
+            } else {
+                array.num.max(0) as usize
+            };
+            let game = core::slice::from_raw_parts(array.data.cast_const(), count * size);
+            let at = at.min(count);
+            let mut bytes = Vec::with_capacity((count + ours.len()) * size);
+            bytes.extend_from_slice(&game[..at * size]);
+            for name in ours {
+                let start = bytes.len();
+                bytes.resize(start + size, 0);
+                let info = bytes[start..].as_mut_ptr();
+                info.add(self.info.component)
+                    .cast::<*mut UObjectBase>()
+                    .write_unaligned(component);
+                info.add(self.info.name)
+                    .cast::<FName>()
+                    .write_unaligned(*name);
+            }
+            bytes.extend_from_slice(&game[at * size..]);
+            InfoArray {
+                count: (count + ours.len()) as i32,
+                bytes,
+                header: RawArray {
+                    data: core::ptr::null_mut(),
+                    num: 0,
+                    max: 0,
+                },
+            }
+        }
+    }
+
     /// How `params` (an `FBrActionParams` given to [`EXECUTE_ACTION`]) runs its action.
     ///
     /// # Safety
@@ -741,4 +849,44 @@ struct RawArray {
     data: *mut u8,
     num: i32,
     max: i32,
+}
+
+/// An array of action infos of ours ([`InputHelp::insert_actions`]), for a function that only
+/// reads it (a `const TArray<FInputActionInfo>&`): it stays ours, never resized or freed by the
+/// game.
+pub struct InfoArray {
+    bytes: Vec<u8>,
+    count: i32,
+    header: RawArray,
+}
+
+impl InfoArray {
+    /// The array, as a `const TArray<FInputActionInfo>&`, while `self` lives unmoved.
+    pub fn as_array(&mut self) -> *const u8 {
+        self.header = RawArray {
+            data: self.bytes.as_mut_ptr(),
+            num: self.count,
+            max: self.count,
+        };
+        (&raw const self.header).cast()
+    }
+}
+
+/// Finds `AddCategoriesAndActions`' stub among `update_actions`' calls: the function that reads
+/// the event's name `event` (a static `FName`, `mov rdx, [rip + disp32]` before
+/// `FindFunctionChecked`) from the exe's data. Names are compared by their numbers only, so other
+/// data read as a name is never looked up. After engine init (the name is made when the game
+/// starts).
+fn add_actions_stub(update_actions: *const u8, event: FName) -> Result<*const u8, String> {
+    sig::direct_calls_in_all_parts(update_actions)
+        .into_iter()
+        .filter(|&target| sig::is_function_start(target))
+        .find(|&target| {
+            sig::rip_loads(target).into_iter().any(|name| {
+                // SAFETY: `rip_loads` only gives addresses of 8 readable bytes in the exe's data.
+                let name = unsafe { name.cast::<FName>().read_unaligned() };
+                name.comparison_index == event.comparison_index && name.number == event.number
+            })
+        })
+        .ok_or_else(|| "AddCategoriesAndActions' stub isn't called by UpdateActions".into())
 }

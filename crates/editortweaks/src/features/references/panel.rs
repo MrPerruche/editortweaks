@@ -10,6 +10,9 @@
 //!   Not selectable or Visible (the setting [`select::SELECTABLE`] off or on), and **Hidden
 //!   references** to show again those made invisible (opacity 0, or hidden in the sidecar), which
 //!   can't be clicked.
+//! - **Opacity of all references**: a percentage multiplying every reference's own opacity (the
+//!   setting [`OPACITY_ALL`], kept for every vehicle, never in the sidecar). Hidden and ignored for
+//!   now ([`OPACITY_ALL_SHOWN`]).
 //!
 //! With references selected (clicked, see [`select`]), the panel shows them instead of the
 //! editor's settings, as it shows selected bricks (`settings_list::replace`): their color and
@@ -39,7 +42,7 @@ use super::{CODE, State, edit, files, received, select, state};
 use crate::features::editor_bounds;
 use crate::features::property_limits;
 use crate::features::settings_list;
-use crate::framework::settings::{Alternative, Choice};
+use crate::framework::settings::{Alternative, Choice, Count, Setting};
 use crate::game::property_reflection::{Color, List, Number, Row, Unit, Value};
 use crate::prelude::*;
 
@@ -70,6 +73,32 @@ type RowSpec = (
     Value,
     fn() -> bool,
 );
+
+/// Whether [`OPACITY_ALL`] is shown and applies. Off for now (2026-12-14): its place and whether
+/// to have it at all are to be decided in a later release. While off, a value already saved is
+/// kept in `EditorTweaks.ini` but ignored, so no reference is fainter with no row to change it.
+pub const OPACITY_ALL_SHOWN: bool = false;
+
+/// How opaque all references are, in percent of their own opacity: a setting, the side panel's
+/// "Opacity of all references" row (hidden: [`OPACITY_ALL_SHOWN`]).
+pub static OPACITY_ALL: Count = Count::new(
+    "ReferencesOpacity",
+    "Opacity of all references",
+    "Multiplies every reference's own opacity: lower it to see the bricks through all of them at once. 0 makes them all invisible.",
+    0,
+    100,
+    100,
+)
+.percent();
+
+/// [`OPACITY_ALL`] if it's shown ([`OPACITY_ALL_SHOWN`]), else 100.
+pub fn opacity_all() -> u32 {
+    if OPACITY_ALL_SHOWN {
+        OPACITY_ALL.get()
+    } else {
+        100
+    }
+}
 
 /// Whether new references link to their file or copy it, a setting.
 pub static ADD_AS: Choice = Choice::new(
@@ -218,6 +247,13 @@ pub(super) fn add() -> Result<(), String> {
     let mut general = Vec::new();
     for spec in &GENERAL {
         push_row(&mut general, spec);
+        // Right after the row showing or hiding them all.
+        if spec.0 == "ReferencesVisibility" && OPACITY_ALL_SHOWN {
+            match settings_list::setting_row(Setting::Count(&OPACITY_ALL)) {
+                Ok(row) => general.push(row),
+                Err(reason) => log!("no row {}: {reason}", OPACITY_ALL.name),
+            }
+        }
     }
     settings_list::add(EDITOR_SETTINGS, vec![(SECTION, general)])?;
 

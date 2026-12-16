@@ -116,14 +116,16 @@ impl Wanted {
         })
     }
 
-    /// The opacity, 0 to 1.
+    /// The opacity, 0 to 1: the reference's own, times the one of all references
+    /// (`panel::OPACITY_ALL`).
     fn opacity(&self) -> f32 {
         let opacity = self.reference.opacity;
-        if opacity.is_nan() {
+        let own = if opacity.is_nan() {
             1.0
         } else {
             opacity.clamp(0.0, 1.0)
-        }
+        };
+        own * super::panel::opacity_all() as f32 / 100.0
     }
 }
 
@@ -200,7 +202,16 @@ struct Shown {
     outlined_pieces: Option<usize>,
     /// For a model being built: when its read arrived, and how many pieces are left.
     building: Option<(Instant, usize)>,
+    /// For a model whose read failed: when, and how many reads failed. Read again after
+    /// [`RETRY_AFTER`], up to [`READ_TRIES`] reads: a file being written (exported or copied) fails
+    /// to read, and its stamp may not change afterwards.
+    failed: Option<(Instant, u32)>,
 }
+
+/// How long after a failed model read it's read again.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+/// How many times a model is read before giving up (until its file or settings change).
+const READ_TRIES: u32 = 3;
 
 /// A material, made when a piece first needs it, and again when it needs another kind of material
 /// ([`Appearance`]). Weak: nothing holds a material until a mesh uses it, so the engine may free it
@@ -298,7 +309,11 @@ impl Scene {
                 .any(|(other, other_key)| *other == id && other_key == key)
         };
         self.shown.retain(|shown| {
-            let keep = still_wanted(&shown.id, &shown.key);
+            let lost = shown.lost();
+            if lost {
+                log!("{}: its components were gone, built again", shown.name);
+            }
+            let keep = still_wanted(&shown.id, &shown.key) && !lost;
             if !keep {
                 // SAFETY: per the contract.
                 unsafe { destroy(code, shown) };
@@ -341,6 +356,20 @@ impl Scene {
                     unsafe { shown.update_materials(code, looks, editor) };
                 }
                 shown.own_visible = wanted.reference.visible;
+                if let (Some((failed_at, tries)), Some((path, _))) = (shown.failed, &wanted.file)
+                    && tries < READ_TRIES
+                    && failed_at.elapsed() >= RETRY_AFTER
+                {
+                    log!("{}: reading it again", shown.name);
+                    shown.failed = Some((Instant::now(), tries));
+                    loading::start(
+                        shown.id.clone(),
+                        key.clone(),
+                        path.clone(),
+                        wanted.reference.import.unwrap_or_default(),
+                        loads.clone(),
+                    );
+                }
                 continue;
             }
             let mut shown = Shown {
@@ -362,6 +391,7 @@ impl Scene {
                 outline: Vec::new(),
                 outlined_pieces: None,
                 building: None,
+                failed: None,
             };
             match (&wanted.file, wanted.reference.kind) {
                 (None, _) => log!(
@@ -400,7 +430,14 @@ impl Scene {
         let model = match loaded.result {
             Ok(model) => model,
             Err(reason) => {
-                log!("{}: {reason}", shown.name);
+                let tries = shown.failed.map_or(0, |(_, tries)| tries) + 1;
+                let again = if tries < READ_TRIES {
+                    ", read again soon"
+                } else {
+                    ""
+                };
+                log!("{}: {reason}{again}", shown.name);
+                shown.failed = Some((Instant::now(), tries));
                 return;
             }
         };
@@ -421,6 +458,7 @@ impl Scene {
             .chain([Material::new(DEFAULT_COLOR, None)])
             .collect();
         let default = shown.materials.len() - 1;
+        shown.failed = None;
         shown.building = Some((Instant::now(), model.pieces.len()));
         for piece in &model.pieces {
             let material = piece
@@ -697,6 +735,17 @@ impl Shown {
             (unsafe { WeakObject::new(made) }, wanted)
         });
         made
+    }
+
+    /// Whether every component it was built with is gone, though it wasn't removed: destroyed with
+    /// an editor that another took the place of in memory, so it wasn't told apart (it's then
+    /// built again; it disappeared when re-entering the editor).
+    fn lost(&self) -> bool {
+        !self.pieces.is_empty()
+            && self
+                .pieces
+                .iter()
+                .all(|piece| piece.component.get_live().is_none())
     }
 
     /// Keeps `component` (just made, showing `mesh`) as a piece using material `index`, placed,

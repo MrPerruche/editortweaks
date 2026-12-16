@@ -1,6 +1,8 @@
 //! Others' cameras, shown in their colors (`coop::presence`): a small pyramid where each one looks
-//! from, pointing where it looks, its little roof up, drawn with the line batcher (hidden behind
-//! bricks unless [`THROUGH_BRICKS`]). The local camera goes out as it moves.
+//! from, pointing where it looks, its little roof up, and a wireframe sphere around where it looks
+//! from (three circles turning with the camera), drawn with the line batcher (hidden behind bricks
+//! unless [`THROUGH_BRICKS`]). Their sizes are settings ([`MARKER_SIZE`], [`SPHERE_SIZE`]). The
+//! local camera goes out as it moves.
 //!
 //! Views travel in the editor's space, the bricks' space, the same for everyone wherever their
 //! editor stands or however it's turned (`features/map_in_editor`). The local camera's place is
@@ -29,7 +31,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use super::changes::Object;
 use super::log::coop_log;
 use super::presence::linear;
-use crate::framework::settings::Toggle;
+use crate::framework::settings::{Count, Toggle};
 use crate::game::actor::{self, Actors};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_camera;
@@ -46,8 +48,10 @@ const LAYER: &str = "coop cameras";
 const DEPTH: f64 = 60.0;
 const HALF_WIDTH: f64 = 40.0;
 const HALF_HEIGHT: f64 = 25.0;
-/// How many lines a marker has.
+/// How many lines a marker's pyramid has.
 const MARKER_EDGES: usize = 10;
+/// How many lines each of a sphere's three circles has.
+const CIRCLE_EDGES: usize = 24;
 /// A name's letters' height, and the gap between the top of its marker and the name (cm).
 const LABEL_SIZE: f32 = 14.0;
 const LABEL_GAP: f64 = 10.0;
@@ -74,6 +78,28 @@ pub static THROUGH_BRICKS: Toggle = Toggle::new(
     "Other players' camera markers show through bricks. Off: bricks hide them.",
     false,
 );
+
+/// How large others' camera pyramids are, in percent of their usual size.
+pub static MARKER_SIZE: Count = Count::new(
+    "CoopCameraMarkerSize",
+    "Others' camera size",
+    "How large other players' camera markers (the pyramids) are, compared with their usual size.",
+    25,
+    400,
+    100,
+)
+.percent();
+
+/// The radius of the sphere around others' cameras (cm); 0 shows none.
+pub static SPHERE_SIZE: Count = Count::new(
+    "CoopCameraSphereSize",
+    "Others' camera sphere",
+    "The radius of the sphere around other players' cameras. 0 shows no sphere.",
+    0,
+    200,
+    20,
+)
+.centimeters();
 
 /// The game code showing cameras needs (after engine init).
 pub struct Kit {
@@ -349,14 +375,18 @@ impl Cameras {
         let mut anchors = Vec::new();
         for (&slot, (shown, _)) in &self.views {
             let color = presence::color_of(&self.slots, slot).1.map(linear);
-            let edges = marker(*shown);
+            let mut edges = marker(*shown, f64::from(MARKER_SIZE.get()) / 100.0);
             anchors.push((slot, label_anchor(&edges)));
-            let in_world = edges.map(|[start, end]| {
-                [
-                    math::add(origin, turn.rotate(start)),
-                    math::add(origin, turn.rotate(end)),
-                ]
-            });
+            edges.extend(sphere(*shown, f64::from(SPHERE_SIZE.get())));
+            let in_world: Vec<[Vec3; 2]> = edges
+                .into_iter()
+                .map(|[start, end]| {
+                    [
+                        math::add(origin, turn.rotate(start)),
+                        math::add(origin, turn.rotate(end)),
+                    ]
+                })
+                .collect();
             lines.extend(outlined_lines(&in_world, viewer, color));
         }
         // SAFETY: the current world's batcher.
@@ -545,7 +575,7 @@ fn outlined_lines(edges: &[[Vec3; 2]], viewer: Option<Vec3>, color: [f32; 3]) ->
 }
 
 /// Where a marker's name goes in the editor's space: above the marker, over its middle.
-fn label_anchor(edges: &[[Vec3; 2]; MARKER_EDGES]) -> Vec3 {
+fn label_anchor(edges: &[[Vec3; 2]]) -> Vec3 {
     let points = edges.iter().flatten();
     let count = (edges.len() * 2).max(1) as f64;
     let (x, y) = points
@@ -555,27 +585,33 @@ fn label_anchor(edges: &[[Vec3; 2]; MARKER_EDGES]) -> Vec3 {
     [x / count, y / count, top + LABEL_GAP]
 }
 
-/// A camera's marker in the editor's space: a pyramid from the camera along where it looks, and a
-/// little roof on its base's top edge, so which way is up shows.
-fn marker(view: View) -> [[Vec3; 2]; MARKER_EDGES] {
-    let apex = math::widen(view.location);
+/// A camera's axes in the editor's space: where it looks, its right and its up.
+fn axes(view: View) -> [Vec3; 3] {
     let forward = math::normalized(math::widen(view.forward)).unwrap_or([1.0, 0.0, 0.0]);
     // Unreal's axes: X forward, Y right, Z up. Looking straight up or down, right is the editor's.
     let right = math::normalized(math::cross([0.0, 0.0, 1.0], forward)).unwrap_or([0.0, 1.0, 0.0]);
     let up = math::cross(forward, right);
-    let center = math::add(apex, math::scale(forward, DEPTH));
+    [forward, right, up]
+}
+
+/// A camera's marker in the editor's space, `scale` times its usual size: a pyramid from the
+/// camera along where it looks, and a little roof on its base's top edge, so which way is up shows.
+fn marker(view: View, scale: f64) -> Vec<[Vec3; 2]> {
+    let apex = math::widen(view.location);
+    let [forward, right, up] = axes(view);
+    let center = math::add(apex, math::scale(forward, DEPTH * scale));
     let at = |x: f64, y: f64| {
         math::add(
             center,
             math::add(
-                math::scale(right, x * HALF_WIDTH),
-                math::scale(up, y * HALF_HEIGHT),
+                math::scale(right, x * HALF_WIDTH * scale),
+                math::scale(up, y * HALF_HEIGHT * scale),
             ),
         )
     };
     let corners = [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)];
     let roof = at(0.0, 1.8);
-    [
+    let edges: [[Vec3; 2]; MARKER_EDGES] = [
         [apex, corners[0]],
         [corners[0], corners[1]],
         [apex, corners[1]],
@@ -586,5 +622,31 @@ fn marker(view: View) -> [[Vec3; 2]; MARKER_EDGES] {
         [corners[3], corners[0]],
         [at(-0.5, 1.0), roof],
         [at(0.5, 1.0), roof],
-    ]
+    ];
+    edges.to_vec()
+}
+
+/// A wireframe sphere of `radius` (cm) around where a camera looks from, in the editor's space:
+/// three circles across its axes, so it turns with the camera. None for a radius of 0.
+fn sphere(view: View, radius: f64) -> Vec<[Vec3; 2]> {
+    if radius <= 0.0 {
+        return Vec::new();
+    }
+    let center = math::widen(view.location);
+    let [forward, right, up] = axes(view);
+    let mut edges = Vec::with_capacity(3 * CIRCLE_EDGES);
+    for (a, b) in [(forward, right), (right, up), (up, forward)] {
+        let point = |step: usize| {
+            let angle = step as f64 * core::f64::consts::TAU / CIRCLE_EDGES as f64;
+            math::add(
+                center,
+                math::add(
+                    math::scale(a, radius * angle.cos()),
+                    math::scale(b, radius * angle.sin()),
+                ),
+            )
+        };
+        edges.extend((0..CIRCLE_EDGES).map(|step| [point(step), point(step + 1)]));
+    }
+    edges
 }

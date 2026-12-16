@@ -107,7 +107,20 @@ pub struct Count {
     pub description: &'static str,
     pub min: u32,
     pub max: u32,
+    /// What the number is, for its slider to show its unit.
+    pub unit: CountUnit,
     value: AtomicU32,
+}
+
+/// What a [`Count`] counts, so its slider shows the unit (not in its name).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountUnit {
+    /// A plain number.
+    Plain,
+    /// Percent: 100 is shown as 100 %.
+    Percent,
+    /// Centimeters, shown as distances are in the player's units.
+    Centimeters,
 }
 
 impl Count {
@@ -127,7 +140,24 @@ impl Count {
             description,
             min,
             max,
+            unit: CountUnit::Plain,
             value: AtomicU32::new(default),
+        }
+    }
+
+    /// The same count, in percent.
+    pub const fn percent(self) -> Self {
+        Self {
+            unit: CountUnit::Percent,
+            ..self
+        }
+    }
+
+    /// The same count, in centimeters.
+    pub const fn centimeters(self) -> Self {
+        Self {
+            unit: CountUnit::Centimeters,
+            ..self
         }
     }
 

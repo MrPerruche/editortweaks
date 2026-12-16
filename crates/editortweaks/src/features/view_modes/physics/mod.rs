@@ -363,7 +363,7 @@ pub fn after_tick(editor: *mut UObjectBase, _delta: f32) {
             let (found, inputs, ball) = code.centers(&view, selected);
             state.centers = found;
             if let Some(lift_drag) = &code.lift_drag {
-                state.lift_drag.set_inputs(lift_drag, inputs, ball);
+                state.lift_drag.set_inputs(lift_drag, editor, inputs, ball);
             }
             state.revision += 1;
         }

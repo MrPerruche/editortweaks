@@ -44,7 +44,7 @@ use core::ffi::c_void;
 
 use crate::framework::patch;
 use crate::framework::sig::{self, CodeShape, FunctionSig};
-use crate::game::slate::{self, Geometry, PointerEvent};
+use crate::game::slate::{Geometry, PointerEvent};
 
 /// The start of `NativeOnMouseMove`: testing `bDragging` (the flags byte's offset at +2).
 pub const DRAGGING_CHECK: FunctionSig = FunctionSig {
@@ -119,9 +119,7 @@ impl DragModes {
     pub fn is_absolute(&self, value_type: u8, modifier_keys: u16) -> bool {
         let fast = !(self.first_relative..self.first_relative.saturating_add(RELATIVE_TYPES))
             .contains(&value_type);
-        let shift = modifier_keys & slate::SHIFT != 0;
-        let control = modifier_keys & slate::CONTROL != 0;
-        !shift && fast != control
+        slider_math::is_absolute(fast, modifier_keys)
     }
 }
 
@@ -187,6 +185,23 @@ impl MouseDrag {
     pub unsafe fn is_dragging(&self, slider: *const c_void) -> bool {
         // SAFETY: per the contract; the offset comes from the slider's own code.
         unsafe { slider.byte_add(self.dragging).cast::<u8>().read() & 1 != 0 }
+    }
+
+    /// Starts or stops `slider`'s drag as far as its mouse move handler sees, as `OnDragged` and
+    /// `OnReleased` set and clear it (bit 0 of the flags byte, the other bits kept).
+    ///
+    /// # Safety
+    /// As for [`Self::is_dragging`]; game thread only.
+    pub unsafe fn set_dragging(&self, slider: *mut c_void, dragging: bool) {
+        // SAFETY: as for `is_dragging`.
+        unsafe {
+            let flags = slider.byte_add(self.dragging).cast::<u8>();
+            flags.write(if dragging {
+                flags.read() | 1
+            } else {
+                flags.read() & !1
+            });
+        }
     }
 
     /// The value being dragged to, before snapping (`DragValue`).

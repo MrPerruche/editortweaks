@@ -25,7 +25,7 @@ pub const VEHICLE_FILE: &str = "Vehicle.brv";
 
 /// Where the game saves vehicles: `SavedRemastered\Vehicles` in its local data, one folder per
 /// vehicle named after its local id.
-fn vehicles_folder() -> Option<PathBuf> {
+pub fn vehicles_folder() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join(r"BrickRigs\SavedRemastered\Vehicles"))
 }

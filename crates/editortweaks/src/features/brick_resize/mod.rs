@@ -488,6 +488,10 @@ struct Drag {
     snapper: Snapper,
     /// Whether it snaps.
     snap_key: SnapKey,
+    /// Whether it goes by the bricks' models ([`keybinds::MODEL_EDITING`]), lingering as the snap
+    /// key does: letting go of it a moment before the button kept the drag but snapped to the
+    /// boxes, turning what was dropped back.
+    model_key: SnapKey,
     /// What it goes on while held.
     held_by: HeldBy,
     action: Action,
@@ -503,7 +507,7 @@ enum HeldBy {
 
 /// Whether a drag snaps: while the snap key is held, and after it goes up until the mouse moves
 /// [`SNAP_LINGER_PIXELS`] away from where it was then. Letting go of the key a split second before
-/// the button then doesn't unsnap what's dropped.
+/// the button then doesn't unsnap what's dropped. The model key lingers the same way.
 #[derive(Default)]
 struct SnapKey {
     /// Where the mouse was when snapping with the key held last (screen pixels); `None` once
@@ -1643,6 +1647,7 @@ impl State {
             pointer: Pointer::new(hover.view.mouse),
             snapper: Snapper::default(),
             snap_key: SnapKey::default(),
+            model_key: SnapKey::default(),
             held_by: HeldBy::Select,
             action: Action::Resize(resizing),
         });
@@ -1689,6 +1694,7 @@ impl State {
                 pointer: Pointer::new(view.mouse),
                 snapper: Snapper::default(),
                 snap_key: SnapKey::default(),
+                model_key: SnapKey::default(),
                 held_by: HeldBy::Select,
                 action: Action::Curve(editing),
             });
@@ -1748,6 +1754,7 @@ impl State {
                 pointer: Pointer::new(hover.view.mouse),
                 snapper: Snapper::default(),
                 snap_key: SnapKey::default(),
+                model_key: SnapKey::default(),
                 held_by: HeldBy::Select,
                 action: Action::Spinner(SpinnerEditing {
                     brick: edited_brick,
@@ -1839,6 +1846,7 @@ impl State {
             pointer: Pointer::new(hover.view.mouse),
             snapper: Snapper::default(),
             snap_key: SnapKey::default(),
+            model_key: SnapKey::default(),
             held_by,
             action: Action::Move(moving),
         });
@@ -1909,7 +1917,7 @@ impl State {
         let (Some(scene), Some(drag)) = (&self.scene, &mut self.drag) else {
             return;
         };
-        let models = self.on_models;
+        let models = drag.model_key.snapping(self.on_models, view.mouse);
         let snapping = drag
             .snap_key
             .snapping(keybinds::SNAP_RESIZE.is_held(), view.mouse);
@@ -2936,6 +2944,13 @@ fn draw_moving(drawing: &mut Drawing, moving: &Moving) {
     }
 }
 
+/// How far beside the mouse (pixels) the ray goes that finds the eye with the mouse's (see
+/// [`view`]): far enough for the two to meet at a clear angle, even zoomed in.
+const EYE_PIXELS: f32 = 400.0;
+/// The farthest the eye is behind the rays' start (the near plane's distance, about 10 cm): past
+/// that, the rays are taken as parallel.
+const MOST_NEAR_CM: f64 = 1000.0;
+
 /// The ray and pixel size at screen position `mouse` this frame, in the vehicle (at `vehicle` in
 /// the world).
 ///
@@ -2961,11 +2976,19 @@ unsafe fn view(
     let down = ray_at([mouse[0], mouse[1] + 1.0])?;
     let step_right = geometry::sub(right.direction, ray.direction);
     let step_down = geometry::sub(down.direction, ray.direction);
+    // The rays start on the near plane, a little in front of the eye, and sizes on the screen go by
+    // the distance to the eye: from the rays' start, marks shrank close up (to a tenth just past
+    // the near plane). The eye is where the mouse's ray meets one far beside it, behind its start;
+    // in the orthographic view the rays are parallel and start where they're seen from.
+    let aside = ray_at([mouse[0] + EYE_PIXELS, mouse[1]])?;
+    let camera = geometry::closest_on_line(&aside, ray.origin, ray.direction)
+        .filter(|&along| (-MOST_NEAR_CM..=0.0).contains(&along))
+        .map_or(ray.origin, |along| geometry::along(&ray, along));
     Some(View {
         mouse,
         ray,
         pixels: PixelSize {
-            camera: ray.origin,
+            camera,
             per_distance: geometry::length(step_right),
             right: geometry::normalized(step_right)?,
             down: geometry::normalized(step_down)?,

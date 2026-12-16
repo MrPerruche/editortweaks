@@ -5,7 +5,8 @@
 //!   by that scale. The engine keeps instance scales as half floats (11 significant bits): past
 //!   2048 cells, or 683 at 15 and 30 cm spacing, they round, and the markers slide off their
 //!   connectors toward the far end. Rectangles longer than [`MOST_CELLS`] are cut into pieces at
-//!   whole cells, which tile the same markers with exact scales.
+//!   whole cells, which tile the same markers with exact scales. A brick gets [`MOST_PIECES`] at
+//!   most: past that (a giant brick), pieces get longer and their markers may slide a little.
 //! - With [`AXIS_COLORS`], they're colored by the axis they face: red X, green Y, blue Z, paler
 //!   where hovering a size slider changes them (the game: gray, and yellow). The material takes two
 //!   colors, so each axis gets a component of its own, attached to the game's, which is emptied.
@@ -54,9 +55,11 @@ const MOST_CELLS: u32 = 512;
 /// The same on a slanted face, whose rotation isn't exact as half floats: there, every piece is a
 /// little off in proportion to its size, a 64th of a cell at most.
 const MOST_SLANTED_CELLS: u32 = 64;
-/// The most pieces one instance is cut into; past that (a face hundreds of thousands of cells
-/// long), it's left whole rather than refilled with that many calls.
-const MOST_PIECES: usize = 4096;
+/// The most pieces a brick's markers are cut into, all faces together. Each costs four calls into
+/// the game every time the markers are updated (selecting the brick, changing its size, hovering a
+/// size slider): a giant brick's thousands froze the editor. Past it, pieces span a power of two
+/// times [`MOST_CELLS`] (see [`stretch`]).
+const MOST_PIECES: usize = 256;
 /// How close to 1 a rotated axis must be to count as one of the brick's.
 const ALIGNED: f64 = 1.0 - 1e-5;
 
@@ -188,7 +191,16 @@ impl Code {
                 FIRST_UNREAD.call_once(|| log!("markers left as they are: unexpected instances"));
                 return;
             };
-            let pieces: Vec<Instance> = instances.iter().flat_map(|&one| pieces(one)).collect();
+            let layouts: Vec<Option<Layout>> = instances.iter().map(layout).collect();
+            let stretch = stretch(&layouts);
+            let pieces: Vec<Instance> = instances
+                .iter()
+                .zip(&layouts)
+                .flat_map(|(&one, layout)| match layout {
+                    Some(layout) => pieces(one, layout, stretch),
+                    None => vec![one],
+                })
+                .collect();
             if !AXIS_COLORS.get() {
                 if pieces.len() != instances.len() {
                     self.connectors.clear(component);
@@ -346,15 +358,37 @@ fn facing(instance: &Instance) -> usize {
         .unwrap_or(2)
 }
 
-/// `instance` cut into pieces at whole cells, so that no piece spans more than [`MOST_CELLS`] (or
-/// [`MOST_SLANTED_CELLS`]) along a side; itself if it doesn't.
-fn pieces(instance: Instance) -> Vec<Instance> {
+/// How an instance is cut: its sides' directions and scales, its length along them in cells, the
+/// size of a cell, and the most cells a piece spans when nothing is stretched.
+struct Layout {
+    spacing: f64,
+    sides: [[f64; 3]; 2],
+    scale: [f64; 2],
+    cells: [u32; 2],
+    most: u32,
+}
+
+impl Layout {
+    /// The most cells a piece spans when `stretch`ed.
+    fn most(&self, stretch: u32) -> u32 {
+        self.most.saturating_mul(stretch)
+    }
+
+    /// How many pieces the instance is cut into when `stretch`ed (1: left whole).
+    fn count(&self, stretch: u32) -> usize {
+        let most = self.most(stretch);
+        let [x, y] = self.cells.map(|cells| cells.div_ceil(most) as usize);
+        x.saturating_mul(y)
+    }
+}
+
+/// `instance`'s layout, or `None` if it can't be cut (its cell size is unknown).
+fn layout(instance: &Instance) -> Option<Layout> {
     let spacing = KIND_SPACING_CM / f64::from(instance.data[0]);
     if !spacing.is_finite() || spacing <= 0.0 {
-        return vec![instance];
+        return None;
     }
-    let transform = instance.transform;
-    let rotation = Quat::widen(transform.rotation);
+    let rotation = Quat::widen(instance.transform.rotation);
     let sides = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|side| rotation.rotate(side));
     let aligned = [[0.0, 0.0, 1.0]]
         .into_iter()
@@ -365,15 +399,49 @@ fn pieces(instance: Instance) -> Vec<Instance> {
     } else {
         MOST_SLANTED_CELLS
     };
-    let scale = [0, 1].map(|side| f64::from(transform.scale[side]));
+    let scale = [0, 1].map(|side| f64::from(instance.transform.scale[side]));
     let cells = scale.map(|scale| (scale.abs() * MESH_CM / spacing).round().max(1.0) as u32);
-    if cells.iter().all(|&cells| cells <= most) {
+    Some(Layout {
+        spacing,
+        sides,
+        scale,
+        cells,
+        most,
+    })
+}
+
+/// The smallest power of two by which the pieces of a brick's instances (`layouts`) must be
+/// longer to be [`MOST_PIECES`] at most in all (1: as long as exact scales allow).
+fn stretch(layouts: &[Option<Layout>]) -> u32 {
+    let total = |stretch: u32| -> usize {
+        layouts
+            .iter()
+            .map(|layout| layout.as_ref().map_or(1, |layout| layout.count(stretch)))
+            .sum()
+    };
+    let mut stretch = 1;
+    // Stops once every instance is left whole: more stretching changes nothing.
+    while total(stretch) > MOST_PIECES.max(layouts.len()) && stretch < 1 << 31 {
+        stretch *= 2;
+    }
+    stretch
+}
+
+/// `instance` cut into pieces at whole cells, so that no piece spans more than `stretch` times
+/// [`MOST_CELLS`] (or [`MOST_SLANTED_CELLS`]) along a side; itself if it doesn't.
+fn pieces(instance: Instance, layout: &Layout, stretch: u32) -> Vec<Instance> {
+    let most = layout.most(stretch);
+    if layout.cells.iter().all(|&cells| cells <= most) {
         return vec![instance];
     }
-    let [runs_x, runs_y] = cells.map(|cells| runs(cells, most));
-    if runs_x.len() * runs_y.len() > MOST_PIECES {
-        return vec![instance];
-    }
+    let Layout {
+        spacing,
+        sides,
+        scale,
+        ..
+    } = *layout;
+    let [runs_x, runs_y] = layout.cells.map(|cells| runs(cells, most));
+    let transform = instance.transform;
     let middle = math::widen([
         transform.translation[0],
         transform.translation[1],

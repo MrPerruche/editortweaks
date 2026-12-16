@@ -1013,6 +1013,29 @@ impl Function {
         }
     }
 
+    /// The kind of the function's return value (e.g. `"BoolProperty"`), if it has one: `Err` if
+    /// it isn't one of `plain`, kinds that zeroed memory makes valid and that need no freeing.
+    pub fn return_kind(&self, plain: &[&'static str]) -> Result<Option<&'static str>, String> {
+        // SAFETY: a live function record; its property records live as long as it.
+        unsafe {
+            let Some(returned) = properties(self.function.cast())
+                .find(|&property| name_is(&(*property).field.name_private, "ReturnValue"))
+            else {
+                return Ok(None);
+            };
+            if let Some(kind) = plain.iter().find(|kind| is_kind(returned, kind)) {
+                return Ok(Some(kind));
+            }
+            let class = (*returned).field.class_private;
+            let kind = if class.is_null() {
+                "?".to_owned()
+            } else {
+                name_text(&(*class).name)
+            };
+            Err(format!("{}: returns a {kind}", self.name))
+        }
+    }
+
     /// The offsets of the function's parameters, checked to be, in order, properties of `kinds`.
     /// For a function whose parameter names are unknown.
     #[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]

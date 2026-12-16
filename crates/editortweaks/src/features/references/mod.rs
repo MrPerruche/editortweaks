@@ -37,7 +37,7 @@ pub mod received;
 mod scene;
 mod select;
 mod undo;
-mod vehicle;
+pub(super) mod vehicle;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -89,10 +89,11 @@ pub static SETTINGS: [Section; 1] = [Section {
         crate::framework::settings::Setting::Choice(&panel::ADD_AS),
         crate::framework::settings::Setting::Choice(&looks::SEE_THROUGH_LOOK),
     ],
-    // The side panel's "Show references" row sets it.
-    unlisted: &[crate::framework::settings::Setting::Toggle(
-        &select::SELECTABLE,
-    )],
+    // The side panel's "Show references" and "Opacity of all" rows set them.
+    unlisted: &[
+        crate::framework::settings::Setting::Toggle(&select::SELECTABLE),
+        crate::framework::settings::Setting::Count(&panel::OPACITY_ALL),
+    ],
 }];
 
 /// The game code this feature uses, found at engine init.
@@ -126,6 +127,8 @@ struct State {
     /// Found at the first editor tick (`None` with the reason logged if missing).
     looks: Option<Result<Looks, ()>>,
     last_poll: Option<Instant>,
+    /// [`panel::OPACITY_ALL`] when last shown: a change shows at once, not at the next poll.
+    opacity_all: Option<u32>,
     /// The editor's file info last seen, for the log.
     file_info: Option<FileInfo>,
     /// The open vehicle's folder, if it's saved.
@@ -201,6 +204,7 @@ impl State {
             editor: None,
             looks: None,
             last_poll: None,
+            opacity_all: None,
             file_info: None,
             folder: None,
             sidecar: Sidecar {
@@ -471,8 +475,12 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let state = &mut *guard;
 
-    if !state.editor.as_ref().is_some_and(|known| known.is(editor)) {
-        // A new editor: what was shown went with the old one.
+    if !state
+        .editor
+        .as_ref()
+        .is_some_and(|known| known.is(editor) && known.get_live().is_some())
+    {
+        // A new editor (possibly where a destroyed one was): what was shown went with the old one.
         state.flush();
         // SAFETY: on the game thread; only components still alive are destroyed.
         unsafe { state.scene.clear(code) };
@@ -543,6 +551,10 @@ unsafe fn tick(
         }
     }
 
+    let opacity_all = panel::opacity_all();
+    if state.opacity_all.replace(opacity_all) != Some(opacity_all) {
+        state.last_poll = None;
+    }
     if state.last_poll.is_none_or(|last| last.elapsed() >= POLL) {
         state.last_poll = Some(Instant::now());
         // SAFETY: the live editor, on the game thread.
