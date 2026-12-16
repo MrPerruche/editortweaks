@@ -20,6 +20,7 @@ mod natural;
 mod nav;
 mod paging;
 mod path;
+mod pick;
 mod store;
 mod tree;
 
@@ -33,5 +34,6 @@ pub use natural::natural_cmp;
 pub use nav::{History, Location, ROOT_LABEL, UNCATEGORIZED_LABEL, breadcrumbs};
 pub use paging::page_range;
 pub use path::{FolderPath, MAX_DEPTH, MAX_NAME_CHARS, PathError, clean_name};
+pub use pick::to_add;
 pub use store::{Category, FILE_VERSION, ParseError, Parsed, Store};
 pub use tree::{FolderError, Origin, Tree, VehicleEntry};

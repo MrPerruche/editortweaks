@@ -90,7 +90,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "coop"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide 0.8.9",
 ]
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "editortweaks"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "brickrust",
  "brickworks",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "model_io"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jpeg-encoder",
  "meshopt",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "release_check"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "rustc-demangle"
@@ -394,7 +394,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slider_math"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "syn"
@@ -485,7 +485,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "typed_formula"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "unicode-ident"
@@ -495,7 +495,7 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 
 [[package]]
 name = "vehicle_folders"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "toml",

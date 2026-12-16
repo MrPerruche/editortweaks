@@ -341,11 +341,7 @@ unsafe fn result_rows(results: *const ResultArray) -> Vec<*const u8> {
         return Vec::new();
     };
     // SAFETY: per the contract.
-    let (data, count) = unsafe { ((*results).data, (*results).num) };
-    let count = usize::try_from(count).unwrap_or(0);
-    (0..count)
-        .map(|index| data.wrapping_add(index * items.rows.size).cast_const())
-        .collect()
+    unsafe { (*results).rows(items.rows.size) }
 }
 
 /// The Local page `pending` asks for, out of every local item (`rows`, in the game's sort order).

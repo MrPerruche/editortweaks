@@ -1007,3 +1007,17 @@ fn a_folder_without_a_time_stays_without() {
     assert_eq!(tree.folder_created(&path("Props")), None);
     assert_eq!(creation_times(&tree), [("Trucks".to_owned(), 300)]);
 }
+
+// ---- is_in ----
+
+#[test]
+fn is_in_takes_subfolders_but_not_parents() {
+    let mut tree = sample();
+    tree.move_vehicle("1", Some(&path("Planes"))).unwrap();
+    tree.move_vehicle("2", Some(&path("Planes/Jets"))).unwrap();
+    assert!(tree.is_in("1", &path("planes")));
+    assert!(tree.is_in("2", &path("Planes")));
+    assert!(!tree.is_in("1", &path("Planes/Jets")));
+    assert!(!tree.is_in("2", &path("Trucks")));
+    assert!(!tree.is_in("unfiled", &path("Planes")));
+}

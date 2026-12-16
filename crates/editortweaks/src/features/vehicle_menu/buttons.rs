@@ -1,6 +1,8 @@
 //! Our buttons in the vehicle browser's left panel, after the game's (Local and Subscribed lists): New folder
 //! while nothing is selected (the folder made is selected, to name it in the side panel:
-//! `details`); for the selected vehicle or folder tile Pin / Unpin, Delete folder for a folder.
+//! `details`); for the selected vehicle or folder tile Pin / Unpin, Delete folder for a folder; where
+//! the menu picks a list of vehicles (the server's whitelist), Select all / Unselect all for a folder
+//! (`picker`).
 //! Moving is dragging (`drag`). The panel makes its buttons in `UpdateButtons`, then pools the
 //! rest: ours go in just before (`menu_buttons::before_pooling`), at the end; once pooled, Pin /
 //! Unpin moves right before the game's Duplicate (after Spawn and its spawn mode), found by its
@@ -15,7 +17,7 @@ use brickrust::ue::fname::FName;
 use vehicle_folders::{FolderError, FolderPath, Location, NEW_FOLDER_NAME, Tree, ViewMode};
 
 use super::tiles::{self, Refresh, Tile};
-use super::{BROWSERS, ITEMS, category_of, save, view_mode, with_state};
+use super::{BROWSERS, ITEMS, category_of, picker, save, view_mode, with_state};
 use crate::features::menu_buttons;
 use crate::framework::clock;
 use crate::game::button_key::ButtonKeys;
@@ -34,14 +36,19 @@ enum Action {
     Pin,
     Unpin,
     DeleteFolder,
+    /// The folder's vehicles picked, unpicked.
+    SelectAll,
+    UnselectAll,
 }
 
 impl Action {
-    const ALL: [Action; 4] = [
+    const ALL: [Action; 6] = [
         Action::NewFolder,
         Action::Pin,
         Action::Unpin,
         Action::DeleteFolder,
+        Action::SelectAll,
+        Action::UnselectAll,
     ];
 
     /// The button's text and icon (a texture of the game's).
@@ -52,6 +59,9 @@ impl Action {
             Action::Pin => ("Pin", "T_PinRoot.T_PinRoot"),
             Action::Unpin => ("Unpin", "T_PinRoot.T_PinRoot"),
             Action::DeleteFolder => ("Delete folder", "T_DeleteFile.T_DeleteFile"),
+            // The game's icons for its own Select and Clear selection there.
+            Action::SelectAll => ("Select all", "T_Confirm.T_Confirm"),
+            Action::UnselectAll => ("Unselect all", "T_Cancel.T_Cancel"),
         };
         // Leaked once per action at start: the icon paths live as long as the game.
         (text, Box::leak(format!("{ICONS}{icon}").into_boxed_str()))
@@ -61,8 +71,8 @@ impl Action {
     /// folder red, the rest the default.
     fn style(self, styles: &ColorStyleValues) -> u8 {
         match self {
-            Action::NewFolder => styles.positive,
-            Action::DeleteFolder => styles.negative,
+            Action::NewFolder | Action::SelectAll => styles.positive,
+            Action::DeleteFolder | Action::UnselectAll => styles.negative,
             _ => styles.default,
         }
     }
@@ -195,6 +205,11 @@ fn make(panel: *mut UObjectBase) {
     // SAFETY: as above.
     let target = unsafe { target(browser) };
     let folders = view_mode() != ViewMode::Off;
+    let offer = match &target {
+        // SAFETY: as above.
+        Some(Target::Folder(path)) => unsafe { picker::offer(browser, path) },
+        _ => picker::Offer::default(),
+    };
     let actions = with_state(|state| {
         let tree = state.tree();
         let mut actions = Vec::new();
@@ -210,6 +225,12 @@ fn make(panel: *mut UObjectBase) {
                 });
             }
             Some(Target::Folder(path)) => {
+                if offer.add {
+                    actions.push(Action::SelectAll);
+                }
+                if offer.clear {
+                    actions.push(Action::UnselectAll);
+                }
                 actions.push(if tree.is_folder_pinned(path) {
                     Action::Unpin
                 } else {
@@ -320,6 +341,20 @@ fn clicked(button: *mut UObjectBase) {
         }
         target(browser)
     };
+    if let (Action::SelectAll | Action::UnselectAll, Some(Target::Folder(path))) = (action, &target)
+    {
+        // SAFETY: as above.
+        unsafe {
+            if action == Action::SelectAll {
+                picker::select_all(browser, path);
+            } else {
+                picker::unselect_all(browser, path);
+            }
+        }
+        // The game's buttons too: its Clear selection comes and goes with the vehicles picked.
+        tiles::show_next_frame(Refresh::ButtonsOnly);
+        return;
+    }
     act(action, target);
 }
 

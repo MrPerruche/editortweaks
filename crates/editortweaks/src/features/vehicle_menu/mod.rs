@@ -1,5 +1,4 @@
-//! The vehicle menu's folders and pins (work in progress, only in `--vehicle-menu` builds). See
-//! `docs/vehicle-menu.md`.
+//! The vehicle menu's folders and pins. See `docs/vehicle-menu.md`.
 //!
 //! - [`listing`]: the Local and Subscribed lists show one folder level, pins first, a page at a time
 //!   (ours).
@@ -10,6 +9,7 @@
 //! - [`details`]: the selected folder in the details column (the header, Rename and its times).
 //! - [`bar`]: the navigation bar above the list (Back, Forward, Up, the path).
 //! - [`drag`]: dragging vehicles and folders onto folders.
+//! - [`picker`]: a folder's vehicles added to the server's vehicle whitelist at once.
 //! - [`subscribed`]: the Subscribed list as one Steam query for every subscribed item, so it gets
 //!   folders like the Local list.
 
@@ -21,6 +21,7 @@ mod folders_file;
 mod guard;
 mod listing;
 mod panel;
+mod picker;
 mod subscribed;
 mod tiles;
 
@@ -268,7 +269,6 @@ impl Feature for VehicleMenu {
         {
             log!("vehicle folders: no settings in the menu's panel ({reason})");
         }
-        log!("vehicle menu: work-in-progress build (folders and pins)");
         Ok(())
     }
 
@@ -321,6 +321,9 @@ fn start() -> Result<(), String> {
     log!("vehicle folders: {folders} local folders, {vehicles} vehicles filed");
     if let Err(reason) = subscribed::start() {
         log!("vehicle folders: no folders in Subscriptions ({reason})");
+    }
+    if let Err(reason) = picker::start() {
+        log!("vehicle folders: no Select all or Unselect all in the vehicle whitelist ({reason})");
     }
     if let Err(reason) = buttons::start() {
         log!("vehicle folders: no buttons ({reason})");

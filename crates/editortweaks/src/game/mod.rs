@@ -8,6 +8,7 @@ pub mod actuator;
 pub mod air_density;
 pub mod assets;
 pub mod axle;
+pub mod brick_border;
 pub mod brick_connections;
 pub mod brick_editor;
 pub mod brick_groups;
@@ -117,6 +118,8 @@ pub mod ugc_decor;
 pub mod ugc_item;
 #[cfg(feature = "vehicle-menu")]
 pub mod ugc_item_id;
+#[cfg(feature = "vehicle-menu")]
+pub mod ugc_picker;
 #[cfg(feature = "vehicle-menu")]
 pub mod ugc_thumbnail;
 pub mod ui_library;

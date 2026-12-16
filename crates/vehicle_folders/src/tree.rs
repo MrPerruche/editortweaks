@@ -152,6 +152,12 @@ impl Tree {
             .and_then(|folder| self.folders.get(folder))
     }
 
+    /// Whether a vehicle is filed in `folder` or one of its subfolders.
+    pub fn is_in(&self, id: &str, folder: &FolderPath) -> bool {
+        self.folder_of(id)
+            .is_some_and(|filed| filed == folder || filed.is_inside(folder))
+    }
+
     /// Whether the vehicle is pinned.
     pub fn is_pinned(&self, id: &str) -> bool {
         self.vehicles.get(id).is_some_and(|entry| entry.pinned)

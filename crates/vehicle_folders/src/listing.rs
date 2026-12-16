@@ -366,10 +366,7 @@ pub fn newest_in<'a>(
     let later = |known: Option<i64>, time: i64| Some(known.map_or(time, |known| known.max(time)));
     let mut newest = Newest::default();
     for (id, created, updated) in vehicles {
-        let Some(filed) = tree.folder_of(id) else {
-            continue;
-        };
-        if filed == folder || filed.is_inside(folder) {
+        if tree.is_in(id, folder) {
             newest.created = later(newest.created, created);
             newest.updated = later(newest.updated, updated);
         }

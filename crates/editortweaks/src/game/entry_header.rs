@@ -15,9 +15,10 @@
 //! the header's `OnClickedClear`). Found 2026-11-11 in BRMK 1.11.6; see `docs/re/item-header.md`.
 //!
 //! The Blueprint classes (`WBP_PagedListHeader_C`, `WBP_PagedListHeaderField_C`) are only loaded
-//! with the menus, after engine init: what they hold is found on the live header the first time.
-
-use std::sync::OnceLock;
+//! with the menus, after engine init, and unloaded again with them: the next map's menus may load
+//! them anew, their functions at other addresses. So what they hold is found on the live header
+//! each time (a few lookups by name, only when the selection changes) and never kept: calling a
+//! function kept from before a map change crashed the game (2026-12-16).
 
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::uclass::UClass;
@@ -43,11 +44,10 @@ pub struct EntryHeaders {
     /// The styles the game's stat boxes show with: `Default` color and text, `Border` brush.
     box_styles: [u8; 3],
     texts: Texts,
-    /// The header Blueprint's parts, found on the first header shown (or why not).
-    blueprint: OnceLock<Result<Blueprint, String>>,
 }
 
-/// The header Blueprint's events and its boxes' class.
+/// The header Blueprint's events and its boxes' class: only valid while the header they were found
+/// on lives, so never kept.
 struct Blueprint {
     /// `UpdateEntry` and its parameters.
     update_entry: Function,
@@ -65,8 +65,6 @@ struct Blueprint {
 // SAFETY: reflection records living as long as the game; only used on the game thread.
 unsafe impl Send for EntryHeaders {}
 unsafe impl Sync for EntryHeaders {}
-unsafe impl Send for Blueprint {}
-unsafe impl Sync for Blueprint {}
 
 impl EntryHeaders {
     pub fn find() -> Result<Self, String> {
@@ -89,7 +87,6 @@ impl EntryHeaders {
                 byte("EBrickUIBrushStyle", "EBrickUIBrushStyle::Border")?,
             ],
             texts: kismet::texts()?,
-            blueprint: OnceLock::new(),
         })
     }
 
@@ -127,7 +124,7 @@ impl EntryHeaders {
         unsafe {
             let header = self.header(list).ok_or("the list has no header")?;
             let class = reflection::class_of(header.cast());
-            let blueprint = self.blueprint(header)?;
+            let blueprint = Blueprint::find(header)?;
             let mut parameters = Parameters::new();
             put(&mut parameters, blueprint.title, self.texts.text(title));
             put(&mut parameters, blueprint.has_entry, true);
@@ -147,7 +144,7 @@ impl EntryHeaders {
                     self.box_styles,
                 );
             }
-            self.enable_clear(header, blueprint, true);
+            Self::enable_clear(header, &blueprint, true);
         }
         Ok(())
     }
@@ -161,8 +158,8 @@ impl EntryHeaders {
         // SAFETY: per the contract.
         unsafe {
             let header = self.header(list).ok_or("the list has no header")?;
-            let blueprint = self.blueprint(header)?;
-            self.enable_clear(header, blueprint, false);
+            let blueprint = Blueprint::find(header)?;
+            Self::enable_clear(header, &blueprint, false);
         }
         Ok(())
     }
@@ -171,25 +168,13 @@ impl EntryHeaders {
     ///
     /// # Safety
     /// `header` must be the live header `blueprint` was found on. Game thread only.
-    unsafe fn enable_clear(&self, header: *mut UObjectBase, blueprint: &Blueprint, enabled: bool) {
+    unsafe fn enable_clear(header: *mut UObjectBase, blueprint: &Blueprint, enabled: bool) {
         let mut parameters = Parameters::new();
         // SAFETY: per the contract; the parameter at its reflected offset.
         unsafe {
             put(&mut parameters, blueprint.clear_enabled, enabled);
             blueprint.update_clear.call(header, &mut parameters);
         }
-    }
-
-    /// The header Blueprint's parts, found on `header` the first time.
-    ///
-    /// # Safety
-    /// `header` must be a live header. Game thread only.
-    unsafe fn blueprint(&self, header: *mut UObjectBase) -> Result<&Blueprint, String> {
-        self.blueprint
-            // SAFETY: per the contract.
-            .get_or_init(|| unsafe { Blueprint::find(header) })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 }
 

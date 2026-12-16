@@ -14,6 +14,7 @@ use crate::framework::sig;
 use crate::game::reflection::{self, Function, Parameters, SingleCall};
 use crate::game::slider_text::FString;
 use crate::game::text::Text;
+use crate::game::ugc_browser::ResultArray;
 use crate::game::weak_object::WeakObject;
 use crate::game::{assets, input_table, ugc_autosave};
 
@@ -181,6 +182,88 @@ impl Rows {
             copy(self.ustruct, made, row, 1);
             Ok(made)
         }
+    }
+
+    /// Adds copies of the rows `added` at the end of `array`, as the game copies rows.
+    ///
+    /// # Safety
+    /// `array` must be a live array of the game's, of rows, that nothing is reading, and `added`
+    /// live rows outside it. Game thread only.
+    pub unsafe fn append(
+        &self,
+        array: *mut ResultArray,
+        added: &[*const u8],
+    ) -> Result<(), String> {
+        let copy = *self.copy.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract. The array's memory is the game's allocator's (or none yet) and
+        // rows may be moved bitwise, as `TArray` itself grows; each new slot is constructed, then
+        // copied to, before the count includes it.
+        unsafe {
+            let array = &mut *array;
+            let count = usize::try_from(array.num).map_err(|_| "the array's count is negative")?;
+            let wanted = count + added.len();
+            let new_count = i32::try_from(wanted).map_err(|_| "too many rows")?;
+            if new_count > array.max {
+                let grown = brickrust::ue::fmalloc::realloc(array.data.cast(), wanted * self.size);
+                if grown.is_null() {
+                    return Err("out of memory".into());
+                }
+                array.data = grown.cast();
+                array.max = new_count;
+            }
+            for (index, &row) in added.iter().enumerate() {
+                let slot = array.data.add((count + index) * self.size);
+                (self.initialize)(self.ustruct, slot, 1);
+                copy(self.ustruct, slot, row, 1);
+                array.num += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the rows `unwanted` says from `array`, keeping the others' order.
+    ///
+    /// # Safety
+    /// `array` must be a live array of the game's, of rows, that nothing is reading, and `unwanted`
+    /// only read the row it's given. Game thread only.
+    pub unsafe fn remove(
+        &self,
+        array: *mut ResultArray,
+        unwanted: impl Fn(*const u8) -> bool,
+    ) -> Result<(), String> {
+        thread_local! {
+            /// A row as constructed, to empty removed ones with.
+            static EMPTY: std::cell::Cell<Option<*mut u8>> = const { std::cell::Cell::new(None) };
+        }
+        let copy = *self.copy.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract. Copying an empty row over a removed one gives up what it held
+        // (strings, its item id), which is then all there is to destroy; the rows after it move
+        // down bitwise, as `TArray::RemoveAt` moves them.
+        unsafe {
+            let empty = match EMPTY.get() {
+                Some(empty) => empty,
+                None => self.new_row()?,
+            };
+            EMPTY.set(Some(empty));
+            let array = &mut *array;
+            let mut kept = 0;
+            for (index, row) in array.rows(self.size).into_iter().enumerate() {
+                if unwanted(row) {
+                    copy(self.ustruct, row.cast_mut(), empty, 1);
+                    continue;
+                }
+                if kept != index {
+                    core::ptr::copy_nonoverlapping(
+                        row,
+                        array.data.add(kept * self.size),
+                        self.size,
+                    );
+                }
+                kept += 1;
+            }
+            array.num = kept as i32;
+        }
+        Ok(())
     }
 
     /// Sets the `LocalItemId` of a row of ours.

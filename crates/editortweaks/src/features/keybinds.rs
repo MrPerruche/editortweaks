@@ -286,7 +286,7 @@ pub static CAMERA_VIEW: Keybind = Keybind::menu(
 pub static SAVE_AND_COPY: Keybind = Keybind::file_menu(
     "EditorTweaks_SaveAndCopyBrv",
     "Save and copy .brv",
-    "Press in the editor (or pick it in the editor's File menu) to save the vehicle, as Ctrl+S does, then put its .brv file on the clipboard: paste it in Discord or a folder. A vehicle never saved asks for a name first.",
+    "Save the vehicle and copy the vehicle file (.brv) to your clipboard.",
     &[],
     "/Game/BrickRigs/UI/Textures/Icons/T_CopyFile.T_CopyFile",
 );
@@ -296,7 +296,7 @@ pub static SAVE_AND_COPY: Keybind = Keybind::file_menu(
 pub static QUICK_IMPORT: Keybind = Keybind::file_menu(
     "EditorTweaks_QuickImportBrv",
     "Import .brv file",
-    "Press in the editor (or pick it in the editor's File menu) to pick a .brv file anywhere on your computer and add its bricks to the open vehicle, as the vehicle browser's Import does. One undo step.",
+    "Import a vehicle file (.brv).",
     &[],
     "/Game/BrickRigs/UI/Textures/Icons/T_ImportFile.T_ImportFile",
 );

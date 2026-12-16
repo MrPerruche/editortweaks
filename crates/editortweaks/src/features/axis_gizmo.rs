@@ -1,18 +1,23 @@
 //! The axis gizmo: in the bottom right corner of the editor's view (left of the side panel, above
 //! the bottom bar; the top right is where the top bar's dropdowns open), the vehicle's axes as the
 //! camera sees them (red X forward, green Y right, blue Z up, labelled; their negative ends smaller and
-//! faded), turning with the camera. Clicking an axis end looks at the vehicle from that side, along
+//! darker), turning with the camera. Clicking an axis end looks at the vehicle from that side, along
 //! the axis, and switches to the orthographic view (`ortho_view`): +Z is the top view, +X the front.
 //! Setting [`AXIS_GIZMO`] (on by default). Player suggestion (2026-12-06), like the view gizmos of
 //! 3D programs.
 //!
-//! - Drawn with the game's UI over the 3D view (`game::view_canvas` borders and `game::view_text`
-//!   letters): a square per axis end and dotted lines from the middle to the positive ends. The
-//!   view's canvas lies under the side panel (`game::editor_panel`), which takes the mouse: the
-//!   gizmo goes left of the panel as last laid out, where clicks reach the editor (first drawn at
-//!   the canvas's corner, over the panel, it never got them).
-//! - The mouse over an axis end lightens it; a left click there goes to the gizmo, not to the
-//!   editor (`editor_buttons`, ahead of the other features' listeners), and turns the camera
+//! - Drawn over the 3D view (`game::view_canvas`) with what the game's own UI is made of
+//!   (`game::brick_border`; before 2026-12-16 plain squares and dotted lines, which looked out of
+//!   place): a see-through box like its panels, and a button per axis end, in the game's red and
+//!   green and its blue UI style's blue, the labels in its font. Lines (a texture of ours, with the
+//!   buttons' black edge) join them in the middle. What's nearer the camera is drawn over the rest.
+//!   It goes in the corner of the view's canvas: the game lays that out with its own spacing from
+//!   the side panel and the bottom bar, so the box lines up with the bars' right end as the game's
+//!   "Input help" does. Never over the side panel (`game::editor_panel`), which takes the mouse
+//!   (first drawn at the viewport's edge, over the panel, the gizmo never got the clicks).
+//! - An axis end under the mouse looks as the game's buttons do there; a left click on the box goes
+//!   to the gizmo, not to the editor (`editor_buttons`, ahead of the other features' listeners), and
+//!   one on an axis end turns the camera
 //!   around the point it turns around in the orthographic view, or in perspective the point in
 //!   front of it as deep as the vehicle's middle (the editor's origin): it stays in the middle. For
 //!   the top and bottom views, the camera keeps its heading, rounded to a quarter turn.
@@ -32,12 +37,13 @@ use brickrust::ue::uclass::UClass;
 use super::editor_buttons::{self, Button, Click, Press};
 use super::{editor_frame, ortho_view};
 use crate::framework::settings::Toggle;
+use crate::game::brick_border::{self, BrickBorders, Look};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_camera::{self, EditorCamera};
 use crate::game::editor_panel::{self, EditorPanel};
 use crate::game::reflection::{self, Getter, SingleCall};
+use crate::game::textures::Textures;
 use crate::game::view_canvas::{self, Border, ViewCanvas};
-use crate::game::view_text::{self, Style, ViewText, ViewTexts};
 use crate::game::viewport::{self, Viewport};
 use crate::game::weak_object::WeakObject;
 use crate::math::{self, Quat, Vec3};
@@ -52,37 +58,80 @@ pub static AXIS_GIZMO: Toggle = Toggle::new(
     true,
 );
 
-/// The gizmo's radius (to the axis ends' middles) and its distance from the view's edges, in UI
-/// units (pixels at 100% UI scale).
-const RADIUS: f32 = 70.0;
-const MARGIN: f32 = 24.0;
-/// The axis ends' squares (positive, negative) and the dots of the lines.
-const POSITIVE_SIZE: f32 = 30.0;
-const NEGATIVE_SIZE: f32 = 18.0;
-const DOT_SIZE: f32 = 5.0;
-const DOTS_PER_LINE: usize = 5;
-/// The labels' font size.
-const LABEL_SIZE: i32 = 13;
+/// The gizmo's radius (to the axis ends' middles), in UI units: the game's UI is laid out for a
+/// 3840x2160 screen, where its buttons are 64 pixels high.
+const RADIUS: f32 = 76.0;
+/// From the side panel's content to a box beside the panel: the panel's own padding, and the spacing
+/// between the editor's panels (only where the canvas goes under the panel).
+const PANEL_MARGIN: f32 = 6.0 + 15.0;
+/// The axis ends' buttons (positive, negative), the one in the middle, and the lines' width with
+/// their black edges.
+const POSITIVE_SIZE: f32 = 48.0;
+const NEGATIVE_SIZE: f32 = 34.0;
+const HUB_SIZE: f32 = 24.0;
+const LINE_WIDTH: f32 = 14.0;
+/// The box around it all.
+const BOX_SIZE: f32 = 2.0 * (RADIUS + POSITIVE_SIZE / 2.0 + 11.0);
 /// How far around an axis end's square a click still takes it (UI units).
 const SLACK: f32 = 4.0;
 /// The side panel counts only if its left edge is in the view's right half (else it's laid out in
-/// a way not expected, and the gizmo goes in the view's corner).
+/// a way not expected, and the gizmo stays in the canvas's corner).
 const PANEL_MOST_LEFT: f32 = 0.5;
-/// The axes' colors (linear), and how much a hovered end lightens toward white.
-const COLORS: [[f32; 3]; 3] = [[0.85, 0.08, 0.08], [0.15, 0.65, 0.1], [0.12, 0.3, 1.0]];
-const NEGATIVE_ALPHA: f32 = 0.55;
-const HOVER_LIGHTEN: f32 = 0.5;
+/// The axes' colors (linear): the game's `Negative` red and `Positive` green, and the blue of its
+/// blue UI style.
+const COLORS: [[f32; 3]; 3] = [
+    [0.538, 0.064, 0.041],
+    [0.285, 0.5, 0.057],
+    [0.091, 0.162, 0.753],
+];
+/// The negative ends' brightness.
+const NEGATIVE_SHADE: f32 = 0.4;
+/// The button's in the middle: a light version of the game's dark gray.
+const HUB_COLOR: [f32; 4] = [0.13, 0.136, 0.164, 1.0];
+/// A line's picture, stretched along it and colored: a white core with black edges, and see-through
+/// borders that keep it smooth at any angle.
+const LINE_PNG: &[u8] = include_bytes!("../../assets/axis_line.png");
+/// The gizmo's draw order among the canvas's children: under our texts, marquee and tooltips.
+const FIRST_ORDER: i32 = 900;
 /// The labels on the positive ends.
 const LABELS: [&str; 3] = ["X", "Y", "Z"];
 /// In perspective, the point the camera turns around is at least this deep (cm).
 const MIN_DEPTH: f64 = 200.0;
-/// No axis end hovered.
+/// Not on the gizmo, or on its box but on no axis end.
 const NONE: u8 = u8::MAX;
+const BOX: u8 = 6;
+
+/// What the gizmo is made of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Box,
+    /// An axis end ([`HOVERED`]'s order).
+    End(u8),
+    /// The line from the middle to the positive end of an axis.
+    Line(u8),
+    Hub,
+}
+
+const PARTS: [Part; 11] = [
+    Part::Box,
+    Part::End(0),
+    Part::End(1),
+    Part::End(2),
+    Part::End(3),
+    Part::End(4),
+    Part::End(5),
+    Part::Line(0),
+    Part::Line(1),
+    Part::Line(2),
+    Part::Hub,
+];
 
 /// The game code this feature uses (after engine init).
 struct Game {
     canvas: ViewCanvas,
-    texts: ViewTexts,
+    borders: BrickBorders,
+    /// For the lines' picture; `None` (logged) if not found: they're plain.
+    textures: Option<Textures>,
     /// The editor's side panel, to stay left of it; `None` (logged) if not found.
     side_panel: Option<EditorPanel>,
     viewport: Viewport,
@@ -99,7 +148,8 @@ unsafe impl Send for Game {}
 unsafe impl Sync for Game {}
 
 static GAME: OnceLock<Game> = OnceLock::new();
-/// The axis end under the mouse at the last frame: 0 to 5 (+X, -X, +Y, -Y, +Z, -Z), or [`NONE`].
+/// The axis end under the mouse at the last frame: 0 to 5 (+X, -X, +Y, -Y, +Z, -Z), [`BOX`] or
+/// [`NONE`].
 static HOVERED: AtomicU8 = AtomicU8::new(NONE);
 /// An axis end was clicked: the camera turns at the editor's next tick.
 static CLICKED: AtomicU8 = AtomicU8::new(NONE);
@@ -107,17 +157,17 @@ static CLICKED: AtomicU8 = AtomicU8::new(NONE);
 static PRESS_TAKEN: AtomicBool = AtomicBool::new(false);
 static DRAWN: Mutex<Drawn> = Mutex::new(Drawn::new());
 
-/// What's on the canvas: the axis ends' squares (in [`HOVERED`]'s order), the lines' dots and the
-/// labels.
+/// What's on the canvas.
 struct Drawn {
     panel: Option<WeakObject>,
     /// The editor's side panel, found with the canvas.
     side_panel: Option<WeakObject>,
-    ends: Vec<Border>,
-    dots: Vec<Border>,
-    labels: Vec<ViewText>,
-    /// The axis end hovered as the colors were last set (to set them again only on a change).
-    colored_for: Option<u8>,
+    /// [`PARTS`], in their order.
+    parts: Vec<Border>,
+    /// The draw order each was last given.
+    orders: [i32; PARTS.len()],
+    /// The axis end shown as under the mouse.
+    focused: u8,
     visible: bool,
 }
 
@@ -129,10 +179,9 @@ impl Drawn {
         Self {
             panel: None,
             side_panel: None,
-            ends: Vec::new(),
-            dots: Vec::new(),
-            labels: Vec::new(),
-            colored_for: None,
+            parts: Vec::new(),
+            orders: [0; PARTS.len()],
+            focused: NONE,
             visible: false,
         }
     }
@@ -160,7 +209,10 @@ fn start() -> Result<(), String> {
     let controller: *const UClass = class("Controller")?;
     let game = Game {
         canvas: view_canvas::find()?,
-        texts: view_text::find()?,
+        borders: brick_border::find()?,
+        textures: Textures::find()
+            .inspect_err(|reason| log!("axis gizmo: plain lines ({reason})"))
+            .ok(),
         side_panel: editor_panel::find()
             .inspect_err(|reason| log!("drawn in the view's corner: {reason}"))
             .ok(),
@@ -180,7 +232,8 @@ fn start() -> Result<(), String> {
     editor_buttons::listen(on_button)
 }
 
-/// The left button over an axis end: the press asks for the turn, and both go to the gizmo.
+/// The left button over the gizmo: a press on an axis end asks for the turn, and any on its box goes
+/// to it with its release, as with the editor's own panels.
 fn on_button(press: &Press) -> bool {
     if press.button != Button::Select {
         return false;
@@ -191,7 +244,9 @@ fn on_button(press: &Press) -> bool {
             if hovered == NONE || !AXIS_GIZMO.get() {
                 return false;
             }
-            CLICKED.store(hovered, Ordering::Relaxed);
+            if hovered != BOX {
+                CLICKED.store(hovered, Ordering::Relaxed);
+            }
             PRESS_TAKEN.store(true, Ordering::Relaxed);
             true
         }
@@ -240,6 +295,88 @@ fn camera_axes(rotation: [f32; 3]) -> [Vec3; 3] {
         .map(|axis| editor_frame::to_editor_space(turn.rotate(axis)))
 }
 
+/// Where the gizmo is (its middle, in the canvas's units) and how the camera looks at it
+/// ([`camera_axes`]).
+struct View {
+    middle: [f32; 2],
+    camera: [Vec3; 3],
+}
+
+/// Where a part goes: its middle, its size, and for a line how it's turned (clockwise).
+struct Spot {
+    middle: [f32; 2],
+    size: [f32; 2],
+    degrees: Option<f32>,
+}
+
+impl View {
+    /// Where the axis end `index` is.
+    fn end(&self, index: u8) -> [f32; 2] {
+        let [_, right, up] = self.camera;
+        let direction = axis_end(index);
+        [
+            self.middle[0] + RADIUS * math::dot(direction, right) as f32,
+            self.middle[1] - RADIUS * math::dot(direction, up) as f32,
+        ]
+    }
+
+    /// How near the camera `part` is, to draw nearer ones over the others: -1 to 1 for the axis
+    /// ends, 0 for the middle.
+    fn nearness(&self, part: Part) -> f64 {
+        let of_end = |index| -math::dot(axis_end(index), self.camera[0]);
+        match part {
+            Part::Box => f64::NEG_INFINITY,
+            Part::End(index) => of_end(index),
+            Part::Line(axis) => {
+                // Halfway to its end, and always under it: the line runs to the end's middle.
+                let end = of_end(axis * 2);
+                (end / 2.0).min(end - 0.01)
+            }
+            // Over the lines that barely come nearer.
+            Part::Hub => 0.2,
+        }
+    }
+
+    fn spot(&self, part: Part) -> Spot {
+        let square = |middle, size| Spot {
+            middle,
+            size: [size; 2],
+            degrees: None,
+        };
+        match part {
+            Part::Box => square(self.middle, BOX_SIZE),
+            Part::End(index) => square(self.end(index), end_size(index)),
+            Part::Line(axis) => {
+                let end = self.end(axis * 2);
+                let [across, down] = [0, 1].map(|i| end[i] - self.middle[i]);
+                Spot {
+                    middle: [0, 1].map(|i| (self.middle[i] + end[i]) / 2.0),
+                    size: [across.hypot(down), LINE_WIDTH],
+                    degrees: Some(down.atan2(across).to_degrees()),
+                }
+            }
+            Part::Hub => square(self.middle, HUB_SIZE),
+        }
+    }
+
+    /// What `mouse` (the canvas's units) is on: the nearest the camera of the axis ends there, else
+    /// [`BOX`] or [`NONE`].
+    fn hit(&self, mouse: [f32; 2]) -> u8 {
+        let within = |middle: [f32; 2], reach: f32| {
+            (mouse[0] - middle[0]).abs() <= reach && (mouse[1] - middle[1]).abs() <= reach
+        };
+        let nearness = |index| self.nearness(Part::End(index));
+        (0..BOX)
+            .filter(|&index| within(self.end(index), end_size(index) / 2.0 + SLACK))
+            .max_by(|&a, &b| nearness(a).total_cmp(&nearness(b)))
+            .unwrap_or(if within(self.middle, BOX_SIZE / 2.0) {
+                BOX
+            } else {
+                NONE
+            })
+    }
+}
+
 /// Draws the gizmo for the camera of `editor` and finds the axis end under the mouse. Whether it
 /// shows.
 ///
@@ -261,93 +398,79 @@ unsafe fn draw(game: &Game, editor: *mut UObjectBase, drawn: &mut Drawn) -> bool
         ) else {
             return false;
         };
-        let right_edge = space.units([right_edge(game, controller, drawn, width as f32), 0.0])[0];
-        // The canvas's bottom (above the bottom bar), else the view's.
-        let bottom_edge = game.canvas.local_size(panel).map_or_else(
-            || space.units([0.0, height as f32])[1],
-            |[_, height]| height,
-        );
-        let middle = [right_edge - MARGIN - RADIUS, bottom_edge - MARGIN - RADIUS];
-        let [forward, right, up] = camera_axes(game.get_control_rotation.call(controller));
-        let on_screen = |direction: Vec3| -> [f32; 2] {
-            [
-                middle[0] + RADIUS * math::dot(direction, right) as f32,
-                middle[1] - RADIUS * math::dot(direction, up) as f32,
-            ]
+        // The canvas's corner, else the view's: the spacing from the bars is outside the canvas.
+        let mut corner = game
+            .canvas
+            .local_size(panel)
+            .unwrap_or_else(|| space.units([width as f32, height as f32]));
+        let panel_left = side_panel_left(game, controller, drawn, width as f32)
+            .map(|left| space.units([left, 0.0])[0]);
+        if let Some(left) = panel_left.filter(|&left| corner[0] > left) {
+            corner[0] = left - PANEL_MARGIN;
+        }
+        if !drawn.visible {
+            log!("axis gizmo: corner at {corner:.1?}, side panel's content at {panel_left:.1?}");
+        }
+        let middle = corner.map(|edge| edge - BOX_SIZE / 2.0);
+        let view = View {
+            middle,
+            camera: camera_axes(game.get_control_rotation.call(controller)),
         };
 
-        // The axis end under the mouse: the nearest the camera of those it's on.
         let mouse = game
             .viewport
             .mouse(controller)
             .map(|pixel| space.units(pixel));
-        let hovered = mouse
-            .and_then(|mouse| {
-                (0..6u8)
-                    .filter(|&index| {
-                        let at = on_screen(axis_end(index));
-                        let reach = end_size(index) / 2.0 + SLACK;
-                        (mouse[0] - at[0]).abs() <= reach && (mouse[1] - at[1]).abs() <= reach
-                    })
-                    .min_by(|&a, &b| {
-                        let depth = |index| math::dot(axis_end(index), forward);
-                        depth(a).total_cmp(&depth(b))
-                    })
-            })
-            .unwrap_or(NONE);
+        let hovered = mouse.map_or(NONE, |mouse| view.hit(mouse));
         HOVERED.store(hovered, Ordering::Relaxed);
-        if drawn.colored_for != Some(hovered) {
-            drawn.colored_for = Some(hovered);
-            for (index, border) in drawn.ends.iter().enumerate() {
-                game.canvas
-                    .set_color(border, end_color(index as u8, hovered));
+        if drawn.focused != hovered {
+            for (part, border) in PARTS.iter().zip(&drawn.parts) {
+                if let Part::End(index) = *part
+                    && (index == hovered || index == drawn.focused)
+                {
+                    game.borders.set_focused(border, index == hovered);
+                }
             }
+            drawn.focused = hovered;
         }
 
-        for (index, border) in drawn.ends.iter().enumerate() {
-            let size = end_size(index as u8);
-            let at = on_screen(axis_end(index as u8));
-            game.canvas
-                .place(border, [at[0] - size / 2.0, at[1] - size / 2.0], [size; 2]);
-        }
-        for (axis, dots) in drawn.dots.chunks(DOTS_PER_LINE).enumerate() {
-            let end = on_screen(axis_end(axis as u8 * 2));
-            for (step, dot) in dots.iter().enumerate() {
-                // Evenly between the middle and the end's square.
-                let along = (step + 1) as f32 / (DOTS_PER_LINE + 1) as f32 * 0.8;
-                let at = [0, 1].map(|i| middle[i] + (end[i] - middle[i]) * along);
-                game.canvas.place(
-                    dot,
-                    [at[0] - DOT_SIZE / 2.0, at[1] - DOT_SIZE / 2.0],
-                    [DOT_SIZE; 2],
-                );
+        // From the farthest from the camera to the nearest.
+        let mut by_depth: [usize; PARTS.len()] = core::array::from_fn(|index| index);
+        by_depth.sort_by(|&a, &b| view.nearness(PARTS[a]).total_cmp(&view.nearness(PARTS[b])));
+        for (order, index) in (FIRST_ORDER..).zip(by_depth) {
+            let border = &drawn.parts[index];
+            if drawn.orders[index] != order {
+                drawn.orders[index] = order;
+                game.canvas.set_order(border, order);
             }
-        }
-        for (axis, label) in drawn.labels.iter_mut().enumerate() {
-            let at = on_screen(axis_end(axis as u8 * 2));
-            game.texts.show(&game.canvas, label, at, [0.5, 0.5]);
+            let spot = view.spot(PARTS[index]);
+            if let Some(degrees) = spot.degrees {
+                game.canvas.set_angle(border, degrees);
+            }
+            let corner = [0, 1].map(|axis| spot.middle[axis] - spot.size[axis] / 2.0);
+            game.canvas.place(border, corner, spot.size);
         }
         drawn.visible = true;
         true
     }
 }
 
-/// Where the gizmo's right edge goes (viewport pixels): at the side panel's left edge, as last laid
-/// out, else at the view's (`width` pixels wide).
+/// The left edge of the side panel's content (viewport pixels), as last laid out, if it's at the
+/// right of the view (`width` pixels wide).
 ///
 /// # Safety
 /// `controller` must be a live player controller. Game thread only.
-unsafe fn right_edge(game: &Game, controller: *mut UObjectBase, drawn: &Drawn, width: f32) -> f32 {
-    let Some(side_panel) = drawn.side_panel.as_ref().and_then(WeakObject::get) else {
-        return width;
-    };
+unsafe fn side_panel_left(
+    game: &Game,
+    controller: *mut UObjectBase,
+    drawn: &Drawn,
+    width: f32,
+) -> Option<f32> {
+    let side_panel = drawn.side_panel.as_ref().and_then(WeakObject::get)?;
     // SAFETY: per the contract; the panel is live (`WeakObject::get`).
-    let left =
-        unsafe { game.canvas.space(side_panel, controller) }.map(|space| space.pixel([0.0; 2])[0]);
-    match left {
-        Some(left) if left > width * PANEL_MOST_LEFT && left <= width => left,
-        _ => width,
-    }
+    let space = unsafe { game.canvas.space(side_panel, controller) }?;
+    let left = space.pixel([0.0; 2])[0];
+    (left > width * PANEL_MOST_LEFT && left <= width).then_some(left)
 }
 
 /// Finds the editor's canvas (and side panel) again if it changed, and makes the gizmo's parts on
@@ -385,15 +508,8 @@ unsafe fn prepare(
                 panel
             }
         };
-        let alive = drawn.ends.len() == 6
-            && drawn.dots.len() == 3 * DOTS_PER_LINE
-            && drawn.labels.len() == 3
-            && drawn
-                .ends
-                .iter()
-                .chain(&drawn.dots)
-                .all(|b| game.canvas.is_alive(b))
-            && drawn.labels.iter().all(|l| game.texts.is_alive(l));
+        let alive = drawn.parts.len() == PARTS.len()
+            && drawn.parts.iter().all(|part| game.canvas.is_alive(part));
         if alive {
             return true;
         }
@@ -401,31 +517,51 @@ unsafe fn prepare(
         remove(game, drawn);
         drawn.panel = Some(WeakObject::new(panel));
         drawn.side_panel = side_panel;
-        drawn.ends = (0..6u8)
-            .map_while(|index| game.canvas.add_border(panel, end_color(index, NONE)))
-            .collect();
-        drawn.dots = (0..3 * DOTS_PER_LINE)
-            .map_while(|index| {
-                let [red, green, blue] = COLORS[index / DOTS_PER_LINE];
-                game.canvas.add_border(panel, [red, green, blue, 1.0])
-            })
-            .collect();
-        let style = Style {
-            color: [1.0; 4],
-            outline_color: [0.0, 0.0, 0.0, 1.0],
-            size: LABEL_SIZE,
-            outline: 1,
-        };
-        drawn.labels = LABELS
+        let line = game
+            .textures
+            .as_ref()
+            .map(|textures| textures.import_buffer(editor, LINE_PNG))
+            .filter(|texture| !texture.is_null());
+        drawn.parts = PARTS
             .iter()
-            .map_while(|label| {
-                let mut text = game.texts.add(&game.canvas, panel, &style)?;
-                game.texts.write(&mut text, label);
-                Some(text)
-            })
+            .map_while(|&part| add(game, panel, part, line))
             .collect();
-        drawn.colored_for = Some(NONE);
-        drawn.ends.len() == 6 && drawn.dots.len() == 3 * DOTS_PER_LINE && drawn.labels.len() == 3
+        drawn.orders = [0; PARTS.len()];
+        drawn.focused = NONE;
+        drawn.parts.len() == PARTS.len()
+    }
+}
+
+/// Makes `part` on the canvas `panel`, hidden until placed, a line drawn with the texture `line`.
+///
+/// # Safety
+/// `panel` must be the editor widget's live canvas, `line` a live texture. Game thread only.
+unsafe fn add(
+    game: &Game,
+    panel: *mut UObjectBase,
+    part: Part,
+    line: Option<*mut UObjectBase>,
+) -> Option<Border> {
+    let Game {
+        canvas, borders, ..
+    } = game;
+    // SAFETY: per the contract.
+    unsafe {
+        match part {
+            Part::Box => borders.add(canvas, panel, Look::Panel, None),
+            Part::End(index) => {
+                let label = is_positive(index).then(|| LABELS[usize::from(index / 2)]);
+                borders.add(canvas, panel, Look::Button(end_color(index)), label)
+            }
+            Part::Line(axis) => {
+                let border = canvas.add_border(panel, end_color(axis * 2))?;
+                if let Some(line) = line {
+                    canvas.set_texture(&border, line);
+                }
+                Some(border)
+            }
+            Part::Hub => borders.add(canvas, panel, Look::Button(HUB_COLOR), None),
+        }
     }
 }
 
@@ -437,18 +573,15 @@ fn end_size(index: u8) -> f32 {
     }
 }
 
-/// The color of the axis end `index`, lightened if it's `hovered`.
-fn end_color(index: u8, hovered: u8) -> [f32; 4] {
-    let mut color = COLORS[usize::from(index / 2)];
-    if index == hovered {
-        color = color.map(|channel| channel + (1.0 - channel) * HOVER_LIGHTEN);
-    }
-    let alpha = if is_positive(index) {
+/// The color of the axis end `index`.
+fn end_color(index: u8) -> [f32; 4] {
+    let shade = if is_positive(index) {
         1.0
     } else {
-        NEGATIVE_ALPHA
+        NEGATIVE_SHADE
     };
-    [color[0], color[1], color[2], alpha]
+    let [red, green, blue] = COLORS[usize::from(index / 2)].map(|channel| channel * shade);
+    [red, green, blue, 1.0]
 }
 
 /// Hides the gizmo.
@@ -458,11 +591,8 @@ fn end_color(index: u8, hovered: u8) -> [f32; 4] {
 unsafe fn hide(game: &Game, drawn: &mut Drawn) {
     // SAFETY: per the contract.
     unsafe {
-        for border in drawn.ends.iter().chain(&drawn.dots) {
+        for border in &drawn.parts {
             game.canvas.hide(border);
-        }
-        for label in &mut drawn.labels {
-            game.texts.hide(&game.canvas, label);
         }
     }
     drawn.visible = false;
@@ -475,14 +605,8 @@ unsafe fn hide(game: &Game, drawn: &mut Drawn) {
 unsafe fn remove(game: &Game, drawn: &mut Drawn) {
     // SAFETY: per the contract.
     unsafe {
-        for border in drawn.ends.drain(..).chain(drawn.dots.drain(..)) {
+        for border in drawn.parts.drain(..) {
             game.canvas.remove(&border);
-        }
-        for mut label in drawn.labels.drain(..) {
-            game.texts.hide(&game.canvas, &mut label);
-            if let Some(widget) = label.widget() {
-                game.canvas.remove_widget(widget);
-            }
         }
     }
     drawn.panel = None;

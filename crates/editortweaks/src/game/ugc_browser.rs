@@ -110,6 +110,18 @@ pub struct ResultArray {
     pub max: i32,
 }
 
+impl ResultArray {
+    /// The rows in it, `size` bytes each.
+    ///
+    /// # Safety
+    /// The array must be a live one of the game's (or laid out the same).
+    pub unsafe fn rows(&self, size: usize) -> Vec<*const u8> {
+        (0..usize::try_from(self.num).unwrap_or(0))
+            .map(|index| self.data.wrapping_add(index * size).cast_const())
+            .collect()
+    }
+}
+
 /// What a query asks for: the parts of an `FUGCQuerySettings` we read (not reflected: bytes 0..3
 /// from `OnLoadListPage`'s code, the page fields from `QueryUGC`'s).
 #[derive(Clone, Copy)]

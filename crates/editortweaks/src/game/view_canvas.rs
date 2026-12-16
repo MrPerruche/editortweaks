@@ -1,10 +1,10 @@
 //! Widgets of our own over the editor's 3D view, on the canvas panel the editor's widget keeps over
 //! the view (`WBP_BrickEditor`'s `ViewportCanvasPanel`, a Blueprint variable, between the top and
 //! bottom dashboards), drawn with the game's UI, after the 3D view and its post-processing: plain
-//! borders (UMG `UBorder`s, whose default brush draws a solid color), or any widget
-//! ([`ViewCanvas::add_widget`], e.g. the game's tooltip, `game::tooltip_widget`). All through
-//! reflection; found in BRMK 1.11.6's content and game 1.11.7 (build 25831956), see
-//! `docs/re/selection.md`.
+//! borders (UMG `UBorder`s, whose default brush draws a solid color), the game's own boxes
+//! (`game::brick_border`), or any widget ([`ViewCanvas::add_widget`], e.g. the game's tooltip,
+//! `game::tooltip_widget`). All through reflection; found in BRMK 1.11.6's content and game 1.11.7
+//! (build 25831956), see `docs/re/selection.md`.
 //!
 //! The editor's widget (a `UBrickEditorWidget`) keeps its editor in a weak pointer that isn't
 //! reflected, so the live one is found among all objects by its owning player. Borders are made
@@ -63,6 +63,10 @@ pub struct ViewCanvas {
     add_result: usize,
     /// `UBorder::SetBrushColor(FLinearColor InBrushColor)`.
     set_color: SingleCall,
+    /// `UBorder::SetBrushFromTexture(UTexture2D* Texture)`.
+    set_texture: SingleCall,
+    /// `UWidget::SetRenderTransformAngle(float Angle)`: turns it about its middle.
+    set_angle: SingleCall,
     /// `UWidget::RemoveFromParent()`.
     remove_from_parent: Function,
     /// `UWidget::SetVisibility(ESlateVisibility InVisibility)`, and the values used.
@@ -88,6 +92,13 @@ unsafe impl Sync for ViewCanvas {}
 pub struct Border {
     widget: WeakObject,
     slot: WeakObject,
+}
+
+impl Border {
+    /// Its widget, if it's still there.
+    pub fn widget(&self) -> Option<*mut UObjectBase> {
+        self.widget.get()
+    }
 }
 
 /// How the viewport's pixels map to a panel's units: `units = (pixels - origin) / scale`.
@@ -142,6 +153,20 @@ pub fn find() -> Result<ViewCanvas, String> {
             "InBrushColor",
             "StructProperty",
             16,
+        )?,
+        set_texture: SingleCall::find(
+            class("Border")?,
+            "SetBrushFromTexture",
+            "Texture",
+            "ObjectProperty",
+            8,
+        )?,
+        set_angle: SingleCall::find(
+            widget,
+            "SetRenderTransformAngle",
+            "Angle",
+            "FloatProperty",
+            4,
         )?,
         remove_from_parent: Function::find(widget, "RemoveFromParent")?,
         set_visibility: SingleCall::find(
@@ -220,24 +245,50 @@ impl ViewCanvas {
     /// # Safety
     /// `panel` must be a live canvas panel of an editor widget. Game thread only.
     pub unsafe fn add_border(&self, panel: *mut UObjectBase, color: [f32; 4]) -> Option<Border> {
-        // SAFETY: per the contract; every call gets its parameters at their reflected offsets.
+        // SAFETY: per the contract; the new widget is a live border.
         unsafe {
-            // Made where `UWidgetTree::ConstructWidget` makes widgets: in the user widget's tree
-            // (the panel's outer).
+            let widget = self.make(panel, self.border)?;
+            self.set_color.call(widget, color);
+            self.add_made_border(panel, widget)
+        }
+    }
+
+    /// A new widget of `class` to add to `panel`, or in a widget added to it; `None` if it couldn't
+    /// be made.
+    ///
+    /// # Safety
+    /// `panel` must be a live canvas panel of an editor widget, `class` a live widget class. Game
+    /// thread only.
+    pub unsafe fn make(
+        &self,
+        panel: *mut UObjectBase,
+        class: *const UClass,
+    ) -> Option<*mut UObjectBase> {
+        // SAFETY: per the contract. Made where `UWidgetTree::ConstructWidget` makes widgets: in the
+        // user widget's tree (the panel's outer).
+        unsafe {
             let tree = (*panel).outer_private.cast_mut();
             if tree.is_null() {
                 return None;
             }
-            let widget = reflection::new_object(
-                self.border,
-                tree,
-                FName::default(),
-                EObjectFlags::RF_Transient,
-            );
-            if widget.is_null() {
-                return None;
-            }
-            self.set_color.call(widget, color);
+            let widget =
+                reflection::new_object(class, tree, FName::default(), EObjectFlags::RF_Transient);
+            (!widget.is_null()).then_some(widget)
+        }
+    }
+
+    /// Adds `widget`, a border made with [`Self::make`], to `panel`, hidden until placed.
+    ///
+    /// # Safety
+    /// `panel` must be a live canvas panel of an editor widget, `widget` a live `UBorder` not on
+    /// another panel. Game thread only.
+    pub unsafe fn add_made_border(
+        &self,
+        panel: *mut UObjectBase,
+        widget: *mut UObjectBase,
+    ) -> Option<Border> {
+        // SAFETY: per the contract; the slot is live, just made.
+        unsafe {
             let slot = self.add_widget(panel, widget, Z_ORDER)?;
             Some(Border {
                 widget: WeakObject::new(widget),
@@ -361,6 +412,48 @@ impl ViewCanvas {
         if let Some(widget) = border.widget.get() {
             // SAFETY: per the contract; the widget is live (`WeakObject::get`).
             unsafe { self.set_color.call(widget, color) };
+        }
+    }
+
+    /// Gives `widget`, a border not on a panel yet, the color `color` (linear, with alpha).
+    ///
+    /// # Safety
+    /// `widget` must be a live `UBorder`. Game thread only.
+    pub unsafe fn set_brush_color(&self, widget: *mut UObjectBase, color: [f32; 4]) {
+        // SAFETY: per the contract.
+        unsafe { self.set_color.call(widget, color) };
+    }
+
+    /// Makes `border` draw `texture` (stretched, in its color), which it then keeps alive.
+    ///
+    /// # Safety
+    /// `texture` must be a live `UTexture2D`. Game thread only.
+    pub unsafe fn set_texture(&self, border: &Border, texture: *mut UObjectBase) {
+        if let Some(widget) = border.widget.get() {
+            // SAFETY: per the contract; the widget is live (`WeakObject::get`).
+            unsafe { self.set_texture.call(widget, texture) };
+        }
+    }
+
+    /// Turns `border` by `degrees` clockwise from upright, about its middle.
+    ///
+    /// # Safety
+    /// Game thread only.
+    pub unsafe fn set_angle(&self, border: &Border, degrees: f32) {
+        if let Some(widget) = border.widget.get() {
+            // SAFETY: per the contract; the widget is live (`WeakObject::get`).
+            unsafe { self.set_angle.call(widget, degrees) };
+        }
+    }
+
+    /// Puts `border` at the draw order `order` among the canvas's children.
+    ///
+    /// # Safety
+    /// Game thread only.
+    pub unsafe fn set_order(&self, border: &Border, order: i32) {
+        if let Some(slot) = border.slot.get() {
+            // SAFETY: per the contract; the slot is a live canvas slot (`WeakObject::get`).
+            unsafe { self.set_z_order.call(slot, order) };
         }
     }
 

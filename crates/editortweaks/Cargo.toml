@@ -11,11 +11,12 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+default = ["vehicle-menu"]
 # What only coop testing needs: the local test (two games on one PC) and the
 # Steam self-send probe. `et.py build --coop-test`.
 coop-test = []
-# The vehicle menu's folders and pins, until they are done (`docs/vehicle-menu.md`).
-# `et.py build --vehicle-menu`.
+# The vehicle menu's folders and pins (`docs/vehicle-menu.md`), in every build since 0.2.0.
+# `et.py build --no-vehicle-menu` leaves them out.
 vehicle-menu = ["dep:vehicle_folders"]
 
 [dependencies]

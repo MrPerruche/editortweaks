@@ -32,8 +32,9 @@ const FALLBACK_MARGIN: f32 = 8.0;
 
 /// What showing the game's tooltip takes (after engine init, once the game's UI is up).
 pub struct Tooltips {
-    /// `WBP_Tooltip_C`.
-    class: *const UClass,
+    /// `WBP_Tooltip_C`: the functions below are its own, so they're only called on a widget still
+    /// alive, and no widget is made once it's gone (a Blueprint class can be unloaded with the UI).
+    class: WeakObject,
     /// `static UUserWidget* UWidgetBlueprintLibrary::Create(UObject* WorldContextObject,
     /// TSubclassOf<UUserWidget> WidgetType, APlayerController* OwningPlayer)`.
     library: *mut UObjectBase,
@@ -117,7 +118,8 @@ pub fn find() -> Result<Tooltips, String> {
     let slot = class("CanvasPanelSlot")?;
     let (offset, margin) = window_manager_spacing(class("WindowManagerWidget")?);
     Ok(Tooltips {
-        class: tooltip,
+        // SAFETY: a live class, just found.
+        class: unsafe { WeakObject::new(tooltip.cast_mut().cast()) },
         library: reflection::find_object(
             "Default__WidgetBlueprintLibrary",
             "WidgetBlueprintLibrary",
@@ -198,11 +200,12 @@ impl Tooltips {
         panel: *mut UObjectBase,
         controller: *mut UObjectBase,
     ) -> Option<Tooltip> {
+        let class = self.class.get_live()?;
         // SAFETY: per the contract; every call gets its parameters at their reflected offsets.
         unsafe {
             let mut parameters = Parameters::new();
             put(&mut parameters, self.create_context, controller);
-            put(&mut parameters, self.create_type, self.class);
+            put(&mut parameters, self.create_type, class);
             put(&mut parameters, self.create_player, controller);
             self.create.call(self.library, &mut parameters);
             let widget: *mut UObjectBase = take(&parameters, self.create_result);

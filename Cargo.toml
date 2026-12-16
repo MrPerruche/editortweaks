@@ -5,7 +5,7 @@ members = ["crates/coop", "crates/editortweaks", "crates/model_io", "crates/rele
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
