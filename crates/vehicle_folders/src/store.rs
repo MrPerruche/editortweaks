@@ -1,13 +1,15 @@
 //! `Store`: both categories' trees and their file, `EditorTweaks-Folders.toml`.
 //!
 //! The file is kept readable by every build, past and future: a `version`, every field optional,
-//! unknown fields ignored, and bad entries skipped with a warning instead of failing the file.
+//! unknown fields ignored (and written back, [`Unknown`]), and bad entries skipped with a warning
+//! instead of failing the file.
 //! Reading goes through `toml::Table` by hand for that: a type serde can't turn into ours (a
 //! field some later version changed) costs that field, not the whole file.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use file_compat::Unknown;
 use serde::Serialize;
 use toml::{Table, Value};
 
@@ -27,12 +29,14 @@ pub enum Category {
 }
 
 /// Both categories' folders. Each category has its own tree.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Store {
     /// The local vehicles' tree.
     pub local: Tree,
     /// The subscribed vehicles' tree.
     pub subscribed: Tree,
+    /// What the file holds that this version doesn't know, kept when it's written.
+    unknown: Unknown,
 }
 
 /// A file that isn't TOML at all.
@@ -48,7 +52,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// A read file: what could be understood, and what was skipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
     /// The folders and pins that were read.
     pub store: Store,
@@ -85,7 +89,7 @@ impl Store {
     /// Reads a file's text. Only text that isn't TOML is an error; anything in it that is
     /// invalid or unknown is skipped, with a warning for what was lost.
     pub fn parse(text: &str) -> Result<Parsed, ParseError> {
-        let table: Table = text
+        let mut table: Table = text
             .parse()
             .map_err(|error: toml::de::Error| ParseError(error.message().to_owned()))?;
         let mut warnings = Vec::new();
@@ -94,29 +98,84 @@ impl Store {
         {
             warnings.push(format!(
                 "version {version} is newer than this build's {FILE_VERSION}: reading what it knows, \
-                 and saving will drop the rest"
+                 and keeping the rest as it is"
             ));
         }
-        let store = Store {
+        let mut store = Store {
             local: read_tree("local", table.get("local"), &mut warnings),
             subscribed: read_tree("subscribed", table.get("subscribed"), &mut warnings),
+            unknown: Unknown::new(),
         };
+        remove_own_fields(&mut table);
+        store.unknown = Unknown::of(&table, &store.known());
         Ok(Parsed { store, warnings })
     }
 
     /// The file's text. Sorted, so the same folders always give the same text.
     pub fn to_toml(&self) -> String {
-        let file = FileOut {
+        // Plain data always serializes.
+        if self.unknown.is_empty() {
+            return toml::to_string(&self.file()).unwrap_or_default();
+        }
+        let mut file = self.known();
+        self.unknown.add_to(&mut file);
+        toml::to_string(&file).unwrap_or_default()
+    }
+
+    /// What this version writes.
+    fn file(&self) -> FileOut {
+        FileOut {
             version: FILE_VERSION,
             local: TreeOut::of(&self.local),
             subscribed: TreeOut::of(&self.subscribed),
-        };
-        // Our own plain data always serializes.
-        toml::to_string(&file).unwrap_or_default()
+        }
+    }
+
+    /// The same, as a table.
+    fn known(&self) -> Table {
+        Table::try_from(self.file()).unwrap_or_default()
     }
 }
 
 // ---- Reading ----
+
+/// Leaves in `file` only what other versions added to it: our own fields go, also those that
+/// couldn't be read (written back, they would be skipped again every time).
+fn remove_own_fields(file: &mut Table) {
+    file.remove("version");
+    for section in ["local", "subscribed"] {
+        keep_rest(file, section, |tree| {
+            for field in ["folders", "pinned_folders", "folder_created"] {
+                tree.remove(field);
+            }
+            keep_rest(tree, "vehicles", |vehicles| {
+                let ids: Vec<String> = vehicles.keys().cloned().collect();
+                for id in ids {
+                    keep_rest(vehicles, &id, |vehicle| {
+                        for field in ["folder", "pinned", "created"] {
+                            vehicle.remove(field);
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
+
+/// Has `remove` take our fields out of the table `key` of `table`, which goes too if nothing is left
+/// in it (or if it isn't a table).
+fn keep_rest(table: &mut Table, key: &str, remove: impl FnOnce(&mut Table)) {
+    let rest = match table.get_mut(key) {
+        Some(Value::Table(inner)) => {
+            remove(inner);
+            !inner.is_empty()
+        }
+        _ => false,
+    };
+    if !rest {
+        table.remove(key);
+    }
+}
 
 fn read_tree(section: &str, value: Option<&Value>, warnings: &mut Vec<String>) -> Tree {
     let mut tree = Tree::new();

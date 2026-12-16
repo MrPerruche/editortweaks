@@ -1,0 +1,11 @@
+[package]
+name = "file_compat"
+description = "Keeps what other versions of the mod wrote in the player's files (no game code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Pure logic, so `cargo test -p file_compat` runs anywhere. Already in the build through `model_io`.
+[dependencies]
+toml = "1"

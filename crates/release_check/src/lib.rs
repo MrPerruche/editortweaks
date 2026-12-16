@@ -4,11 +4,18 @@
 //! response body to this crate as a string. Release tags are named `vX.Y.Z`. There is no network
 //! code and no JSON library here: just version parsing, a small scan for the tag name, and the
 //! reminder rule.
+//!
+//! Two major versions may be kept up side by side (0.2 for those who stay on it, and 1.0). Only
+//! once the latest release is of another major than the player's ([`other_major`]) does the mod
+//! ask for the list of releases too, and an update of the player's own major goes first.
 
 use core::fmt;
 
 /// The longest tag name, in bytes, that [`tag_name`] accepts.
 const MAX_TAG_LEN: usize = 64;
+
+/// The JSON key of a release's tag.
+const TAG_KEY: &str = "\"tag_name\"";
 
 /// A release's version, `major.minor.patch`.
 ///
@@ -70,8 +77,7 @@ impl fmt::Display for Version {
 /// any step fails, if the value contains a backslash (tags never need escapes), or if the value is
 /// longer than 64 bytes.
 pub fn tag_name(json: &str) -> Option<&str> {
-    const KEY: &str = "\"tag_name\"";
-    let after_key = &json[json.find(KEY)? + KEY.len()..];
+    let after_key = &json[json.find(TAG_KEY)? + TAG_KEY.len()..];
     let after_colon = after_key.trim_start().strip_prefix(':')?;
     let value_and_rest = after_colon.trim_start().strip_prefix('"')?;
     let value = &value_and_rest[..value_and_rest.find('"')?];
@@ -81,12 +87,109 @@ pub fn tag_name(json: &str) -> Option<&str> {
     Some(value)
 }
 
-/// The newer release to remind about, if any: `latest` if it is newer than `current` and newer
-/// than `skipped` (the release the player asked not to be reminded of again, if any).
-pub fn to_remind(current: Version, latest: Version, skipped: Option<Version>) -> Option<Version> {
-    let newer_than_current = latest > current;
-    let newer_than_skipped = skipped.is_none_or(|skipped| latest > skipped);
-    (newer_than_current && newer_than_skipped).then_some(latest)
+/// Whether `latest` is of another major version than `current`, so that a release of `current`'s
+/// own may be hidden behind it.
+pub fn other_major(current: Version, latest: Version) -> bool {
+    latest.major != current.major
+}
+
+/// The newest release of `major` in the list of releases' JSON (`/releases`'s body), pre-releases
+/// and tags that aren't versions left out.
+///
+/// As in [`tag_name`], a scan: each release is what follows its `"tag_name"` until the next one's.
+/// (Quotes in the releases' own texts are escaped, so they can't look like a key.)
+pub fn newest_of_major(json: &str, major: u32) -> Option<Version> {
+    json.match_indices(TAG_KEY)
+        .map(|(start, _)| {
+            let rest = &json[start..];
+            let end = rest[TAG_KEY.len()..]
+                .find(TAG_KEY)
+                .map_or(rest.len(), |next| TAG_KEY.len() + next);
+            &rest[..end]
+        })
+        .filter(|release| is_final(release))
+        .filter_map(|release| Version::parse(tag_name(release)?))
+        .filter(|version| version.major == major)
+        .max()
+}
+
+/// Whether a release's JSON says it isn't a pre-release.
+fn is_final(release: &str) -> bool {
+    const KEY: &str = "\"prerelease\"";
+    release
+        .find(KEY)
+        .and_then(|key| {
+            release[key + KEY.len()..]
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start()
+                .strip_prefix("false")
+        })
+        .is_some()
+}
+
+/// The releases the player asked not to be reminded of again: the newest one of each major version,
+/// so skipping 1.0 doesn't hide an update of 0.2, nor the other way round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Skipped(Vec<Version>);
+
+impl Skipped {
+    /// Reads what its `Display` wrote: versions between commas (one alone is what the mod wrote
+    /// up to 0.1.1). What isn't a version is left out.
+    pub fn parse(text: &str) -> Self {
+        let mut skipped = Self::default();
+        for version in text.split(',').map(str::trim).filter_map(Version::parse) {
+            skipped.add(version);
+        }
+        skipped
+    }
+
+    /// Skips `version` and the older ones of its major.
+    pub fn add(&mut self, version: Version) {
+        match self
+            .0
+            .iter_mut()
+            .find(|known| !other_major(**known, version))
+        {
+            Some(known) => *known = version.max(*known),
+            None => {
+                self.0.push(version);
+                self.0.sort();
+            }
+        }
+    }
+
+    /// Whether the player asked not to be reminded of `version`.
+    pub fn contains(&self, version: Version) -> bool {
+        self.0
+            .iter()
+            .any(|known| !other_major(*known, version) && version <= *known)
+    }
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, version) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{version}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The newer release to remind about, if any: the first of `releases` that is newer than `current`
+/// and not `skipped`. `releases` are the newest of the player's own major, if it was asked for,
+/// then the latest.
+pub fn to_remind(
+    current: Version,
+    releases: impl IntoIterator<Item = Version>,
+    skipped: &Skipped,
+) -> Option<Version> {
+    releases
+        .into_iter()
+        .find(|&release| release > current && !skipped.contains(release))
 }
 
 #[cfg(test)]
@@ -228,31 +331,95 @@ mod tests {
         assert_eq!(tag_name("{\"é\": 1, \"tag_name\": \"vé\"}"), Some("vé"));
     }
 
+    /// The reminder when only the latest release was asked for.
+    fn remind(current: Version, latest: Version, skipped: &str) -> Option<Version> {
+        assert!(!other_major(current, latest));
+        to_remind(current, [latest], &Skipped::parse(skipped))
+    }
+
     #[test]
     fn reminds_about_a_newer_release() {
-        assert_eq!(to_remind(v(1, 0, 0), v(1, 1, 0), None), Some(v(1, 1, 0)));
+        assert_eq!(remind(v(1, 0, 0), v(1, 1, 0), ""), Some(v(1, 1, 0)));
+        assert_eq!(remind(v(0, 2, 0), v(0, 2, 1), ""), Some(v(0, 2, 1)));
     }
 
     #[test]
     fn does_not_remind_about_the_same_or_an_older_release() {
-        assert_eq!(to_remind(v(1, 1, 0), v(1, 1, 0), None), None);
-        assert_eq!(to_remind(v(1, 1, 0), v(1, 0, 9), None), None);
+        assert_eq!(remind(v(1, 1, 0), v(1, 1, 0), ""), None);
+        assert_eq!(remind(v(1, 1, 0), v(1, 0, 9), ""), None);
     }
 
     #[test]
     fn respects_the_skipped_release() {
-        let current = v(1, 0, 0);
-        let latest = v(1, 2, 0);
+        let current = v(0, 2, 0);
+        let latest = v(0, 2, 2);
         // Skipped exactly this release.
-        assert_eq!(to_remind(current, latest, Some(latest)), None);
+        assert_eq!(remind(current, latest, "v0.2.2"), None);
         // Skipped an older release: the newer one is worth a reminder.
-        assert_eq!(to_remind(current, latest, Some(v(1, 1, 0))), Some(latest));
+        assert_eq!(remind(current, latest, "v0.2.1"), Some(latest));
         // Skipped a release newer than the latest (e.g. it was withdrawn).
-        assert_eq!(to_remind(current, latest, Some(v(1, 3, 0))), None);
+        assert_eq!(remind(current, latest, "v0.2.3"), None);
+        // Not a version.
+        assert_eq!(remind(current, latest, "nonsense"), Some(latest));
     }
 
     #[test]
-    fn skipped_does_not_matter_when_not_newer_than_current() {
-        assert_eq!(to_remind(v(2, 0, 0), v(1, 0, 0), Some(v(0, 5, 0))), None);
+    fn an_update_of_the_players_major_goes_first() {
+        let current = v(0, 2, 0);
+        let releases = [v(0, 2, 3), v(1, 0, 0)];
+        let remind = |skipped: &str| to_remind(current, releases, &Skipped::parse(skipped));
+        assert_eq!(remind(""), Some(v(0, 2, 3)));
+        // Skipped, the other major's is next, then nothing.
+        assert_eq!(remind("v0.2.3"), Some(v(1, 0, 0)));
+        assert_eq!(remind("v0.2.3, v1.0.0"), None);
+        // Skipping 1.0 says nothing about 0.2's updates.
+        assert_eq!(remind("v1.0.0"), Some(v(0, 2, 3)));
+        assert_eq!(remind("v0.2.2, v1.0.0"), Some(v(0, 2, 3)));
+        // Up to date with its own major.
+        let up_to_date = |skipped: &str| to_remind(v(0, 2, 3), releases, &Skipped::parse(skipped));
+        assert_eq!(up_to_date(""), Some(v(1, 0, 0)));
+        assert_eq!(up_to_date("v1.0.0"), None);
+        // On 1.0, with an older major's update marked as the latest release.
+        let newest = to_remind(v(1, 0, 0), [v(1, 0, 1), v(0, 2, 4)], &Skipped::default());
+        assert_eq!(newest, Some(v(1, 0, 1)));
+        let newest = to_remind(v(1, 0, 1), [v(1, 0, 1), v(0, 2, 4)], &Skipped::default());
+        assert_eq!(newest, None);
+    }
+
+    #[test]
+    fn skipped_releases_are_kept_per_major() {
+        let mut skipped = Skipped::parse("");
+        assert_eq!(skipped.to_string(), "");
+        // One alone is written as before.
+        skipped.add(v(0, 2, 1));
+        assert_eq!(skipped.to_string(), "v0.2.1");
+        skipped.add(v(1, 0, 0));
+        skipped.add(v(0, 2, 3));
+        skipped.add(v(0, 2, 2));
+        assert_eq!(skipped.to_string(), "v0.2.3, v1.0.0");
+        assert_eq!(Skipped::parse(&skipped.to_string()), skipped);
+        assert!(skipped.contains(v(0, 1, 9)) && !skipped.contains(v(0, 2, 4)));
+        assert!(skipped.contains(v(1, 0, 0)) && !skipped.contains(v(2, 0, 0)));
+    }
+
+    const LIST: &str = r#"[
+  {"tag_name": "v1.1.0", "draft": false, "prerelease": false, "body": "x"},
+  {"tag_name": "v0.2.9", "draft": false, "prerelease": true, "body": "a test"},
+  {"tag_name": "v0.2.3", "draft": false, "prerelease": false,
+   "body": "Says \"tag_name\": \"v0.9.9\", \"prerelease\": true"},
+  {"tag_name": "nightly", "draft": false, "prerelease": false, "body": null},
+  {"tag_name": "v0.2.10", "draft": false, "prerelease" : false, "body": ""},
+  {"tag_name": "v0.1.1", "draft": false, "prerelease": false, "body": ""}
+]"#;
+
+    #[test]
+    fn finds_the_newest_release_of_a_major() {
+        assert_eq!(newest_of_major(LIST, 0), Some(v(0, 2, 10)));
+        assert_eq!(newest_of_major(LIST, 1), Some(v(1, 1, 0)));
+        assert_eq!(newest_of_major(LIST, 2), None);
+        assert_eq!(newest_of_major("[]", 0), None);
+        assert_eq!(newest_of_major("", 0), None);
+        // Cut short: not known to be a final release.
+        assert_eq!(newest_of_major(r#"[{"tag_name": "v0.2.1""#, 0), None);
     }
 }

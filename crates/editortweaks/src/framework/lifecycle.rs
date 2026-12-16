@@ -19,8 +19,17 @@ pub fn start(features: &'static [&'static dyn Feature], sections: &[&[Section]])
     }
 
     match settings::load(sections) {
-        Ok(ignored) if ignored.is_empty() => {}
-        Ok(ignored) => log!("EditorTweaks.ini: ignored {}", ignored.join(", ")),
+        Ok(loaded) => {
+            if !loaded.unknown.is_empty() {
+                log!(
+                    "EditorTweaks.ini: kept for other versions of the mod: {}",
+                    loaded.unknown.join(", ")
+                );
+            }
+            if !loaded.unread.is_empty() {
+                log!("EditorTweaks.ini: ignored {}", loaded.unread.join(", "));
+            }
+        }
         Err(reason) => log!("settings not loaded, the defaults apply: {reason}"),
     }
 

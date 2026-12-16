@@ -205,6 +205,9 @@ colors = { A = "red" }
 folder = "A"
 note = "hello"
 tags = ["a", "b"]
+[local.vehicles."2"]
+created = 5
+note = "in no folder"
 [local.extra_section]
 whatever = 1
 [somewhere_new]
@@ -213,6 +216,37 @@ a = 1
     let parsed = parse(text);
     assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     assert_eq!(parsed.store.local.folder_of("1"), Some(&path("A")));
+
+    // They are written back, also after changes.
+    let mut store = parsed.store;
+    let local = store.tree_mut(Category::Local);
+    local.create_folder(None, "B").unwrap();
+    local.move_vehicle("1", Some(&path("B"))).unwrap();
+    let written: Table = store.to_toml().parse().unwrap();
+    assert_eq!(written["future_top_level"].as_str(), Some("x"));
+    assert_eq!(written["somewhere_new"]["a"].as_integer(), Some(1));
+    let local = &written["local"];
+    assert_eq!(local["folders"].as_array().unwrap().len(), 2);
+    assert_eq!(local["colors"]["A"].as_str(), Some("red"));
+    assert_eq!(local["extra_section"]["whatever"].as_integer(), Some(1));
+    let vehicle = &local["vehicles"]["1"];
+    assert_eq!(vehicle["folder"].as_str(), Some("B"));
+    assert_eq!(vehicle["note"].as_str(), Some("hello"));
+    assert_eq!(vehicle["tags"].as_array().unwrap().len(), 2);
+    let other = &local["vehicles"]["2"];
+    assert_eq!(other["note"].as_str(), Some("in no folder"));
+    // Read again, it's the same.
+    assert_eq!(parse(&store.to_toml()).store, store);
+
+    // A vehicle that's gone takes its own along.
+    store.prune_local([]);
+    let written: Table = store.to_toml().parse().unwrap();
+    assert!(
+        written["local"]
+            .get("vehicles")
+            .is_none_or(|vehicles| vehicles.get("1").is_none())
+    );
+    assert_eq!(written["local"]["colors"]["A"].as_str(), Some("red"));
 }
 
 #[test]

@@ -111,6 +111,7 @@ dependencies = [
  "brickrust",
  "brickworks",
  "coop",
+ "file_compat",
  "memchr",
  "model_io",
  "release_check",
@@ -133,6 +134,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "file_compat"
+version = "0.2.0"
+dependencies = [
+ "toml",
 ]
 
 [[package]]
@@ -252,6 +260,7 @@ dependencies = [
 name = "model_io"
 version = "0.2.0"
 dependencies = [
+ "file_compat",
  "jpeg-encoder",
  "meshopt",
  "miniz_oxide 0.8.9",
@@ -497,6 +506,7 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 name = "vehicle_folders"
 version = "0.2.0"
 dependencies = [
+ "file_compat",
  "serde",
  "toml",
 ]

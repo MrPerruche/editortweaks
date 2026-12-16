@@ -3,7 +3,8 @@
 //!
 //! A reference is either a link (only the original path is stored) or a copy (the file is copied
 //! into the vehicle's folder). The file is TOML so it can be edited by hand, and every field has a
-//! default: a newer mod reads an older file, an older one ignores keys it doesn't know.
+//! default: a newer mod reads an older file, an older one ignores keys it doesn't know and writes
+//! them back ([`Unknown`]).
 //!
 //! Everything read from disk is untrusted: relative paths of copies are checked before they are
 //! joined to the vehicle's folder.
@@ -11,7 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use file_compat::Unknown;
 use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
 
 use crate::companions::{self, Companions};
 pub use crate::plane::ImagePivot;
@@ -44,6 +47,9 @@ pub struct Sidecar {
     /// The references, in the order they were added (`[[reference]]` in the file).
     #[serde(rename = "reference")]
     pub references: Vec<Reference>,
+    /// What the file holds besides that this version doesn't know, kept when it's written.
+    #[serde(skip)]
+    pub unknown: Unknown,
 }
 
 impl Default for Sidecar {
@@ -52,6 +58,7 @@ impl Default for Sidecar {
             version: CURRENT_VERSION,
             vehicle: None,
             references: Vec::new(),
+            unknown: Unknown::new(),
         }
     }
 }
@@ -205,6 +212,9 @@ pub struct Reference {
     /// Only for models (`Some` after [`Reference::new_model`] and [`Sidecar::read`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportSettings>,
+    /// What the file holds about it that this version doesn't know, kept when it's written.
+    #[serde(skip)]
+    pub unknown: Unknown,
 }
 
 impl Default for Reference {
@@ -227,6 +237,7 @@ impl Default for Reference {
             show_in: ShowIn::All,
             image: None,
             import: None,
+            unknown: Unknown::new(),
         }
     }
 }
@@ -309,6 +320,9 @@ impl Sidecar {
         };
         let mut sidecar: Sidecar = toml::from_str(&text)
             .map_err(|error| format!("can't parse {}: {error}", path.display()))?;
+        sidecar
+            .find_unknown(&text)
+            .map_err(|error| format!("can't parse {}: {error}", path.display()))?;
         for reference in &mut sidecar.references {
             reference.fill_kind_settings();
         }
@@ -316,7 +330,7 @@ impl Sidecar {
     }
 
     /// Writes the sidecar into `folder`, atomically (a temporary file renamed over the real one).
-    /// With no references the file is deleted instead. Refuses if the version is newer than
+    /// With nothing in it ([`Sidecar::is_empty`]) the file is deleted instead. Refuses if the version is newer than
     /// [`CURRENT_VERSION`]: a newer mod wrote it and this one would drop what it doesn't know.
     pub fn write(&self, folder: &Path) -> Result<(), String> {
         if self.is_newer() {
@@ -326,7 +340,7 @@ impl Sidecar {
             ));
         }
         let path = folder.join(FILE_NAME);
-        if self.references.is_empty() {
+        if self.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     Err(format!("can't delete {}: {error}", path.display()))
@@ -335,8 +349,9 @@ impl Sidecar {
             };
         }
 
-        let body =
-            toml::to_string(self).map_err(|error| format!("can't write {FILE_NAME}: {error}"))?;
+        let body = self
+            .to_toml()
+            .map_err(|error| format!("can't write {FILE_NAME}: {error}"))?;
         let temp = folder.join(format!("{FILE_NAME}.tmp"));
         std::fs::write(&temp, format!("{HEADER}{body}"))
             .map_err(|error| format!("can't write {}: {error}", temp.display()))?;
@@ -345,6 +360,47 @@ impl Sidecar {
             let _ = std::fs::remove_file(&temp);
             format!("can't replace {}: {error}", path.display())
         })
+    }
+
+    /// Nothing to write: no references, and nothing of other versions either.
+    pub fn is_empty(&self) -> bool {
+        self.references.is_empty() && self.unknown.is_empty()
+    }
+
+    /// Finds what `text`, the file this was just parsed from, holds that this version doesn't know.
+    fn find_unknown(&mut self, text: &str) -> Result<(), toml::de::Error> {
+        let mut read: Table = text.parse()?;
+        // Each reference keeps its own, and a mark is only for the write it was made by.
+        let references = read.remove("reference");
+        read.remove("vehicle");
+        self.unknown = Unknown::of(&read, &as_table(self));
+        if let Some(Value::Array(references)) = references {
+            for (reference, read) in self.references.iter_mut().zip(references) {
+                if let Value::Table(read) = read {
+                    reference.unknown = Unknown::of(&read, &as_table(reference));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The file's text, without its header.
+    fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        let all_known = self.unknown.is_empty()
+            && (self.references.iter()).all(|reference| reference.unknown.is_empty());
+        if all_known {
+            return toml::to_string(self);
+        }
+        let mut file = Table::try_from(self)?;
+        self.unknown.add_to(&mut file);
+        if let Some(Value::Array(references)) = file.get_mut("reference") {
+            for (reference, written) in self.references.iter().zip(references) {
+                if let Value::Table(written) = written {
+                    reference.unknown.add_to(written);
+                }
+            }
+        }
+        toml::to_string(&file)
     }
 
     /// This sidecar as it belongs in `to` when the vehicle in `from` is saved there under a new
@@ -394,6 +450,11 @@ impl Sidecar {
             .find(|id| self.references.iter().all(|reference| reference.id != *id))
             .unwrap_or_default()
     }
+}
+
+/// `value` as the file would have it; empty if it can't be written (it then can't be saved either).
+fn as_table(value: &impl Serialize) -> Table {
+    Table::try_from(value).unwrap_or_default()
 }
 
 /// What [`make_copy`] made.
@@ -779,6 +840,68 @@ pivot = "bottom"
         let sidecar = Sidecar::read(&folder.0).unwrap().unwrap();
         assert_eq!(sidecar.references[0].source.path, "a/b.png");
         assert_eq!(sidecar.references[0].image, Some(ImageSettings::default()));
+    }
+
+    #[test]
+    fn unknown_keys_are_written_back() {
+        let folder = TempFolder::new("unknown_kept");
+        let file = folder.0.join(FILE_NAME);
+        let text = "version = 1\nfuture = \"yes\"\n\n[vehicle]\nfile = \"Vehicle.brv\"\nhash = \"0\"\nsize = 5\n\n\
+                    [nodes]\ngrid = true\n\n\
+                    [[reference]]\nid = \"r1\"\nkind = \"image\"\nsparkle = 3\nopacity = 0.3\n\n\
+                    [reference.source]\npath = \"a/b.png\"\ntaken = 1979-05-27T07:32:00Z\n\n\
+                    [reference.image]\nwidth = 250\nfilter = \"soft\"\n\n\
+                    [[reference]]\nid = \"r2\"\nkind = \"model\"\nsparkle = 4\n\n\
+                    [reference.import]\nsmooth = 0.5\n";
+        std::fs::write(&file, text).unwrap();
+        let mut sidecar = Sidecar::read(&folder.0).unwrap().unwrap();
+
+        // Changed and written by this version: its own change, and all the rest.
+        sidecar.references[0].visible = false;
+        sidecar.write(&folder.0).unwrap();
+        let written: Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        assert_eq!(written["future"].as_str(), Some("yes"));
+        assert_eq!(written["nodes"]["grid"].as_bool(), Some(true));
+        // But not the mark's, which is made anew for each write.
+        assert!(written["vehicle"].get("size").is_none());
+        let first = &written["reference"][0];
+        assert_eq!(first["visible"].as_bool(), Some(false));
+        assert_eq!(first["sparkle"].as_integer(), Some(3));
+        assert!(first["source"]["taken"].is_datetime());
+        assert_eq!(first["image"]["filter"].as_str(), Some("soft"));
+        assert_eq!(first["image"]["width"].as_float(), Some(250.0));
+        let second = &written["reference"][1];
+        assert_eq!(second["sparkle"].as_integer(), Some(4));
+        assert_eq!(second["import"]["smooth"].as_float(), Some(0.5));
+
+        // Read again, it's the same.
+        assert_eq!(Sidecar::read(&folder.0).unwrap().unwrap(), sidecar);
+
+        // A removed reference takes its own along, the other keeps its own.
+        sidecar.references.remove(0);
+        sidecar.write(&folder.0).unwrap();
+        let written: Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        assert_eq!(written["reference"].as_array().unwrap().len(), 1);
+        assert_eq!(written["reference"][0]["sparkle"].as_integer(), Some(4));
+
+        // Without references, the file stays for what else it holds.
+        sidecar.references.clear();
+        assert!(!sidecar.is_empty());
+        sidecar.write(&folder.0).unwrap();
+        let written: Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        assert_eq!(written["nodes"]["grid"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn a_file_of_this_version_has_nothing_unknown() {
+        let folder = TempFolder::new("all_known");
+        let image = Reference::new_image("r1", Path::new("a/b.png"));
+        let model = Reference::new_model("r2", Path::new("a/b.obj"), ImportSettings::default());
+        let sidecar = sidecar_with(vec![image, model]);
+        sidecar.write(&folder.0).unwrap();
+        let read = Sidecar::read(&folder.0).unwrap().unwrap();
+        assert!(read.unknown.is_empty());
+        assert!((read.references.iter()).all(|reference| reference.unknown.is_empty()));
     }
 
     #[test]

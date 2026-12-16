@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use file_compat::ini::{self, Kept, Taken};
+
 /// A setting that is on or off.
 pub struct Toggle {
     /// Its key in `EditorTweaks.ini`: never rename it, or players lose what they chose.
@@ -322,44 +324,52 @@ fn path() -> Option<PathBuf> {
     )
 }
 
+/// What `EditorTweaks.ini` held for other versions of the mod when it was read, written back by every
+/// save: a player going back to an older version, then to the newer one, keeps what they chose.
+static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
+
+/// What [`load`] found besides the settings' values, to log.
+#[derive(Default)]
+pub struct Loaded {
+    /// Settings this version doesn't have: kept in the file.
+    pub unknown: Vec<String>,
+    /// Lines no setting could use.
+    pub unread: Vec<String>,
+}
+
 /// Reads `EditorTweaks.ini` into the settings of `sections`: what it doesn't mention (or no file)
-/// keeps its default. What it held that no setting took, to log.
-pub fn load(sections: &[&[Section]]) -> Result<Vec<String>, String> {
+/// keeps its default.
+pub fn load(sections: &[&[Section]]) -> Result<Loaded, String> {
     let path = path().ok_or("no LOCALAPPDATA folder")?;
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::default()),
         Err(error) => return Err(format!("{} not read: {error}", path.display())),
     };
-    let mut ignored = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with([';', '#', '[']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            ignored.push(line.to_owned());
-            continue;
-        };
-        let (key, value) = (key.trim(), value.trim());
-        let taken = all(sections)
-            .find(|setting| setting.key().eq_ignore_ascii_case(key))
-            .is_some_and(|setting| setting.load(value));
-        if !taken {
-            ignored.push(line.to_owned());
-        }
-    }
-    Ok(ignored)
+    let read = ini::read(&text, |key, value| {
+        let setting = all(sections).find(|setting| setting.key().eq_ignore_ascii_case(key))?;
+        Some(Taken {
+            understood: setting.load(value),
+            now: setting.saved().into_owned(),
+        })
+    });
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = read.kept;
+    Ok(Loaded {
+        unknown: read.unknown,
+        unread: read.unread,
+    })
 }
 
-/// Writes every setting of `sections` to `EditorTweaks.ini`.
+/// Writes every setting of `sections` to `EditorTweaks.ini`, and what it holds for other versions.
 pub fn save(sections: &[&[Section]]) -> Result<(), String> {
     let path = path().ok_or("no LOCALAPPDATA folder")?;
-    let mut text = format!(
-        "; editortweaks settings, also set in the game's options (Editor tweaks).\n{INI_SECTION}\n"
+    let text = ini::write(
+        &format!(
+            "; editortweaks settings, also set in the game's options (Editor tweaks).\n{INI_SECTION}\n"
+        ),
+        all(sections).map(|setting| (setting.key(), setting.saved().into_owned())),
+        &mut KEPT.lock().unwrap_or_else(PoisonError::into_inner),
     );
-    for setting in all(sections) {
-        text += &format!("{}={}\n", setting.key(), setting.saved());
-    }
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     }

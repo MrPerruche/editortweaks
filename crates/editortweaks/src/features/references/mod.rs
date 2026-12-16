@@ -211,6 +211,7 @@ impl State {
                 version: model_io::sidecar::CURRENT_VERSION,
                 vehicle: None,
                 references: Vec::new(),
+                unknown: file_compat::Unknown::new(),
             },
             sidecar_stamp: None,
             unreadable: false,
@@ -895,7 +896,7 @@ fn read_sidecar(state: &mut State, folder: &Path) {
 /// game made since `seen` was last shown), writes `seen`'s references there too, as the vehicle
 /// itself was saved there. Opening another saved vehicle doesn't qualify: its folder is older.
 fn carry_over(seen: &Seen, to: &Path) {
-    if seen.sidecar.references.is_empty()
+    if seen.sidecar.is_empty()
         || seen.folder.as_deref() == Some(to)
         || !vehicle::created_after(to, seen.at)
         || vehicle::stamp(&vehicle::sidecar_path(to)).is_some()

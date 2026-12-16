@@ -1,14 +1,20 @@
 //! Update reminder: at start, asks GitHub which Editor Tweaks release is the latest and, if it's
 //! newer than this one, says so in one of the game's popups (`game::popup`) once the main menu
-//! shows (a popup opened sooner is closed by the game as its screen changes). Confirm opens the releases page in the browser, Cancel reminds again
-//! next start, and our "Don't remind me until next update" button remembers that release in
-//! `EditorTweaks.ini`, so only a newer one reminds again.
+//! shows (a popup opened sooner is closed by the game as its screen changes). Confirm opens the
+//! release's page in the browser, Cancel reminds again next start, and our "Don't remind me until
+//! next update" button remembers that release in `EditorTweaks.ini`, so only a newer one reminds
+//! again.
+//!
+//! A player on an older major version (0.2 after 1.0 is out) is told of that version's own updates
+//! first, then of the latest release.
 //!
 //! What goes out: one HTTPS GET to GitHub's API (`releases/latest` of the mod's repository,
-//! `platform::https`, Windows' own TLS) naming us `editortweaks/<version>`; nothing else. Only the
-//! answer's `tag_name` is read, and only as three numbers (`release_check`): no text of it is
-//! shown or run, and the page opened is ours, never one from the answer. It runs on a thread of
-//! its own, so a slow or missing connection never holds the game. Off with "Check for updates".
+//! `platform::https`, Windows' own TLS) naming us `editortweaks/<version>`, and a second one (the
+//! list, `releases`) only if the latest is of another major version; nothing else. Only the
+//! answers' `tag_name`s are read (and whether they're pre-releases), and only as three numbers
+//! (`release_check`): no text of them is shown or run, and the page opened is ours, never one from
+//! the answer. It runs on a thread of its own, so a slow or missing connection never holds the
+//! game. Off with "Check for updates".
 
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -16,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::uclass::UClass;
-use release_check::Version;
+use release_check::{Skipped, Version};
 
 use super::{menu_buttons, popup_answers, settings_list, settings_menu};
 use crate::framework::settings::{Note, Section, Setting, Toggle};
@@ -38,10 +44,11 @@ pub static CHECK: Toggle = Toggle::new(
     true,
 );
 
-/// The release the player asked not to be reminded of again (`vX.Y.Z`); empty for none.
+/// The releases the player asked not to be reminded of again ([`Skipped`]); empty for none.
 pub static SKIPPED: Note = Note::new(
     "SkippedUpdate",
-    "The release \"Don't remind me until next update\" was chosen for (vX.Y.Z), empty for none.",
+    "The release \"Don't remind me until next update\" was chosen for (vX.Y.Z, one per major \
+     version), empty for none.",
 );
 
 pub static SETTINGS: [Section; 1] = [Section {
@@ -53,14 +60,19 @@ pub static SETTINGS: [Section; 1] = [Section {
 /// GitHub's API: the repository's latest release (not drafts or pre-releases).
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/MrPerruche/editortweaks/releases/latest";
+/// The last releases, newest first: as many as it gives at once.
+const API_LIST_PATH: &str = "/repos/MrPerruche/editortweaks/releases?per_page=100";
 const API_HEADERS: &str =
     "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 /// Who asks (GitHub's API wants a `User-Agent`).
 const AGENT: &str = concat!("editortweaks/", env!("CARGO_PKG_VERSION"));
 /// The answer is a few kilobytes (the release's notes and files); anything much larger isn't it.
 const MAX_ANSWER: usize = 512 * 1024;
-/// The page Confirm opens: GitHub sends it to the latest release's.
+const MAX_LIST_ANSWER: usize = 4 * 1024 * 1024;
+/// The page Confirm opens for the latest release: GitHub sends it to that release's.
 const RELEASES_PAGE: &str = "https://github.com/MrPerruche/editortweaks/releases/latest";
+/// The page of another release, its tag (`vX.Y.Z`) to add.
+const RELEASE_PAGE_OF: &str = "https://github.com/MrPerruche/editortweaks/releases/tag/";
 
 const SKIP_TEXT: &str = "Don't remind me until next update";
 const SKIP_ICON: &str = "/Game/BrickRigs/UI/Textures/Icons/T_Cancel.T_Cancel";
@@ -92,7 +104,7 @@ impl Feature for UpdateCheck {
         let started = std::thread::Builder::new()
             .name("editortweaks update check".into())
             .spawn(move || {
-                let answer = latest().map(|latest| (current, latest));
+                let answer = releases(current);
                 *ANSWER.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
             });
         if let Err(error) = started {
@@ -113,16 +125,39 @@ impl Feature for UpdateCheck {
     }
 }
 
-/// The latest release's version, asked from GitHub. Off the game thread: it waits for the answer.
-fn latest() -> Result<Version, String> {
+/// The releases this version may be reminded of, and itself.
+#[derive(Clone, Debug)]
+struct Releases {
+    current: Version,
+    latest: Version,
+    /// If the latest is of another major version: the newest of ours, or why it isn't known.
+    own: Option<Result<Version, String>>,
+}
+
+/// Asks GitHub for the releases. Off the game thread: it waits for the answers.
+fn releases(current: Version) -> Result<Releases, String> {
     let answer = https::get(AGENT, API_HOST, API_PATH, API_HEADERS, MAX_ANSWER)?;
     let answer = String::from_utf8_lossy(&answer);
     let tag = release_check::tag_name(&answer).ok_or("the answer has no tag_name")?;
-    Version::parse(tag).ok_or_else(|| format!("the latest release's tag {tag:?} isn't vX.Y.Z"))
+    let latest = Version::parse(tag)
+        .ok_or_else(|| format!("the latest release's tag {tag:?} isn't vX.Y.Z"))?;
+    let own = release_check::other_major(current, latest).then(|| newest_own(current));
+    Ok(Releases {
+        current,
+        latest,
+        own,
+    })
 }
 
-/// The check thread's answer (this version and the latest), once it has one.
-static ANSWER: Mutex<Option<Result<(Version, Version), String>>> = Mutex::new(None);
+/// The newest release of `current`'s major version, from the list of releases.
+fn newest_own(current: Version) -> Result<Version, String> {
+    let answer = https::get(AGENT, API_HOST, API_LIST_PATH, API_HEADERS, MAX_LIST_ANSWER)?;
+    release_check::newest_of_major(&String::from_utf8_lossy(&answer), current.major)
+        .ok_or_else(|| format!("no release {}.x in the list", current.major))
+}
+
+/// The check thread's answer, once it has one.
+static ANSWER: Mutex<Option<Result<Releases, String>>> = Mutex::new(None);
 
 /// While waiting for the answer and for the popup to open.
 struct Ticking {
@@ -140,7 +175,9 @@ const TELL_WAITING_AFTER: Duration = Duration::from_secs(15);
 struct Shown {
     params: WeakObject,
     skip: Option<WeakObject>,
-    latest: Version,
+    newer: Version,
+    /// The page Confirm opens.
+    page: String,
 }
 
 /// The popups, and what tells the main menu shows; found when first needed.
@@ -198,21 +235,36 @@ fn tick() {
         }
         return;
     };
-    let (current, latest) = match answer {
-        Ok(versions) => versions,
+    let Releases {
+        current,
+        latest,
+        own,
+    } = match answer {
+        Ok(releases) => releases,
         Err(reason) => {
             log!("couldn't check for updates: {reason}");
             stop();
             return;
         }
     };
-    let skipped = Version::parse(&SKIPPED.get());
-    let Some(newer) = release_check::to_remind(current, latest, skipped) else {
-        match skipped {
-            Some(skipped) if latest > current => {
-                log!("{latest} is out, not reminded (skipped up to {skipped})")
+    let own = own.and_then(|own| match own {
+        Ok(own) => Some(own),
+        Err(reason) => {
+            // Only once, not again at each tick while the reminder waits for the main menu.
+            if !TICKING.with_borrow(|ticking| ticking.as_ref().is_some_and(|t| t.waiting.is_some()))
+            {
+                log!("updates of this major version not known: {reason}");
             }
-            _ => log!("up to date ({current}; latest release {latest})"),
+            None
+        }
+    });
+    let skipped = Skipped::parse(&SKIPPED.get());
+    let releases = own.into_iter().chain([latest]);
+    let Some(newer) = release_check::to_remind(current, releases, &skipped) else {
+        if latest > current {
+            log!("{latest} is out, not reminded (skipped: {skipped})");
+        } else {
+            log!("up to date ({current}; latest release {latest})");
         }
         stop();
         return;
@@ -230,7 +282,12 @@ fn tick() {
         tell_waiting(kit, current, newer);
         return;
     }
-    match show(kit, current, newer) {
+    let page = if newer == latest {
+        RELEASES_PAGE.to_owned()
+    } else {
+        format!("{RELEASE_PAGE_OF}{newer}")
+    };
+    match show(kit, current, newer, page) {
         Ok(()) => log!("{newer} is out (this is {current}): reminder shown"),
         Err(reason) => {
             log!("{newer} is out (this is {current}), but the reminder didn't open: {reason}")
@@ -294,14 +351,14 @@ fn stop() {
     TICKING.with_borrow_mut(Option::take);
 }
 
-/// Opens the reminder of `latest`: a question with Confirm and Cancel, and our button. An error
-/// means no popup opened.
-fn show(kit: &Kit, current: Version, latest: Version) -> Result<(), String> {
+/// Opens the reminder of `newer`, whose page is `page`: a question with Confirm and Cancel, and our
+/// button. An error means no popup opened.
+fn show(kit: &Kit, current: Version, newer: Version, page: String) -> Result<(), String> {
     // Everything made first: once the popup is open, nothing may fail.
     let icon = kismet::string_to_name(SKIP_ICON)?;
     let label = kismet::string_to_text(SKIP_TEXT)?;
     let question = match kismet::string_to_text(&format!(
-        "Editor Tweaks {latest} is out (you have {current}). Confirm opens its download page."
+        "Editor Tweaks {newer} is out (you have {current}). Confirm opens its download page."
     )) {
         Ok(question) => question,
         Err(reason) => {
@@ -337,7 +394,8 @@ fn show(kit: &Kit, current: Version, latest: Version) -> Result<(), String> {
             // SAFETY: the live params just made.
             params: unsafe { WeakObject::new(params) },
             skip,
-            latest,
+            newer,
+            page,
         });
     });
     Ok(())
@@ -352,7 +410,7 @@ fn is_shown(params: *mut UObjectBase) -> bool {
     })
 }
 
-/// A popup is confirmed (`popup_answers`): ours opens the releases page, and the game closes it.
+/// A popup is confirmed (`popup_answers`): ours opens the release's page, and the game closes it.
 fn confirmed(container: *mut UObjectBase) -> bool {
     let Ok(kit) = kit() else { return false };
     // SAFETY: the live container being confirmed, on the game thread.
@@ -360,10 +418,15 @@ fn confirmed(container: *mut UObjectBase) -> bool {
     if !is_shown(params) {
         return false;
     }
-    SHOWN.with_borrow_mut(Option::take);
-    match kismet::launch_url(RELEASES_PAGE) {
-        Ok(()) => log!("reminder confirmed: releases page opened"),
-        Err(reason) => log!("reminder confirmed, but the releases page didn't open: {reason}"),
+    let Some(shown) = SHOWN.with_borrow_mut(Option::take) else {
+        return false;
+    };
+    match kismet::launch_url(&shown.page) {
+        Ok(()) => log!("reminder confirmed: {} opened", shown.page),
+        Err(reason) => log!(
+            "reminder confirmed, but {} didn't open: {reason}",
+            shown.page
+        ),
     }
     false
 }
@@ -376,19 +439,21 @@ fn clicked(button: *mut UObjectBase) {
         let shown = shown.as_ref()?;
         let skip = shown.skip.as_ref()?;
         skip.is(button)
-            .then(|| Some((shown.params.get()?, shown.latest)))
+            .then(|| Some((shown.params.get()?, shown.newer)))
             .flatten()
     });
-    let Some((params, latest)) = ours else { return };
+    let Some((params, newer)) = ours else { return };
     // Buttons are pooled: only ours while our popup shows it.
     // SAFETY: on the game thread (menu clicks run there).
     let Some(container) = (unsafe { kit.popups.shows_button(params, button) }) else {
         return;
     };
     SHOWN.with_borrow_mut(Option::take);
-    SKIPPED.set(&latest.to_string());
+    let mut skipped = Skipped::parse(&SKIPPED.get());
+    skipped.add(newer);
+    SKIPPED.set(&skipped.to_string());
     settings_list::save();
-    log!("not reminding about {latest} again");
+    log!("not reminding about {newer} again");
     // SAFETY: on the game thread; the container shows our popup.
     unsafe { kit.popups.cancel(container) };
 }
