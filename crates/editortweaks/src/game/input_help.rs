@@ -137,6 +137,8 @@ struct Grid {
     column: usize,
     /// `UGridSlot::SetColumn(int32 InColumn)`, which moves the widget (setting `Column` doesn't).
     set_column: SingleCall,
+    /// Offset of `UGridSlot::ColumnSpan` (`int32`).
+    span: usize,
 }
 
 // SAFETY: code pointers and reflection records living as long as the game; only used on the game
@@ -304,10 +306,53 @@ impl InputHelp {
         unsafe { reflection::call(dashboard, self.update_dashboard, parameters.as_mut_ptr()) };
     }
 
-    /// Adds the action `name` to `dashboard` as a row of its own, run through `component`.
-    /// `WBP_Dashboard.AddAction` as a dashboard's Blueprint calls it, with a column span of 0 (the
-    /// row's width, on a row of its own), its text and no key shown, then `SetAction` again: without
-    /// a component the widget looks for one binding the action, and none binds ours.
+    /// Has what's added next to `dashboard` carry on the row it just ended, right after the last
+    /// button, instead of starting a new one. Does nothing if its row isn't ended or is full.
+    ///
+    /// `WBP_Dashboard.StartNextRow` ends a row by filling it with an empty border and counting one
+    /// more row. Counting both back undoes it: the border is in its pool again, for the end of the
+    /// row, now further right.
+    ///
+    /// # Safety
+    /// `dashboard` must be a live dashboard widget, populating. Game thread only.
+    pub unsafe fn reopen_row(&self, dashboard: *mut UObjectBase) -> Result<(), String> {
+        let grid = self.grid.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract; the variables are the dashboard's, checked by kind, and the
+        // pool's used widgets are live, in its grid.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            let variable = |name| int_variable(dashboard, class, name);
+            let (current_row, current_column) =
+                (variable("CurrentRow")?, variable("CurrentColumn")?);
+            let (columns, borders) = (variable("NumColumns")?.read(), variable("NumBorders")?);
+            let wants_spacer = reflection::bool_field(class, "bWantsSpacer")?;
+            let last = used_widgets(dashboard, class, "BorderWidgets", "NumBorders")?
+                .last()
+                .and_then(|&border| grid.slot(border));
+            let Some(slot) = last.filter(|_| current_column.read() == 0) else {
+                return Ok(());
+            };
+            let (row, column) = grid.place(slot);
+            let span = slot.cast::<u8>().add(grid.span).cast::<i32>().read();
+            let fills_last_row =
+                row == current_row.read() - 1 && column > 0 && column + span == columns;
+            if fills_last_row {
+                borders.write(borders.read() - 1);
+                current_row.write(row);
+                current_column.write(column);
+                // Asked for at the row's end, added with the next widget.
+                wants_spacer.set(dashboard.cast(), false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the action `name` to `dashboard`, run through `component`, `span` columns wide: in the
+    /// current row if that many are left there, else on a new one (0: the row's whole width, so on
+    /// a row of its own).
+    /// `WBP_Dashboard.AddAction` as a dashboard's Blueprint calls it, its text and no key shown,
+    /// then `SetAction` again: without a component the widget looks for one binding the action, and
+    /// none binds ours.
     ///
     /// # Safety
     /// `dashboard` must be a live dashboard widget, populating; `component` a live input component
@@ -317,6 +362,7 @@ impl InputHelp {
         dashboard: *mut UObjectBase,
         component: *mut UObjectBase,
         name: FName,
+        span: i32,
     ) -> Result<(), String> {
         let bar = self.bar_action.as_ref().map_err(Clone::clone)?;
         // SAFETY: per the contract; each parameter goes to its reflected offset, checked by kind and
@@ -330,6 +376,11 @@ impl InputHelp {
                 &mut parameters,
                 add.parameter("ActionName", "NameProperty", 8)?,
                 name,
+            );
+            reflection::put(
+                &mut parameters,
+                add.parameter("ColumnSpan", "IntProperty", 4)?,
+                span,
             );
             reflection::put(
                 &mut parameters,
@@ -811,6 +862,7 @@ impl Grid {
             row: reflection::field_offset(grid_slot, "Row", "IntProperty", 4)?,
             column: reflection::field_offset(grid_slot, "Column", "IntProperty", 4)?,
             set_column: SingleCall::find(grid_slot, "SetColumn", "InColumn", "IntProperty", 4)?,
+            span: reflection::field_offset(grid_slot, "ColumnSpan", "IntProperty", 4)?,
         })
     }
 

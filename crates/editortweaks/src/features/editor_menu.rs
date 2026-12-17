@@ -12,7 +12,7 @@
 //! click the feature's function runs.
 //!
 //! An entry given [`on_click_when`] is grey while it isn't available, and while it is it also shows
-//! as a row of the editor's bottom bar, added after the bar's own widgets the same way;
+//! as a button of the editor's bottom bar, added right after the bar's own the same way;
 //! [`refresh_bottom_bar`] has the bar list its widgets again when that changes.
 //!
 //! Entries made for the game's File menu ([`keybinds::file_menu_keybinds`]) go there instead: the
@@ -230,6 +230,9 @@ fn entry_of(name: &FName) -> Option<Entry> {
         .copied()
 }
 
+/// How many of the bottom bar's columns an entry takes: as many as each of the game's buttons.
+const BAR_ENTRY_SPAN: i32 = 1;
+
 /// The actions of the entries shown in the bottom bar now.
 fn bottom_bar_actions() -> Vec<FName> {
     let entries: Vec<Entry> = ENTRIES
@@ -266,9 +269,14 @@ unsafe fn populate_bottom_bar(game: &InputHelp, bar: *mut UObjectBase) {
     let Some(input) = input else {
         return;
     };
+    // SAFETY: per the contract.
+    if let Err(reason) = unsafe { game.reopen_row(bar) } {
+        static LOG: Once = Once::new();
+        LOG.call_once(|| log!("the bottom bar's entries go on a row of their own: {reason}"));
+    }
     for action in actions {
         // SAFETY: per the contract; the component is alive, the name is a table's row's.
-        match unsafe { game.add_bar_action(bar, input, action) } {
+        match unsafe { game.add_bar_action(bar, input, action, BAR_ENTRY_SPAN) } {
             Ok(()) => LOG_BAR.call_once(|| log!("an entry added to the editor's bottom bar")),
             Err(reason) => LOG_BAR.call_once(|| log!("bottom bar entry not added: {reason}")),
         }
