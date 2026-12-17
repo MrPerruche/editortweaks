@@ -3,8 +3,8 @@
 //! camera sees them (red X forward, green Y right, blue Z up, labelled; their negative ends smaller and
 //! darker), turning with the camera. Clicking an axis end looks at the vehicle from that side, along
 //! the axis, and switches to the orthographic view (`ortho_view`): +Z is the top view, +X the front.
-//! Setting [`AXIS_GIZMO`] (on by default). Player suggestion (2026-12-06), like the view gizmos of
-//! 3D programs.
+//! Setting [`AXIS_GIZMO`] (on by default, also without its box). Player suggestion (2026-12-06), like
+//! the view gizmos of 3D programs.
 //!
 //! - Drawn over the 3D view (`game::view_canvas`) with what the game's own UI is made of
 //!   (`game::brick_border`; before 2026-12-16 plain squares and dotted lines, which looked out of
@@ -16,8 +16,8 @@
 //!   "Input help" does. Never over the side panel (`game::editor_panel`), which takes the mouse
 //!   (first drawn at the viewport's edge, over the panel, the gizmo never got the clicks).
 //! - An axis end under the mouse looks as the game's buttons do there; a left click on the box goes
-//!   to the gizmo, not to the editor (`editor_buttons`, ahead of the other features' listeners), and
-//!   one on an axis end turns the camera
+//!   to the gizmo, not to the editor (`editor_buttons`, ahead of the other features' listeners;
+//!   without the box, only one on an axis end does), and one on an axis end turns the camera
 //!   around the point it turns around in the orthographic view, or in perspective the point in
 //!   front of it as deep as the vehicle's middle (the editor's origin): it stays in the middle. For
 //!   the top and bottom views, the camera keeps its heading, rounded to a quarter turn.
@@ -36,7 +36,7 @@ use brickrust::ue::uclass::UClass;
 
 use super::editor_buttons::{self, Button, Click, Press};
 use super::{editor_frame, ortho_view};
-use crate::framework::settings::Toggle;
+use crate::framework::settings::{Alternative, Choice};
 use crate::game::brick_border::{self, BrickBorders, Look};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_camera::{self, EditorCamera};
@@ -51,12 +51,47 @@ use crate::prelude::*;
 
 pub struct AxisGizmo;
 
-pub static AXIS_GIZMO: Toggle = Toggle::new(
+/// How the gizmo shows, a setting: the options of [`Shows`], in order. It was on or off in 0.2's
+/// first builds: those options keep the values `EditorTweaks.ini` had for them.
+pub static AXIS_GIZMO: Choice = Choice::new(
     "AxisGizmo",
     "Axis gizmo",
-    "The vehicle's axes in the bottom right corner of the editor's view, left of the side panel. Click an axis to look along it, in the orthographic view.",
-    true,
+    "The vehicle's axes in the bottom right corner of the editor's view, left of the side panel. Click an axis to look along it, in the orthographic view. No backdrop: without the gray area behind it.",
+    &[
+        Alternative {
+            key: "False",
+            name: "Off",
+        },
+        Alternative {
+            key: "NoBackdrop",
+            name: "No backdrop",
+        },
+        Alternative {
+            key: "True",
+            name: "On",
+        },
+    ],
+    2,
 );
+
+/// The options of [`AXIS_GIZMO`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    Off,
+    /// The axes without [`Part::Box`]: what's between them is the editor's, clicks too.
+    NoBackdrop,
+    On,
+}
+
+impl Shows {
+    fn chosen() -> Self {
+        match AXIS_GIZMO.get() {
+            0 => Self::Off,
+            1 => Self::NoBackdrop,
+            _ => Self::On,
+        }
+    }
+}
 
 /// The gizmo's radius (to the axis ends' middles), in UI units: the game's UI is laid out for a
 /// 3840x2160 screen, where its buttons are 64 pixels high.
@@ -241,7 +276,7 @@ fn on_button(press: &Press) -> bool {
     match press.click {
         Click::Pressed => {
             let hovered = HOVERED.load(Ordering::Relaxed);
-            if hovered == NONE || !AXIS_GIZMO.get() {
+            if hovered == NONE || Shows::chosen() == Shows::Off {
                 return false;
             }
             if hovered != BOX {
@@ -265,7 +300,10 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
         if clicked != NONE {
             look_along(game, editor, clicked);
         }
-        let shown = AXIS_GIZMO.get() && draw(game, editor, &mut drawn);
+        let shown = match Shows::chosen() {
+            Shows::Off => false,
+            shows => draw(game, editor, &mut drawn, shows == Shows::On),
+        };
         if !shown {
             HOVERED.store(NONE, Ordering::Relaxed);
             if drawn.visible {
@@ -377,12 +415,12 @@ impl View {
     }
 }
 
-/// Draws the gizmo for the camera of `editor` and finds the axis end under the mouse. Whether it
-/// shows.
+/// Draws the gizmo for the camera of `editor`, with its box if it has a `backdrop`, and finds the
+/// axis end under the mouse. Whether it shows.
 ///
 /// # Safety
 /// `editor` must be the live editor. Game thread only.
-unsafe fn draw(game: &Game, editor: *mut UObjectBase, drawn: &mut Drawn) -> bool {
+unsafe fn draw(game: &Game, editor: *mut UObjectBase, drawn: &mut Drawn, backdrop: bool) -> bool {
     // SAFETY: per the contract; the controller is live if not null, the panel while kept.
     unsafe {
         let controller = game.editor.player_controller(editor);
@@ -421,7 +459,10 @@ unsafe fn draw(game: &Game, editor: *mut UObjectBase, drawn: &mut Drawn) -> bool
             .viewport
             .mouse(controller)
             .map(|pixel| space.units(pixel));
-        let hovered = mouse.map_or(NONE, |mouse| view.hit(mouse));
+        let hovered = mouse
+            .map(|mouse| view.hit(mouse))
+            .filter(|&hit| hit != BOX || backdrop)
+            .unwrap_or(NONE);
         HOVERED.store(hovered, Ordering::Relaxed);
         if drawn.focused != hovered {
             for (part, border) in PARTS.iter().zip(&drawn.parts) {
@@ -439,6 +480,10 @@ unsafe fn draw(game: &Game, editor: *mut UObjectBase, drawn: &mut Drawn) -> bool
         by_depth.sort_by(|&a, &b| view.nearness(PARTS[a]).total_cmp(&view.nearness(PARTS[b])));
         for (order, index) in (FIRST_ORDER..).zip(by_depth) {
             let border = &drawn.parts[index];
+            if PARTS[index] == Part::Box && !backdrop {
+                game.canvas.hide(border);
+                continue;
+            }
             if drawn.orders[index] != order {
                 drawn.orders[index] = order;
                 game.canvas.set_order(border, order);
