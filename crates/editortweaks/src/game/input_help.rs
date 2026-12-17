@@ -727,7 +727,8 @@ impl BarAction {
             set_component,
             set_update,
             no_text: kismet::string_to_text("")?,
-            no_icon: kismet::string_to_name("None")?,
+            // `None` is the name of index 0 (and what `string_to_name` fails with).
+            no_icon: FName::default(),
         })
     }
 }
