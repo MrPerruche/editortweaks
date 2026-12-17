@@ -37,8 +37,11 @@ impl Feature for RemovalDelay {
         "removal_delay"
     }
 
-    fn on_load(&self) -> LoadResult {
-        settings_list::watch(FIELD, lower_minimum)
+    fn on_engine_init(&self) {
+        match settings_list::watch(FIELD, lower_minimum) {
+            Ok(()) => log!("active: the vehicle auto-removal delay goes down to {MIN_SECONDS} s"),
+            Err(reason) => log!("inactive: {reason}"),
+        }
     }
 }
 
