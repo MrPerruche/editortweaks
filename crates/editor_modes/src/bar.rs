@@ -1,4 +1,4 @@
-//! The columns of the editor's bar: the modes' row above the game's own rows.
+//! The columns of the editor's bottom bar: the modes' row under the game's own rows.
 //!
 //! A bar of the game's is a grid of columns all as wide. Its own rows use few (6); the modes' row
 //! has narrower buttons, so the grid gets more columns, and the game's widgets span several each:

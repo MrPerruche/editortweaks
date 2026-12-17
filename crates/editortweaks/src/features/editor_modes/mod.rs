@@ -13,13 +13,13 @@
 //! (`::editor_modes::Switch`). A mode that isn't about bricks keeps none selected: whatever selected
 //! one (a brick placed, the right click's menu) is undone at the next tick.
 //!
-//! The modes are picked in a row of buttons ([`Act`]) at the top of the editor's second bar, which is
-//! the game's bottom one moved up (`editor_menu`): the modes on the left, on the right what the one
-//! that's on offers. Moving bricks has a button among them, although it's the game's: the row has to
-//! show all there is. It starts and ends as with the game's keys (`game::editor_actions`).
+//! The modes are picked in a row of buttons ([`Act`]), the last of the editor's bottom bar
+//! (`editor_menu`): the modes on the left, on the right what the one that's on offers. Moving bricks
+//! has a button among them, although it's the game's: the row has to show all there is. It starts and
+//! ends as with the game's keys (`game::editor_actions`).
 //!
 //! If the game's mode can't be answered for (after a game update, say), the editor stays in Select,
-//! without those buttons and with the game's bar where it was.
+//! without those buttons.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
@@ -409,7 +409,6 @@ fn engine_init() -> Result<(), String> {
         default_mode: default_mode::take_over(&AnswerForMode)?,
     };
     let _ = GAME.set(game);
-    editor_menu::raise_bottom_bar();
     Ok(())
 }
 

@@ -156,9 +156,6 @@ const DASHBOARD_POOLS: [(&str, &str); 5] = [
     ("InputCategoryWidgets", "NumInputCategories"),
 ];
 
-/// What a dashboard listed up to a moment: how many of each of [`DASHBOARD_POOLS`].
-pub struct Listed([usize; DASHBOARD_POOLS.len()]);
-
 // SAFETY: code pointers and reflection records living as long as the game; only used on the game
 // thread.
 unsafe impl Send for InputHelp {}
@@ -356,32 +353,14 @@ impl InputHelp {
         Ok(())
     }
 
-    /// What `dashboard` listed so far.
+    /// Gives what `dashboard` listed so far a grid of `times` more columns: each widget keeps its
+    /// place and width.
     ///
     /// # Safety
     /// `dashboard` must be a live dashboard widget, populating. Game thread only.
-    pub unsafe fn listed(&self, dashboard: *mut UObjectBase) -> Result<Listed, String> {
-        let mut counts = [0; DASHBOARD_POOLS.len()];
-        // SAFETY: per the contract.
-        unsafe {
-            let class = reflection::class_of(dashboard.cast());
-            for (count, (_, used)) in counts.iter_mut().zip(DASHBOARD_POOLS) {
-                let used = int_variable(dashboard, class, used)?.read();
-                *count = usize::try_from(used).unwrap_or(0);
-            }
-        }
-        Ok(Listed(counts))
-    }
-
-    /// Gives what `dashboard` listed after `since` a grid of `times` more columns: each widget keeps
-    /// its place and width.
-    ///
-    /// # Safety
-    /// As for [`Self::listed`].
     pub unsafe fn widen_columns(
         &self,
         dashboard: *mut UObjectBase,
-        since: &Listed,
         times: i32,
     ) -> Result<(), String> {
         let grid = self.grid.as_ref().map_err(Clone::clone)?;
@@ -389,9 +368,8 @@ impl InputHelp {
         // its grid.
         unsafe {
             let class = reflection::class_of(dashboard.cast());
-            for ((pool, used), &before) in DASHBOARD_POOLS.iter().zip(&since.0) {
-                let widgets = used_widgets(dashboard, class, pool, used)?;
-                for &widget in widgets.iter().skip(before) {
+            for (pool, used) in DASHBOARD_POOLS {
+                for widget in used_widgets(dashboard, class, pool, used)? {
                     if let Some(slot) = grid.slot(widget) {
                         let column = grid.place(slot).1;
                         let span = slot.cast::<u8>().add(grid.span).cast::<i32>().read();

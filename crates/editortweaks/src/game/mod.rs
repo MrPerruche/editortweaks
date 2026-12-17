@@ -32,7 +32,6 @@ pub mod display_name;
 #[cfg(feature = "vehicle-menu")]
 pub mod drag_ghost;
 pub mod editor_actions;
-pub mod editor_bars;
 pub mod editor_camera;
 pub mod editor_file;
 pub mod editor_import;
