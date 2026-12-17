@@ -461,6 +461,47 @@ impl InputHelp {
         Ok(())
     }
 
+    /// Has what's added next to `dashboard` carry on the row it just ended, right after the last
+    /// button, instead of starting a new one. Does nothing if its row isn't ended or is full.
+    ///
+    /// `WBP_Dashboard.StartNextRow` ends a row by filling it with an empty border and counting one
+    /// more row. Counting both back undoes it: the border is in its pool again, for the end of the
+    /// row, now further right.
+    ///
+    /// # Safety
+    /// `dashboard` must be a live dashboard widget, populating. Game thread only.
+    pub unsafe fn reopen_row(&self, dashboard: *mut UObjectBase) -> Result<(), String> {
+        let grid = self.grid.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract; the variables are the dashboard's, checked by kind, and the
+        // pool's used widgets are live, in its grid.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            let variable = |name| int_variable(dashboard, class, name);
+            let (current_row, current_column) =
+                (variable("CurrentRow")?, variable("CurrentColumn")?);
+            let (columns, borders) = (variable("NumColumns")?.read(), variable("NumBorders")?);
+            let wants_spacer = reflection::bool_field(class, "bWantsSpacer")?;
+            let last = used_widgets(dashboard, class, "BorderWidgets", "NumBorders")?
+                .last()
+                .and_then(|&border| grid.slot(border));
+            let Some(slot) = last.filter(|_| current_column.read() == 0) else {
+                return Ok(());
+            };
+            let (row, column) = grid.place(slot);
+            let span = slot.cast::<u8>().add(grid.span).cast::<i32>().read();
+            let fills_last_row =
+                row == current_row.read() - 1 && column > 0 && column + span == columns;
+            if fills_last_row {
+                borders.write(borders.read() - 1);
+                current_row.write(row);
+                current_column.write(column);
+                // Asked for at the row's end, added with the next widget.
+                wants_spacer.set(dashboard.cast(), false);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the action `name` to `dashboard`, run through `component`, `span` columns wide: in the
     /// current row if that many are left there, else on a new one (0: the row's whole width, so on
     /// a row of its own).

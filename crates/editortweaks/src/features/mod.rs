@@ -139,7 +139,7 @@ static EDITOR: [Section; 1] = [Section {
         Setting::Count(&precise_sliders::EDIT_DECIMALS),
         Setting::Choice(&compact_panel::COMPACT_PANEL),
         Setting::Toggle(&brick_names::RENAME_BRICKS),
-        Setting::Toggle(&axis_gizmo::AXIS_GIZMO),
+        Setting::Choice(&axis_gizmo::AXIS_GIZMO),
     ],
     // The side panel's "Spawn mode" and "Disable lighting" rows set them; the others are only in
     // `EditorTweaks.ini`, too rarely wanted to show.

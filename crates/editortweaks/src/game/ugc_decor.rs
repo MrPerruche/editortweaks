@@ -1,6 +1,6 @@
 //! What we add over a vehicle browser row's thumbnail: an area in the UI style's accent color (a
 //! folder tile's), a 2x2 grid of vehicle thumbnails (its preview) and a small icon in the corner
-//! where the game shows the autosave's (a pin, a folder in the accent color).
+//! where the game shows the autosave's (a pin, a folder or a folder's pin in the accent color).
 //!
 //! `WBP_UGCItem` (BRMK 1.11.6's content): `Button` > `BrickVerticalBox_0` > [`Overlay_0` >
 //! [`Image` (the thumbnail, 256x256, padding 8, centered), `AutoSaveIcon` (a `UBrickImage`, 48x48,
@@ -44,8 +44,10 @@ const ACCENT_OPACITY: f32 = 0.3;
 /// What the corner icon shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Badge {
-    /// A pinned vehicle or folder (the pin our Pin button shows).
+    /// A pinned vehicle (the pin our Pin button shows).
     Pin,
+    /// A pinned folder: the same pin in the accent color, like the folder icon it replaces.
+    FolderPin,
     /// A folder tile showing its vehicles (the folder icon of the game's input help), in the accent
     /// color.
     Folder,
@@ -54,7 +56,7 @@ pub enum Badge {
 impl Badge {
     fn texture(self) -> &'static str {
         match self {
-            Badge::Pin => "T_PinRoot.T_PinRoot",
+            Badge::Pin | Badge::FolderPin => "T_PinRoot.T_PinRoot",
             Badge::Folder => "T_Folder.T_Folder",
         }
     }
@@ -126,7 +128,7 @@ pub struct Decorations {
     row_shadow: usize,
     /// Thumbnail requests, or why there are none; without them the grid isn't made.
     thumbnails: Result<Thumbnails, String>,
-    /// Images in the accent color, or why not; without it there's no accent area and the folder
+    /// Images in the accent color, or why not; without it there's no accent area and a folder's
     /// icon keeps the corner icon's own color.
     accent: Result<Accent, String>,
 }
@@ -181,7 +183,7 @@ struct Made {
     /// The row widget (its address may be reused once it's gone).
     owner: WeakObject,
     badge: WeakObject,
-    /// The corner icon's own color style, given back when it shows a pin.
+    /// The corner icon's own color style, given back when it shows a vehicle's pin.
     badge_style: u8,
     /// The accent area; `None` without accent colors.
     backdrop: Option<WeakObject>,
@@ -406,8 +408,8 @@ impl Decorations {
         });
     }
 
-    /// Shows `badge` in the corner, the folder in the accent color and the pin in the image's own
-    /// (`own_style`).
+    /// Shows `badge` in the corner, a folder's in the accent color and a vehicle's pin in the
+    /// image's own (`own_style`).
     ///
     /// # Safety
     /// `image` must be our live corner image. Game thread only.
@@ -421,7 +423,7 @@ impl Decorations {
                     self.set_brush.call(image, &mut parameters);
                     if let Ok(accent) = &self.accent {
                         let style = match badge {
-                            Badge::Folder => accent.highlight,
+                            Badge::Folder | Badge::FolderPin => accent.highlight,
                             Badge::Pin => own_style,
                         };
                         if accent.style_of(image) != style {
