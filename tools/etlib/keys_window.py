@@ -22,7 +22,7 @@ from .keys import ALT, COVERED, CTRL, ELSEWHERE, LIVE, OFF, OTHER, SHIFT, THROUG
 
 # The shared memory, as in `features/live_keys.rs`.
 NAME, SIZE = "EditorTweaksKeys", 1 << 19
-MARK, MARK_AT, ALIVE_AT, SEQUENCE_AT, LENGTH_AT, JSON_AT = 0x4B455901, 0, 4, 8, 12, 16
+MARK, MARK_AT, ALIVE_AT, SEQUENCE_AT, LENGTH_AT, JSON_AT = 0x4B455902, 0, 4, 8, 12, 16
 # Without news for this long (seconds), the game is gone or busy.
 STALE = 1.5
 POLL_MS = 50
@@ -278,26 +278,30 @@ class Window:
         canvas.create_text(x0 + 4, y0 + 2, text=self.fit(legend, self.bold, x1 - x0 - 6), font=self.bold,
                            fill=TEXT if firing or taken else LEGEND, anchor="nw")
         count = len({b.action for _, b in firing})
+        room = x0 + 6 + self.bold.measure(legend)
         if count > 1:
             canvas.create_text(x1 - 4, y0 + 2, text=f"\N{MULTIPLICATION SIGN}{count}", font=self.small,
                                fill=TEXT, anchor="ne")
-            self.combos(does, x1 - 10 - self.small.measure("\N{MULTIPLICATION SIGN}2"), y0 + 2, TEXT)
+            self.combos(does, x1 - 10 - self.small.measure("\N{MULTIPLICATION SIGN}2"), y0 + 2, room, TEXT)
         else:
-            self.combos(does, x1 - 4, y0 + 2, TEXT if firing else "")
+            self.combos(does, x1 - 4, y0 + 2, room, TEXT if firing else "")
         line = self.small.metrics("linespace")
         for index, part in enumerate(self.wrap(label, x1 - x0 - 6, 2)):
             canvas.create_text(x0 + 4, y1 - 2 - 2 * line + index * line, text=part, font=self.small,
                                fill=color, anchor="nw")
 
-    def combos(self, does: list[tuple[str, keys.Binding]], x: float, y: float, color: str) -> None:
+    def combos(self, does: list[tuple[str, keys.Binding]], x: float, y: float, left: float,
+               color: str) -> None:
         """Which other modifier keys give this key something to do: C, S, A, CS... (in `color`, else
-        whose it is)."""
+        whose it is), as many as fit between `left` and `x`."""
         seen = {}
         for state, binding in does:
             if state == OTHER:
                 letters = "".join(name[0] for bit, name in keys.MODIFIERS if binding.needs & bit)
                 seen.setdefault(letters, MOD if binding.mod else GAME)
-        for letters, colors in sorted(seen.items(), reverse=True):
+        for letters, colors in sorted(seen.items(), key=lambda item: (len(item[0]), item[0])):
+            if x - self.small.measure(letters) < left:
+                break
             self.canvas.create_text(x, y, text=letters, font=self.small,
                                     fill=color or colors[OFF], anchor="ne")
             x -= self.small.measure(letters) + 4
@@ -309,7 +313,7 @@ class Window:
             x = left
             for color, dash, text in (
                 (GAME[LIVE], False, "The game's"), (MOD[LIVE], False, "Editor tweaks'"),
-                (GAME[THROUGH], False, "Fires whatever is held"), (GAME[OFF], True, "Used, but not right now"),
+                (GAME[THROUGH], False, "Not bound to this combo, but fires too"), (GAME[OFF], True, "Used, but not right now"),
                 (RESERVED, False, "Windows'"), (FREE, False, "Free"),
             ):
                 canvas.create_rectangle(x, top + 5, x + 18, top + 19, dash=(3, 2) if dash else (),

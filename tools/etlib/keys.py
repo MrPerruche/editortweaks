@@ -59,8 +59,9 @@ class Binding:
     scale: float | None
     # LIVE, OFF or ELSEWHERE: whether its action does something now, whatever is held.
     state: str
-    # Which of the game's input components does it: the first gets keys first.
-    component: int
+    # The game's input components that handle it (the first gets keys first), whether it does
+    # something now in each, and whether each keeps its keys from the next ones.
+    handlers: tuple[tuple[int, bool, bool], ...] = ()
 
     def combo(self) -> str:
         return modifier_text(self.needs) + self.key
@@ -86,14 +87,17 @@ class Snapshot:
         for action in data.get("actions", []):
             mod = "when" in action
             if mod:
-                state = {"0": LIVE, "3": ELSEWHERE}.get(next(answers, "3"), OFF)
-                component = -1
+                state, handlers = {"0": LIVE, "3": ELSEWHERE}.get(next(answers, "3"), OFF), ()
             else:
-                state, component = game_state([(at, next(answers, "2")) for at in action["asked"]])
+                # The answers: `EBrActionState`, 0 enabled, 1 disabled, 2 hidden.
+                handlers = tuple((component, next(answers, "2") == "0", bool(takes))
+                                 for component, takes in action["asked"])
+                state = (LIVE if any(live for _, live, _ in handlers) else
+                         OFF if handlers else ELSEWHERE)
             for key, vk, needs, *scale in action["keys"]:
                 self.bindings.append(Binding(
                     action["name"], action["label"], action["in"], mod, action.get("when", ""),
-                    key, vk, needs, scale[0] if scale else None, state, component))
+                    key, vk, needs, scale[0] if scale else None, state, handlers))
         self.by_vk: dict[int, list[Binding]] = defaultdict(list)
         self.by_name: dict[str, list[Binding]] = defaultdict(list)
         for binding in self.bindings:
@@ -102,42 +106,45 @@ class Snapshot:
                 self.by_vk[binding.vk].append(binding)
 
 
-def game_state(answers: list[tuple[int, str]]) -> tuple[str, int]:
-    """What the game's action does by what each component having it answered (`EBrActionState`:
-    0 enabled, 1 disabled, 2 hidden or not bound), and the component that does it."""
-    for component, answer in answers:
-        if answer == "0":
-            return LIVE, component
-    return (OFF, answers[0][0]) if answers else (ELSEWHERE, -1)
-
-
 def on_key(bindings: list[Binding], held: int) -> list[tuple[str, Binding]]:
     """What each of a key's `bindings` does with the modifier keys `held`, best first.
 
-    As Unreal does it: a binding fires if the modifier keys it needs are held, whatever else is,
-    unless another one of the same component that fires needs more of them. The first component with
-    one that fires keeps the key from the next ones. The mod looks at the keys itself: its bindings
-    cover none and aren't covered.
+    As Unreal does it: a binding is reached if the modifier keys it needs are held, whatever else
+    is. Within a component, an action that's reached covers those needing fewer of them, even if it
+    does nothing at the moment; axes neither cover nor are covered. What a component reaches is kept
+    from the next ones (if its row says so, as most do), and so is a key it has without modifier
+    keys. The mod looks at the keys itself: its bindings cover none and aren't covered.
     """
     def reached(binding: Binding) -> bool:
         return binding.needs & ~held_with(binding, held) == 0
 
-    firing = [b for b in bindings if not b.mod and b.state == LIVE and reached(b)]
-    first = min((b.component for b in firing), default=-1)
+    def fires(binding: Binding) -> str:
+        return LIVE if binding.needs == held_with(binding, held) else THROUGH
+
+    states: dict[int, list[str]] = defaultdict(list)
+    taken = False
+    for component in sorted({by for b in bindings for by, _, _ in b.handlers}):
+        here = [(b, live, takes) for b in bindings if reached(b)
+                for by, live, takes in b.handlers if by == component]
+        asked_for = {b.needs for b, _, _ in here if b.scale is None}
+        takes_it = False
+        for binding, live, takes in here:
+            covered = binding.scale is None and any(
+                more != binding.needs and more & binding.needs == binding.needs for more in asked_for)
+            states[id(binding)].append(OFF if not live else COVERED if taken or covered else fires(binding))
+            takes_it |= takes and (not covered or not binding.needs)
+        taken |= takes_it
+
     found = []
     for binding in bindings:
         if binding.state == ELSEWHERE:
             state = ELSEWHERE
         elif not reached(binding):
             state = OTHER
-        elif binding.state == OFF:
-            state = OFF
-        elif not binding.mod and (binding.component != first or any(
-                other.needs != binding.needs and other.needs & binding.needs == binding.needs
-                and other.component == binding.component for other in firing)):
-            state = COVERED
+        elif binding.mod:
+            state = fires(binding) if binding.state == LIVE else OFF
         else:
-            state = LIVE if binding.needs == held_with(binding, held) else THROUGH
+            state = min(states[id(binding)], key=ORDER.index)
         found.append((state, binding))
     found.sort(key=lambda item: (ORDER.index(item[0]), item[1].mod, item[1].needs, item[1].title()))
     return found

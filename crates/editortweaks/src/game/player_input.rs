@@ -243,6 +243,50 @@ pub struct Binding {
     pub scale: Option<f32>,
 }
 
+/// An action or axis an input component handles (see [`PlayerInputs::handled`]).
+pub struct Handled {
+    /// Its name: its input table row's.
+    pub name: FName,
+    /// Whether its keys are taken from the components after this one (`FInputBinding::bConsumeInput`,
+    /// the row's), also while it does nothing.
+    pub takes: bool,
+}
+
+/// What's read of `UInputComponent`, from its only reflected array, `CachedKeyToActionInfo`
+/// (`TArray`); the rest is where UE 4.27 declares it (BRMK's editor build and the game agree:
+/// `ProcessInputStack`, BRMK engine module 0x1767CE0, game RVA 0x29D24F0, reads all of it).
+struct ComponentLayout {
+    /// Offset of `CachedKeyToActionInfo`.
+    cached: usize,
+}
+
+impl ComponentLayout {
+    /// `AxisBindings` (`TArray<FInputAxisBinding>`) before it, and an element's size.
+    const AXES_BEFORE: usize = 0x50;
+    const AXIS_SIZE: usize = 0x38;
+    /// `ActionBindings` (`TArray<TSharedPtr<FInputActionBinding>>`) right before it: an object and
+    /// its reference controller each.
+    const ACTIONS_BEFORE: usize = 0x10;
+    const ACTION_SIZE: usize = 0x10;
+    /// Both kinds of bindings start with `FInputBinding`, whose first bit is `bConsumeInput`, and
+    /// have their name at the same place (after `bPaired` and `KeyEvent`, for actions).
+    const NAME: usize = 4;
+    /// `Priority` (`int32`) after it, then `bBlockInput`, the first bit of its byte (BRMK's
+    /// `BuildInputStackForInputHelp`, 0x299ED0, reads it there too).
+    const BLOCKS_AFTER: usize = 0x14;
+
+    fn find() -> Result<Self, String> {
+        let class =
+            reflection::find_class("InputComponent").ok_or("class InputComponent not found")?;
+        let cached =
+            reflection::field_offset(class, "CachedKeyToActionInfo", "ArrayProperty", 0x10)?;
+        if cached < Self::AXES_BEFORE {
+            return Err("CachedKeyToActionInfo: unexpected offset".into());
+        }
+        Ok(Self { cached })
+    }
+}
+
 /// How many bindings an array can have before it's taken for something else.
 const MOST_BINDINGS: i32 = 4096;
 
@@ -261,11 +305,11 @@ pub struct PlayerInputs {
     /// Offset of the action bindings in a `UBrickPlayerInput`.
     bindings: usize,
     binding: BindingLayout,
-    /// What [`PlayerInputs::axes`] and [`PlayerInputs::stack`] read, or why it wasn't found.
+    /// What [`PlayerInputs::axes`], [`PlayerInputs::stack`] and [`PlayerInputs::handled`] read, or
+    /// why it wasn't found.
     axis: Result<AxisLayout, String>,
     stack: Result<usize, String>,
-    /// Offset of `UInputComponent::bBlockInput`'s byte (its first bit), see [`block_offset`].
-    blocks: Result<usize, String>,
+    component: Result<ComponentLayout, String>,
 }
 
 // SAFETY: reflection records and offsets living as long as the game; only used on the game thread.
@@ -353,15 +397,6 @@ fn stack_offset(brick_input: *const UClass) -> Result<usize, String> {
     }
 }
 
-/// The offset of `UInputComponent::bBlockInput` (a bit field, the first of its byte), not reflected:
-/// UE 4.27 declares it after `Priority` (`int32`), which comes right after the reflected
-/// `CachedKeyToActionInfo` (`TArray`). BRMK's `BuildInputStackForInputHelp` (0x299ED0) reads it there.
-fn block_offset() -> Result<usize, String> {
-    let class = reflection::find_class("InputComponent").ok_or("class InputComponent not found")?;
-    let cached = reflection::field_offset(class, "CachedKeyToActionInfo", "ArrayProperty", 0x10)?;
-    Ok(cached + 0x10 + size_of::<i32>())
-}
-
 pub fn find() -> Result<PlayerInputs, String> {
     let class = |name| reflection::find_class(name).ok_or(format!("class {name} not found"));
     let object = |class, name| reflection::field_offset(class, name, "ObjectProperty", 8);
@@ -413,7 +448,7 @@ pub fn find() -> Result<PlayerInputs, String> {
         },
         axis: AxisLayout::find(),
         stack: stack_offset(brick_input),
-        blocks: block_offset(),
+        component: ComponentLayout::find(),
     })
 }
 
@@ -438,6 +473,21 @@ fn bindings_offset(brick_input: *const UClass) -> Result<usize, String> {
         return Err(format!("{}: unexpected offsets", ACTION_KEY.name));
     }
     Ok(data)
+}
+
+/// The elements, `size` bytes each, of what should be a `TArray` at `address`, if it looks like one.
+///
+/// # Safety
+/// `address` must point to 0x10 readable bytes, aligned as an array, and the array must not change
+/// while iterating.
+unsafe fn array(address: *const u8, size: usize) -> Option<impl Iterator<Item = *const u8>> {
+    // SAFETY: per the contract; any bytes are a valid pointer and numbers.
+    let array = unsafe { &*address.cast::<TArray<u8>>() };
+    let data = array.data.cast_const();
+    let plausible = (0..=MOST_BINDINGS).contains(&array.num)
+        && array.max >= array.num
+        && (array.num == 0 || memory::is_readable(data, array.num as usize * size));
+    plausible.then(|| (0..array.num as usize).map(move |index| data.wrapping_add(index * size)))
 }
 
 impl PlayerInputs {
@@ -482,10 +532,61 @@ impl PlayerInputs {
     /// # Safety
     /// `component` must be a live `UInputComponent`. Game thread only.
     pub unsafe fn blocks(&self, component: *mut UObjectBase) -> bool {
-        self.blocks
-            .as_ref()
+        self.component.as_ref().is_ok_and(|layout| {
+            let blocks = layout.cached + ComponentLayout::BLOCKS_AFTER;
             // SAFETY: per the contract; the byte lies within the component.
-            .is_ok_and(|&offset| unsafe { component.cast::<u8>().add(offset).read() } & 1 != 0)
+            unsafe { component.cast::<u8>().add(blocks).read() & 1 != 0 }
+        })
+    }
+
+    /// The actions and axes `component` handles, each once.
+    ///
+    /// # Safety
+    /// As for [`Self::blocks`].
+    pub unsafe fn handled(&self, component: *mut UObjectBase) -> Result<Vec<Handled>, String> {
+        let layout = self.component.as_ref().map_err(Clone::clone)?;
+        let mut found: Vec<Handled> = Vec::new();
+        // SAFETY: per the contract; both arrays lie within the component (the first one's offset is
+        // checked in `find`), and what they point to is only read if that memory can be. Names are
+        // only compared.
+        unsafe {
+            let mut add = |binding: *const u8| {
+                let name = binding
+                    .add(ComponentLayout::NAME)
+                    .cast::<FName>()
+                    .read_unaligned();
+                let takes = binding.read() & 1 != 0;
+                // One pressed and released has two.
+                let known = found.iter_mut().find(|known| {
+                    known.name.comparison_index == name.comparison_index
+                        && known.name.number == name.number
+                });
+                match known {
+                    Some(known) => known.takes |= takes,
+                    None => found.push(Handled { name, takes }),
+                }
+            };
+            let start = component.cast::<u8>().cast_const().add(layout.cached);
+            let axes = array(
+                start.sub(ComponentLayout::AXES_BEFORE),
+                ComponentLayout::AXIS_SIZE,
+            )
+            .ok_or("AxisBindings: not an array")?;
+            let actions = array(
+                start.sub(ComponentLayout::ACTIONS_BEFORE),
+                ComponentLayout::ACTION_SIZE,
+            )
+            .ok_or("ActionBindings: not an array")?;
+            axes.for_each(&mut add);
+            for action in actions {
+                let binding = action.cast::<*const u8>().read();
+                if !memory::is_readable(binding, ComponentLayout::NAME + size_of::<FName>()) {
+                    return Err("ActionBindings: not bindings".into());
+                }
+                add(binding);
+            }
+        }
+        Ok(found)
     }
 
     /// What gets `input`'s keys: its input components as of the last frame, the one getting them
@@ -547,18 +648,13 @@ impl PlayerInputs {
         // SAFETY: per the contract; the array's fields lie within the input, and its elements are
         // only read if that memory can be.
         unsafe {
-            let axes = &*input
+            let address = input
                 .cast::<u8>()
-                .add(self.bindings + size_of::<TArray<u8>>())
-                .cast::<TArray<u8>>();
-            let plausible = (1..=MOST_BINDINGS).contains(&axes.num)
-                && axes.max >= axes.num
-                && memory::is_readable(axes.data, axes.num as usize * BINDING_SIZE);
-            if !plausible {
+                .add(self.bindings + size_of::<TArray<u8>>());
+            let Some(axes) = array(address, BINDING_SIZE) else {
                 return;
-            }
-            for index in 0..axes.num as usize {
-                let axis = axes.data.add(index * BINDING_SIZE).cast_const();
+            };
+            for axis in axes {
                 found.push(Binding {
                     name: axis.add(layout.name).cast::<FName>().read_unaligned(),
                     chord: Chord {

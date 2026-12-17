@@ -10,8 +10,9 @@ from etlib import keys  # noqa: E402
 from etlib.keys import ALT, COVERED, CTRL, ELSEWHERE, LIVE, OFF, OTHER, SHIFT, THROUGH  # noqa: E402
 
 
-def game(name, asked, *bound):
-    return {"name": name, "label": name, "in": "Editor", "hidden": False, "asked": asked,
+def game(name, asked, *bound, takes=1):
+    return {"name": name, "label": name, "in": "Editor", "hidden": False,
+            "asked": [[component, takes] for component in asked],
             "keys": [list(key) for key in bound]}
 
 
@@ -31,8 +32,8 @@ class Keys(unittest.TestCase):
                         game("D", [1], ("G", 71, 0)), mod("E", ("G", 71, 0))],
             # A: hidden in the first component, enabled in the second. B: not now. D: disabled.
             "live": "20213"})
-        self.assertEqual([(b.state, b.component) for b in snapshot.bindings],
-                         [(LIVE, 1), (OFF, -1), (ELSEWHERE, -1), (OFF, 1), (ELSEWHERE, -1)])
+        self.assertEqual([b.state for b in snapshot.bindings], [LIVE, OFF, ELSEWHERE, OFF, ELSEWHERE])
+        self.assertEqual(snapshot.bindings[0].handlers, ((0, False, True), (1, True, True)))
 
     def test_more_modifiers_cover_fewer(self):
         snapshot = keys.Snapshot({
@@ -46,16 +47,46 @@ class Keys(unittest.TestCase):
         self.assertEqual(states(snapshot, "Z", ALT),
                          {"Plain": THROUGH, "Undo": OTHER, "Redo": OTHER, "Ours": THROUGH})
 
+    def test_one_that_does_nothing_covers_too(self):
+        snapshot = keys.Snapshot({
+            "actions": [game("Plain", [0], ("Z", 90, 0)), game("Undo", [0], ("Z", 90, CTRL))], "live": "01"})
+        self.assertEqual(states(snapshot, "Z", CTRL), {"Plain": COVERED, "Undo": OFF})
+        self.assertEqual(states(snapshot, "Z", SHIFT), {"Plain": THROUGH, "Undo": OTHER})
+
+    def test_only_within_a_component(self):
+        # The first component has the plain key, and takes it from the one with the combination.
+        actions = [game("Plain", [0], ("Z", 90, 0)), game("Undo", [1], ("Z", 90, CTRL))]
+        snapshot = keys.Snapshot({"actions": actions, "live": "00"})
+        self.assertEqual(states(snapshot, "Z", CTRL), {"Plain": THROUGH, "Undo": COVERED})
+        # The other way around, the combination only takes it while it's held.
+        actions = [game("Plain", [1], ("Z", 90, 0)), game("Undo", [0], ("Z", 90, CTRL))]
+        snapshot = keys.Snapshot({"actions": actions, "live": "00"})
+        self.assertEqual(states(snapshot, "Z", CTRL), {"Plain": COVERED, "Undo": LIVE})
+        self.assertEqual(states(snapshot, "Z", 0), {"Plain": LIVE, "Undo": OTHER})
+
+    def test_axes_fire_besides_combinations(self):
+        snapshot = keys.Snapshot({
+            "actions": [game("Forward", [0], ("Z", 90, 0, 1.0)), game("Undo", [0], ("Z", 90, CTRL)),
+                        game("Below", [1], ("Z", 90, 0, 1.0))], "live": "000"})
+        self.assertEqual(states(snapshot, "Z", CTRL), {"Forward": THROUGH, "Undo": LIVE, "Below": COVERED})
+
+    def test_ours_never_cover(self):
+        snapshot = keys.Snapshot({
+            "actions": [mod("Plain", ("X", 88, 0)), mod("Combo", ("X", 88, CTRL)), game("Game", [0], ("X", 88, 0))],
+            "live": "000"})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Plain": THROUGH, "Combo": LIVE, "Game": THROUGH})
+
     def test_the_first_component_keeps_the_key(self):
         snapshot = keys.Snapshot({
             "actions": [game("Below", [1], ("E", 69, 0)), game("Above", [0], ("E", 69, 0))],
             "live": "00"})
         self.assertEqual(states(snapshot, "E", 0), {"Below": COVERED, "Above": LIVE})
-        # One that's off keeps nothing.
-        snapshot = keys.Snapshot({
-            "actions": [game("Below", [1], ("E", 69, 0)), game("Above", [0], ("E", 69, 0))],
-            "live": "01"})
-        self.assertEqual(states(snapshot, "E", 0), {"Below": LIVE, "Above": OFF})
+        # One that does nothing at the moment keeps it too, unless it lets keys through.
+        for takes, below in ((1, COVERED), (0, LIVE)):
+            snapshot = keys.Snapshot({
+                "actions": [game("Below", [1], ("E", 69, 0)), game("Above", [0], ("E", 69, 0), takes=takes)],
+                "live": "01"})
+            self.assertEqual(states(snapshot, "E", 0), {"Below": below, "Above": OFF})
 
     def test_a_modifier_key_is_not_held_with_itself(self):
         snapshot = keys.Snapshot({"actions": [mod("Slow", ("LeftControl", 162, 0))], "live": "0"})

@@ -6,9 +6,9 @@
 //! it. While it's there and the window is alive, [`INTERVAL_MS`] apart, this writes to it, as JSON:
 //!
 //! - what's bound: every row of the input tables with its keys ([`PlayerInputs::bindings`]), and
-//!   which of the input components that get keys now ([`PlayerInputs::stack`]) have a function for it
-//!   (`Action_<row>` or `Axis_<row>`, how the game binds them). Put together again when the
-//!   components change, and every [`LISTING_LASTS`];
+//!   which of the input components that get keys now ([`PlayerInputs::stack`]) handle it
+//!   ([`PlayerInputs::handled`]). Put together again when the components change, and every
+//!   [`LISTING_LASTS`];
 //! - whether each does something now: for the game's, what the component answers when asked as the
 //!   game's buttons ask ([`ActionTest`]); for the mod's, [`CONDITIONS`].
 //!
@@ -34,7 +34,7 @@ use crate::game::editor_actions::ActionTest;
 use crate::game::editor_mode::{self, EditorModes, Moving};
 use crate::game::input_help;
 use crate::game::kismet::{self, Texts};
-use crate::game::player_input::{self, Binding, PlayerInputs, ViewTargets};
+use crate::game::player_input::{self, Binding, Handled, PlayerInputs, ViewTargets};
 use crate::game::reflection;
 use crate::game::weak_object::WeakObject;
 use crate::platform::keyboard;
@@ -48,7 +48,7 @@ use crate::prelude::*;
 const NAME: &str = "EditorTweaksKeys";
 const SIZE: usize = 1 << 19;
 const MARK_AT: usize = 0;
-const MARK: u32 = 0x4B45_5901;
+const MARK: u32 = 0x4B45_5902;
 const ALIVE_AT: usize = 4;
 const SEQUENCE_AT: usize = 8;
 const LENGTH_AT: usize = 12;
@@ -336,24 +336,11 @@ unsafe fn list(
     for binding in bindings {
         keys.entry(id(binding.name)).or_default().push(binding);
     }
-    // What each component has a function for, by its class.
-    let handled: Vec<Vec<String>> = stack
+    let handled: Vec<Vec<Handled>> = stack
         .iter()
-        .map(|&component| {
-            // SAFETY: per the contract; a live object's class.
-            unsafe {
-                reflection::function_names(reflection::class_of(component.cast()))
-                    .map(full_name)
-                    .filter_map(|name| {
-                        ["Action_", "Axis_"]
-                            .iter()
-                            .find_map(|start| name.strip_prefix(start))
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            }
-        })
-        .collect();
+        // SAFETY: per the contract.
+        .map(|&component| unsafe { game.players.handled(component) })
+        .collect::<Result<_, _>>()?;
 
     let mut json = String::from("{\"layout\":");
     let _ = write!(json, "{}", keyboard::layout());
@@ -398,12 +385,18 @@ unsafe fn list(
             );
         } else {
             json += ",\"asked\":[";
-            let asked = (0..stack.len()).filter(|&index| handled[index].contains(&name));
-            for (place, component) in asked.enumerate() {
+            let asked = handled
+                .iter()
+                .enumerate()
+                .filter_map(|(component, handled)| {
+                    let by = handled.iter().find(|by| id(by.name) == id(row.name))?;
+                    Some((component, by.takes))
+                });
+            for (place, (component, takes)) in asked.enumerate() {
                 if place > 0 {
                     json.push(',');
                 }
-                let _ = write!(json, "{component}");
+                let _ = write!(json, "[{component},{}]", u8::from(takes));
                 questions.push(Question::Game {
                     name: row.name,
                     component,
