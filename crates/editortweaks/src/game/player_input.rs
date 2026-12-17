@@ -21,6 +21,7 @@ use brickrust::ue::uclass::{UClass, UStruct};
 use crate::framework::sig::{self, CodeShape, FunctionSig};
 use crate::game::reflection::{self, BoolField};
 use crate::game::world;
+use crate::platform::memory;
 
 /// `virtual bool UPlayerInput::InputKey(FKey Key, EInputEvent Event, float AmountDepressed, bool
 /// bGamepad)` (engine; BRMK engine module 0x1758A30, game RVA 0x29C9DB0, slot +0x278 of
@@ -232,6 +233,19 @@ pub struct Chord {
     pub cmd: bool,
 }
 
+/// A key bound to one of the game's input actions or axes (see [`PlayerInputs::bindings`]).
+pub struct Binding {
+    /// The action's or axis' name: its input table row's.
+    pub name: FName,
+    /// Its key, with the modifier keys it needs (an axis needs none).
+    pub chord: Chord,
+    /// For an axis: what the key adds to it.
+    pub scale: Option<f32>,
+}
+
+/// How many bindings an array can have before it's taken for something else.
+const MOST_BINDINGS: i32 = 4096;
+
 /// Where the local player's bindings are (after engine init).
 pub struct PlayerInputs {
     /// Offset of `UWorld::OwningGameInstance`.
@@ -247,6 +261,11 @@ pub struct PlayerInputs {
     /// Offset of the action bindings in a `UBrickPlayerInput`.
     bindings: usize,
     binding: BindingLayout,
+    /// What [`PlayerInputs::axes`] and [`PlayerInputs::stack`] read, or why it wasn't found.
+    axis: Result<AxisLayout, String>,
+    stack: Result<usize, String>,
+    /// Offset of `UInputComponent::bBlockInput`'s byte (its first bit), see [`block_offset`].
+    blocks: Result<usize, String>,
 }
 
 // SAFETY: reflection records and offsets living as long as the game; only used on the game thread.
@@ -263,6 +282,84 @@ struct BindingLayout {
     ctrl: BoolField,
     alt: BoolField,
     cmd: BoolField,
+}
+
+impl BindingLayout {
+    /// The key of `binding` and the modifier keys it needs.
+    ///
+    /// # Safety
+    /// `binding` must point to a live `FInputActionKeyMapping`.
+    unsafe fn chord(&self, binding: *const u8) -> Chord {
+        // SAFETY: per the contract, at reflected offsets.
+        unsafe {
+            Chord {
+                key: binding.add(self.key_name).cast::<FName>().read_unaligned(),
+                shift: self.shift.get(binding),
+                ctrl: self.ctrl.get(binding),
+                alt: self.alt.get(binding),
+                cmd: self.cmd.get(binding),
+            }
+        }
+    }
+}
+
+/// Offsets in an `FInputAxisKeyMapping`.
+struct AxisLayout {
+    /// `AxisName`.
+    name: usize,
+    /// `Scale`.
+    scale: usize,
+    /// `Key.KeyName`.
+    key_name: usize,
+}
+
+impl AxisLayout {
+    fn find() -> Result<Self, String> {
+        let mapping = reflection::find_object("InputAxisKeyMapping", "ScriptStruct")
+            .ok_or("struct InputAxisKeyMapping not found")?
+            .cast_const()
+            .cast::<UStruct>();
+        // SAFETY: a live struct.
+        if unsafe { reflection::struct_size(mapping) } != BINDING_SIZE {
+            return Err("InputAxisKeyMapping: unexpected size".into());
+        }
+        let key = reflection::struct_field(mapping, "Key", "StructProperty", 0x18)?;
+        // SAFETY: a live StructProperty record.
+        let (key_offset, key_struct) = unsafe {
+            (
+                (*key).offset_internal as usize,
+                reflection::struct_type(key),
+            )
+        };
+        Ok(Self {
+            name: reflection::struct_field_offset(mapping, "AxisName", "NameProperty", 8)?,
+            scale: reflection::struct_field_offset(mapping, "Scale", "FloatProperty", 4)?,
+            key_name: key_offset
+                + reflection::struct_field_offset(key_struct, "KeyName", "NameProperty", 8)?,
+        })
+    }
+}
+
+/// The offset of `UBrickPlayerInput::LastInputStack` (`TArray<UInputComponent*>`): what
+/// `ProcessInputStack` was last given (BRMK 0x33F630 copies it there, then calls the engine's).
+fn stack_offset(brick_input: *const UClass) -> Result<usize, String> {
+    let stack = reflection::field(brick_input, "LastInputStack", "ArrayProperty", 0x10)?;
+    // SAFETY: a live ArrayProperty record, and its element's.
+    unsafe {
+        if !reflection::is_kind(reflection::array_inner(stack), "ObjectProperty") {
+            return Err("LastInputStack: not an array of objects".into());
+        }
+        Ok((*stack).offset_internal as usize)
+    }
+}
+
+/// The offset of `UInputComponent::bBlockInput` (a bit field, the first of its byte), not reflected:
+/// UE 4.27 declares it after `Priority` (`int32`), which comes right after the reflected
+/// `CachedKeyToActionInfo` (`TArray`). BRMK's `BuildInputStackForInputHelp` (0x299ED0) reads it there.
+fn block_offset() -> Result<usize, String> {
+    let class = reflection::find_class("InputComponent").ok_or("class InputComponent not found")?;
+    let cached = reflection::field_offset(class, "CachedKeyToActionInfo", "ArrayProperty", 0x10)?;
+    Ok(cached + 0x10 + size_of::<i32>())
 }
 
 pub fn find() -> Result<PlayerInputs, String> {
@@ -314,6 +411,9 @@ pub fn find() -> Result<PlayerInputs, String> {
             alt: flag("bAlt")?,
             cmd: flag("bCmd")?,
         },
+        axis: AxisLayout::find(),
+        stack: stack_offset(brick_input),
+        blocks: block_offset(),
     })
 }
 
@@ -377,6 +477,103 @@ impl PlayerInputs {
         }
     }
 
+    /// Whether the components below `component` in the stack get no keys (a menu's, say).
+    ///
+    /// # Safety
+    /// `component` must be a live `UInputComponent`. Game thread only.
+    pub unsafe fn blocks(&self, component: *mut UObjectBase) -> bool {
+        self.blocks
+            .as_ref()
+            // SAFETY: per the contract; the byte lies within the component.
+            .is_ok_and(|&offset| unsafe { component.cast::<u8>().add(offset).read() } & 1 != 0)
+    }
+
+    /// What gets `input`'s keys: its input components as of the last frame, the one getting them
+    /// first last. Some may be null.
+    ///
+    /// # Safety
+    /// As for [`Self::chords`].
+    pub unsafe fn stack(&self, input: *mut UObjectBase) -> Result<Vec<*mut UObjectBase>, String> {
+        let offset = *self.stack.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract; a reflected array of object pointers.
+        unsafe {
+            let stack = &*input
+                .cast::<u8>()
+                .add(offset)
+                .cast::<TArray<*mut UObjectBase>>();
+            if stack.num <= 0 || stack.data.is_null() {
+                return Ok(Vec::new());
+            }
+            Ok(core::slice::from_raw_parts(stack.data, stack.num as usize).to_vec())
+        }
+    }
+
+    /// Every key bound to an action or an axis in `input`. The names of axes may be anything: only
+    /// use those that are input table rows' (see [`Self::axes`]).
+    ///
+    /// # Safety
+    /// As for [`Self::chords`].
+    pub unsafe fn bindings(&self, input: *mut UObjectBase) -> Vec<Binding> {
+        let mut found = Vec::new();
+        // SAFETY: per the contract, as in `chords`.
+        unsafe {
+            let bindings = &*input.cast::<u8>().add(self.bindings).cast::<TArray<u8>>();
+            if !bindings.data.is_null() {
+                for index in 0..bindings.num.max(0) as usize {
+                    let binding = bindings.data.add(index * BINDING_SIZE).cast_const();
+                    found.push(Binding {
+                        name: binding
+                            .add(self.binding.action)
+                            .cast::<FName>()
+                            .read_unaligned(),
+                        chord: self.binding.chord(binding),
+                        scale: None,
+                    });
+                }
+            }
+            self.axes(input, &mut found);
+        }
+        found
+    }
+
+    /// Adds every key bound to an axis in `input` to `found`: a `TArray<FInputAxisKeyMapping>` right
+    /// after the actions' bindings (`UPlayerInput::AxisMappings`, declared after `ActionMappings`),
+    /// not reflected and not seen read by code, so checked to look like one.
+    ///
+    /// # Safety
+    /// As for [`Self::chords`].
+    unsafe fn axes(&self, input: *mut UObjectBase, found: &mut Vec<Binding>) {
+        let Ok(layout) = &self.axis else { return };
+        // SAFETY: per the contract; the array's fields lie within the input, and its elements are
+        // only read if that memory can be.
+        unsafe {
+            let axes = &*input
+                .cast::<u8>()
+                .add(self.bindings + size_of::<TArray<u8>>())
+                .cast::<TArray<u8>>();
+            let plausible = (1..=MOST_BINDINGS).contains(&axes.num)
+                && axes.max >= axes.num
+                && memory::is_readable(axes.data, axes.num as usize * BINDING_SIZE);
+            if !plausible {
+                return;
+            }
+            for index in 0..axes.num as usize {
+                let axis = axes.data.add(index * BINDING_SIZE).cast_const();
+                found.push(Binding {
+                    name: axis.add(layout.name).cast::<FName>().read_unaligned(),
+                    chord: Chord {
+                        key: axis.add(layout.key_name).cast::<FName>().read_unaligned(),
+                        shift: false,
+                        ctrl: false,
+                        alt: false,
+                        cmd: false,
+                    },
+                    scale: Some(axis.add(layout.scale).cast::<f32>().read_unaligned()),
+                });
+            }
+        }
+    }
+
     /// Calls `each` with every key bound to `action` in `input`.
     ///
     /// # Safety
@@ -405,16 +602,7 @@ impl PlayerInputs {
                 {
                     continue;
                 }
-                each(Chord {
-                    key: binding
-                        .add(layout.key_name)
-                        .cast::<FName>()
-                        .read_unaligned(),
-                    shift: layout.shift.get(binding),
-                    ctrl: layout.ctrl.get(binding),
-                    alt: layout.alt.get(binding),
-                    cmd: layout.cmd.get(binding),
-                });
+                each(layout.chord(binding));
             }
         }
     }

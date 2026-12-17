@@ -11,8 +11,10 @@
 //! parameters nothing that needs making.
 
 use brickrust::ue::coreuobject::UObjectBase;
+use brickrust::ue::fname::FName;
 use brickrust::ue::uclass::UStruct;
 
+use crate::game::input_help::ExecuteActionFn;
 use crate::game::reflection::{self, Function, Parameters};
 use crate::game::slider_text::FString;
 use crate::game::text::Text;
@@ -42,16 +44,23 @@ pub struct EditorAction {
     params: usize,
     mode: usize,
     real: u8,
-    /// Offset of the return value, of its `State`, and `EBrActionState::Enabled`.
+    /// Offset of the return value.
     result: usize,
-    state: usize,
-    enabled: u8,
-    /// Offsets of the result's texts, within it.
-    texts: Vec<usize>,
-    /// Offsets of the strings of the result's soft object pointers, within it.
-    strings: Vec<usize>,
+    layout: ResultLayout,
     /// Offset of the editor's (`ABrickEditor`'s) `InputComponent`.
     input: usize,
+}
+
+/// An `FBrActionResult`, as far as it's read and freed.
+struct ResultLayout {
+    size: usize,
+    /// Offset of `State`, and `EBrActionState::Enabled`.
+    state: usize,
+    enabled: u8,
+    /// Offsets of its texts.
+    texts: Vec<usize>,
+    /// Offsets of the strings of its soft object pointers.
+    strings: Vec<usize>,
 }
 
 // SAFETY: reflection records living as long as the game; only used on the game thread.
@@ -63,25 +72,34 @@ impl EditorAction {
     pub fn find(name: &'static str) -> Result<Self, String> {
         let class = |name| reflection::find_class(name).ok_or(format!("class {name} not found"));
         let function = Function::find(class("BaseEditorInputComponent")?, name)?;
-        let script_struct = |name| {
-            reflection::find_object(name, "ScriptStruct")
-                .map(|found| found.cast_const().cast::<UStruct>())
-                .ok_or(format!("struct {name} not found"))
-        };
-        let params_struct = script_struct("BrActionParams")?;
+        let params_struct = plain_params()?;
+        let layout = ResultLayout::find()?;
+        // SAFETY: a live reflected struct.
+        let params_size = unsafe { reflection::struct_size(params_struct) };
+        let params = function.parameter("Params", "StructProperty", params_size as i32)?;
+        let result = function.parameter("ReturnValue", "StructProperty", layout.size as i32)?;
+        Ok(Self {
+            params,
+            mode: reflection::struct_field_offset(params_struct, "Mode", "EnumProperty", 1)?,
+            real: byte("EBrActionMode", "EBrActionMode::Real")?,
+            result,
+            layout,
+            input: reflection::field_offset(
+                class("BrickEditor")?,
+                "InputComponent",
+                "ObjectProperty",
+                8,
+            )?,
+            function,
+        })
+    }
+}
+
+impl ResultLayout {
+    fn find() -> Result<Self, String> {
         let result_struct = script_struct("BrActionResult")?;
         // SAFETY: live reflected structs.
-        let size = |ustruct| unsafe { reflection::struct_size(ustruct) } as i32;
-        let params = function.parameter("Params", "StructProperty", size(params_struct))?;
-        let result = function.parameter("ReturnValue", "StructProperty", size(result_struct))?;
-        let byte = |enumeration, entry| {
-            reflection::enum_value(enumeration, entry)?
-                .try_into()
-                .map_err(|_| format!("{entry}: unexpected value"))
-        };
-        // SAFETY: live reflected structs.
         let (texts, strings) = unsafe {
-            check_plain(params_struct, &[])?;
             check_plain(result_struct, &["TextProperty", "SoftObjectProperty"])?;
             let offsets = |kind| -> Vec<usize> {
                 reflection::properties(result_struct)
@@ -106,24 +124,109 @@ impl EditorAction {
             (offsets("TextProperty"), strings)
         };
         Ok(Self {
-            params,
-            mode: reflection::struct_field_offset(params_struct, "Mode", "EnumProperty", 1)?,
-            real: byte("EBrActionMode", "EBrActionMode::Real")?,
-            result,
+            // SAFETY: a live reflected struct.
+            size: unsafe { reflection::struct_size(result_struct) },
             state: reflection::struct_field_offset(result_struct, "State", "EnumProperty", 1)?,
             enabled: byte("EBrActionState", "EBrActionState::Enabled")?,
             texts,
             strings,
-            input: reflection::field_offset(
-                class("BrickEditor")?,
-                "InputComponent",
-                "ObjectProperty",
-                8,
-            )?,
-            function,
         })
     }
 
+    /// Frees what the result at `result` holds. Its state, which stays there, is told: whether it
+    /// was enabled, and as it is (`EBrActionState`).
+    ///
+    /// # Safety
+    /// `result` must be a result a call of the game's made, or zeros, not used again but for this.
+    /// Game thread only.
+    unsafe fn finish(&self, result: *const u8) -> (bool, u8) {
+        // SAFETY: per the contract, at reflected offsets.
+        unsafe {
+            for &text in &self.texts {
+                result.add(text).cast::<Text>().read_unaligned().release();
+            }
+            for &string in &self.strings {
+                result.add(string).cast::<FString>().read_unaligned().free();
+            }
+            let state = result.add(self.state).read();
+            (state == self.enabled, state)
+        }
+    }
+}
+
+/// Asking an input component what one of its actions would do now, as the game's buttons do:
+/// `ExecuteAction` in `Test` mode, which does nothing ([`crate::game::input_help::EXECUTE_ACTION`];
+/// how that was checked: `docs/re/input-bindings.md`).
+pub struct ActionTest {
+    execute: ExecuteActionFn,
+    params_size: usize,
+    result: ResultLayout,
+}
+
+impl ActionTest {
+    /// Memory for the parameters and the result, aligned for both.
+    const ROOM: usize = 64;
+
+    /// With `execute` the address of [`crate::game::input_help::EXECUTE_ACTION`]. After engine init.
+    pub fn find(execute: *const u8) -> Result<Self, String> {
+        let result = ResultLayout::find()?;
+        // SAFETY: a live reflected struct.
+        let params_size = unsafe { reflection::struct_size(plain_params()?) };
+        let room = Self::ROOM * size_of::<u64>();
+        if result.size > room || params_size > room {
+            return Err("an action's parameters or result don't fit".into());
+        }
+        Ok(Self {
+            // SAFETY: the start of ExecuteAction, whose signature `ExecuteActionFn` is.
+            execute: unsafe { core::mem::transmute::<*const u8, ExecuteActionFn>(execute) },
+            params_size,
+            result,
+        })
+    }
+
+    /// What `component` would do with the action `name` now: whether it's enabled, and its state
+    /// (`EBrActionState`: 0 enabled, 1 disabled, 2 hidden or not bound there).
+    ///
+    /// # Safety
+    /// `component` must be a live `UBaseInputComponent` and `name` a valid name, with no lock held
+    /// that our hooks need. Game thread only.
+    pub unsafe fn state(&self, component: *mut UObjectBase, name: FName) -> (bool, u8) {
+        // Zeros: `Test` mode, no axis value, not the secondary action.
+        let params = [0u64; Self::ROOM];
+        let mut result = [0u64; Self::ROOM];
+        debug_assert!(self.params_size <= size_of_val(&params));
+        let result = result.as_mut_ptr().cast::<u8>();
+        // SAFETY: per the contract; both have room for their structs (checked in `find`), and the
+        // call constructs the result, finished after.
+        unsafe {
+            (self.execute)(component, result, &raw const name, params.as_ptr().cast());
+            self.result.finish(result)
+        }
+    }
+}
+
+/// `FBrActionParams`, checked to hold nothing that needs making.
+fn plain_params() -> Result<*const UStruct, String> {
+    let params = script_struct("BrActionParams")?;
+    // SAFETY: a live reflected struct.
+    unsafe { check_plain(params, &[])? };
+    Ok(params)
+}
+
+fn script_struct(name: &'static str) -> Result<*const UStruct, String> {
+    reflection::find_object(name, "ScriptStruct")
+        .map(|found| found.cast_const().cast::<UStruct>())
+        .ok_or(format!("struct {name} not found"))
+}
+
+/// The value of `entry` of the byte enum `enumeration`.
+fn byte(enumeration: &'static str, entry: &str) -> Result<u8, String> {
+    reflection::enum_value(enumeration, entry)?
+        .try_into()
+        .map_err(|_| format!("{entry}: unexpected value"))
+}
+
+impl EditorAction {
     /// Runs it in `editor`. Whether it was enabled.
     ///
     /// # Safety
@@ -167,13 +270,8 @@ impl EditorAction {
         unsafe {
             reflection::put(&mut parameters, self.params + self.mode, mode);
             self.function.call(input, &mut parameters);
-            for &text in &self.texts {
-                reflection::take::<Text>(&parameters, self.result + text).release();
-            }
-            for &string in &self.strings {
-                reflection::take::<FString>(&parameters, self.result + string).free();
-            }
-            Ok(reflection::take::<u8>(&parameters, self.result + self.state) == self.enabled)
+            let result = parameters.as_mut_ptr().add(self.result);
+            Ok(self.layout.finish(result).0)
         }
     }
 }

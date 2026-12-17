@@ -438,8 +438,19 @@ pub fn menu_category() -> Option<*mut UObjectBase> {
     }
 }
 
+/// The game's input tables, ours among them, and the asset manager holding them, once ours is in.
+/// Game thread only.
+pub fn input_tables() -> Option<(&'static InputTables, *mut UObjectBase)> {
+    let tables = TABLES.get()?;
+    match *OURS.lock().unwrap_or_else(PoisonError::into_inner) {
+        // SAFETY: our table is kept for the whole game, made inside the asset manager.
+        Ours::Made { table, .. } => Some((tables, unsafe { (*table).outer_private }.cast_mut())),
+        _ => None,
+    }
+}
+
 /// Every keybind.
-fn all() -> impl Iterator<Item = &'static Keybind> {
+pub fn all() -> impl Iterator<Item = &'static Keybind> {
     SECTIONS
         .iter()
         .flat_map(|section| section.keybinds.iter().copied())
@@ -555,6 +566,11 @@ impl Keybind {
             button: Some((Place::Bar, icon)),
             action: OnceLock::new(),
         }
+    }
+
+    /// Whether it's also a button of the editor's, which `editor_menu` runs.
+    pub fn is_button(&self) -> bool {
+        self.button.is_some()
     }
 
     /// Its action's name in the game's input tables, once it's there.

@@ -34,6 +34,8 @@ mod gun_preview;
 mod hello;
 /// The mod's rebindable keys, which other features read.
 mod keybinds;
+/// What each key does now, for `et.py keys`.
+mod live_keys;
 pub mod map_in_editor;
 /// Shared hook of clicks on the game's menu buttons, where features add buttons (not a feature).
 mod menu_buttons;
@@ -108,6 +110,7 @@ pub static ALL: &[&dyn Feature] = &[
     &coop::Coop,
     &update_check::UpdateCheck,
     &removal_delay::RemovalDelay,
+    &live_keys::LiveKeys,
     #[cfg(feature = "vehicle-menu")]
     &vehicle_menu::VehicleMenu,
 ];

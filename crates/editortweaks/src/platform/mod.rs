@@ -6,5 +6,6 @@ pub mod file_dialog;
 pub mod https;
 pub mod keyboard;
 pub mod memory;
+pub mod shared_memory;
 pub mod timer;
 pub mod window;

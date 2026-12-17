@@ -427,6 +427,13 @@ def cmd_hang(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_keys(_: argparse.Namespace) -> None:
+    # Here: the other commands don't need a window.
+    from etlib import keys_window
+
+    keys_window.run(paths.PROJECT_ROOT / ".local" / "keys.json")
+
+
 def cmd_sigcheck(args: argparse.Namespace) -> None:
     exe = Path(args.exe) if args.exe else paths.find_game().exe
     roots = [paths.PROJECT_ROOT / "crates", paths.PROJECT_ROOT / "third_party"]
@@ -620,6 +627,8 @@ def main() -> None:
     p.add_argument("--frames", type=int, default=24, help="stack frames to show")
     p.add_argument("--threads", type=int, default=1, help="busiest other threads to sample too")
     p.set_defaults(func=cmd_hang)
+
+    sub.add_parser("keys", help="a window showing what every key does right now, over the game").set_defaults(func=cmd_keys)
 
     p = sub.add_parser("sigcheck", help="check all byte signatures against the game exe")
     p.add_argument("--exe", help="exe to check (default: the installed game)")

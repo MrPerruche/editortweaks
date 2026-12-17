@@ -104,6 +104,11 @@ struct Sliders {
     update_is_dragging: Option<(Function, usize)>,
 }
 
+/// Whether a slider is being dragged. Game thread only.
+pub fn is_dragging() -> bool {
+    drag::with_current(|_| ()).is_some()
+}
+
 impl Feature for SliderDrag {
     fn id(&self) -> &'static str {
         "slider_drag"

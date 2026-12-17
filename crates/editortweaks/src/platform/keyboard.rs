@@ -46,6 +46,12 @@ pub fn is_game_focused() -> bool {
     }
 }
 
+/// This thread's keyboard layout (its `HKL`), by which [`virtual_key`] finds keys.
+pub fn layout() -> usize {
+    // SAFETY: no preconditions; 0 is the calling thread.
+    unsafe { GetKeyboardLayout(0) as usize }
+}
+
 /// Whether either Alt key is held right now (read like Unreal reads modifier keys).
 pub fn is_alt_down() -> bool {
     is_down(VK_MENU)

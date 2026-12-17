@@ -24,10 +24,12 @@ use brickrust::ue::tarray::TArray;
 use brickrust::ue::uclass::{UClass, UStruct};
 
 use crate::framework::sig::{self, FunctionSig};
+use crate::game::kismet::Texts;
 use crate::game::menu::SoftPointer;
 use crate::game::player_input::Chord;
 use crate::game::reflection::{self, BoolField};
 use crate::game::text::Text;
+use crate::platform::memory;
 
 /// `void UBrickAssetManager::LoadAssetLibraries(ELoadAssetLibrariesMode)` (BRMK 0x2B9C70, game RVA
 /// 0xE2CF70): loads the game's asset lists, the input tables and categories among them, replacing
@@ -272,6 +274,63 @@ impl InputTables {
         })
     }
 
+    /// Every row of the asset manager's input tables: the game's actions and axes, and ours.
+    ///
+    /// # Safety
+    /// As for [`Self::tables`].
+    pub unsafe fn rows(
+        &self,
+        manager: *mut UObjectBase,
+        texts: &Texts,
+    ) -> Result<Vec<Row>, String> {
+        let mut rows = Vec::new();
+        // SAFETY: per the contract; the tables are live `UDataTable`s of `FInputTableRow`s, whose
+        // rows are kept in a map right after `RowStruct`, checked to look like one. Each row's
+        // fields are at their reflected offsets, its texts copied before they're read.
+        unsafe {
+            for table in self.tables(manager).iter().filter(|table| !table.is_null()) {
+                let map = &*table
+                    .cast::<u8>()
+                    .add(self.row_struct + size_of::<usize>())
+                    .cast::<RowMap>();
+                for (name, row) in map.entries()? {
+                    let category = row
+                        .add(self.row.category)
+                        .cast::<*mut UObjectBase>()
+                        .read_unaligned();
+                    rows.push(Row {
+                        name,
+                        label: texts.string(Text::copy_of(row.add(self.row.label).cast())),
+                        categories: self.category_labels(category, texts),
+                        hidden: self.row.hide_from_input_help.get(row),
+                    });
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// What `category` and the categories it's in are called, the outermost first.
+    ///
+    /// # Safety
+    /// `category` must be null or a live input category. Game thread only.
+    unsafe fn category_labels(&self, category: *mut UObjectBase, texts: &Texts) -> Vec<String> {
+        /// More than the game nests.
+        const MOST_LEVELS: usize = 8;
+        let mut labels = Vec::new();
+        let mut next = category.cast::<u8>();
+        // SAFETY: per the contract; a category's parent is null or a live category.
+        unsafe {
+            while !next.is_null() && labels.len() < MOST_LEVELS {
+                let label = Text::copy_of(next.add(self.category.label).cast());
+                labels.push(texts.string(label));
+                next = next.add(self.category.parent).cast::<*mut u8>().read();
+            }
+        }
+        labels.reverse();
+        labels
+    }
+
     /// The asset manager's input tables.
     ///
     /// # Safety
@@ -450,6 +509,86 @@ impl InputTables {
             }
             initialize(ustruct, memory, count as i32);
             Ok(memory)
+        }
+    }
+}
+
+/// A row of the input tables, as [`InputTables::rows`] reads it.
+pub struct Row {
+    /// The action's (or axis') name.
+    pub name: FName,
+    /// What the input settings call it.
+    pub label: String,
+    /// The categories it's in, the outermost first.
+    pub categories: Vec<String>,
+    /// Not one the input help lists.
+    pub hidden: bool,
+}
+
+/// `UDataTable::RowMap` (`TMap<FName, uint8*>`, UE 4.27, not reflected): right after `RowStruct`. As
+/// far as it's read: the elements, with room for `capacity` of them, and which of the first
+/// `used_count` are used, as bits (the first 128 inside the map, or more in memory of their own).
+#[repr(C)]
+struct RowMap {
+    elements: *const RowElement,
+    count: i32,
+    capacity: i32,
+    used: [u32; 4],
+    more_used: *const u32,
+    used_count: i32,
+    used_capacity: i32,
+}
+
+/// `TSetElement<TPair<FName, uint8*>>`.
+#[repr(C)]
+struct RowElement {
+    name: FName,
+    row: *const u8,
+    _next: i32,
+    _bucket: i32,
+}
+
+const _: () = assert!(size_of::<RowElement>() == 0x18);
+const _: () = assert!(core::mem::offset_of!(RowMap, more_used) == 0x20);
+
+impl RowMap {
+    /// The rows and their names, if this looks like such a map.
+    ///
+    /// # Safety
+    /// `self` must lie in a live `UDataTable`. Game thread only.
+    unsafe fn entries(&self) -> Result<Vec<(FName, *const u8)>, String> {
+        /// More than any input table has.
+        const MOST_ROWS: i32 = 4096;
+        if self.count == 0 {
+            return Ok(Vec::new());
+        }
+        let count = self.count as usize;
+        let words = count.div_ceil(32);
+        let used = if self.more_used.is_null() {
+            self.used.as_ptr()
+        } else {
+            self.more_used
+        };
+        let plausible = (1..=MOST_ROWS).contains(&self.count)
+            && self.capacity >= self.count
+            && self.used_count == self.count
+            && self.used_capacity >= self.used_count
+            && (!self.more_used.is_null() || words <= self.used.len())
+            && memory::is_readable(self.elements.cast(), count * size_of::<RowElement>())
+            && memory::is_readable(used.cast(), words * size_of::<u32>());
+        if !plausible {
+            return Err("the input tables' rows aren't where expected".into());
+        }
+        // SAFETY: both arrays were checked to hold that much; only elements marked as used are.
+        unsafe {
+            Ok((0..count)
+                .filter(|index| used.add(index / 32).read() & (1 << (index % 32)) != 0)
+                .map(|index| {
+                    let element = &*self.elements.add(index);
+                    (element.name, element.row)
+                })
+                .filter(|(_, row)| !row.is_null())
+                .collect())
         }
     }
 }

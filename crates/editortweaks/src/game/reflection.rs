@@ -581,6 +581,26 @@ pub fn find_function(class: *const UClass, name: &'static str) -> Result<*const 
     Ok(function)
 }
 
+/// The names of every reflected function of `class` and its parents (one overridden comes more than
+/// once).
+///
+/// # Safety
+/// `class` must be a live, linked class, and stay alive while iterating.
+pub unsafe fn function_names(class: *const UStruct) -> impl Iterator<Item = FName> {
+    // SAFETY: per the contract; a class's `children` chain its functions, live as long as it is.
+    unsafe { with_parents(class) }.flat_map(|class| {
+        // SAFETY: as above.
+        let first = unsafe { (*class).children };
+        core::iter::successors((!first.is_null()).then_some(first), |&function| {
+            // SAFETY: as above.
+            let next = unsafe { (*function).next };
+            (!next.is_null()).then_some(next)
+        })
+        // SAFETY: as above.
+        .map(|function| unsafe { (*function).uobject.name_private })
+    })
+}
+
 /// What the engine calls for a reflected C++ function (its "exec" thunk): reads the parameters from
 /// `stack` and calls the C++ function. `result` receives the return value, if any.
 pub type NativeThunk =

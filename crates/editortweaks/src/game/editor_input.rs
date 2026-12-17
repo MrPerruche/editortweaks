@@ -344,6 +344,18 @@ impl ButtonAction {
         }
     }
 
+    /// Whether a call of the thunk only asks whether the action would do something now.
+    ///
+    /// # Safety
+    /// As for [`Self::click`].
+    pub unsafe fn is_test(&self, stack: *const c_void) -> bool {
+        // SAFETY: per the contract; the parameter is an FBrActionParams of the checked size.
+        unsafe {
+            reflection::native_call_parameter(stack, self.params)
+                .is_some_and(|params| params.read() != REAL)
+        }
+    }
+
     /// Marks the call as handled without running the game's handler (see [`set_handled`]).
     ///
     /// # Safety

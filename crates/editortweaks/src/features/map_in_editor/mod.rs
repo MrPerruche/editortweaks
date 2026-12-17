@@ -58,7 +58,7 @@ use crate::framework::{hook, timings};
 use crate::game::actor::{self, Actors};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_camera::{self, EditorCamera};
-use crate::game::editor_input;
+use crate::game::editor_input::{self, ButtonAction};
 use crate::game::editor_mode::{self, EditorModes};
 use crate::game::editor_object::{LocalBounds, Places, Vector};
 use crate::game::editor_panel::{self, EditorPanel};
@@ -106,6 +106,8 @@ static LOG_STARTED: std::sync::Once = std::sync::Once::new();
 static BOX_DIRTY: AtomicBool = AtomicBool::new(true);
 static ORIGINAL_UNDO: OnceLock<NativeThunk> = OnceLock::new();
 static ORIGINAL_REDO: OnceLock<NativeThunk> = OnceLock::new();
+/// The editor's undo and redo actions, to tell running one from asking whether it could.
+static UNDO_REDO: OnceLock<[ButtonAction; 2]> = OnceLock::new();
 /// Set once the editor's `PostModify` hook was tried (it's only tried once).
 static POST_MODIFY_TRIED: AtomicBool = AtomicBool::new(false);
 
@@ -278,6 +280,7 @@ fn engine_init() -> Result<(), String> {
 fn hook_undo_redo() -> Result<(), String> {
     let undo = editor_input::button_action("Action_Undo")?;
     let redo = editor_input::button_action("Action_Redo")?;
+    let [undo, redo] = UNDO_REDO.get_or_init(|| [undo, redo]);
     // SAFETY: both targets are exec thunks, and the detours are NativeThunks.
     unsafe {
         hook::install_typed(
@@ -297,7 +300,8 @@ fn hook_undo_redo() -> Result<(), String> {
 
 unsafe extern "C" fn undo_detour(context: *mut c_void, stack: *mut c_void, result: *mut c_void) {
     let _span = timings::span("map_in_editor::undo_detour");
-    BOX_DIRTY.store(true, Ordering::Relaxed);
+    // SAFETY: the frame the undo action's thunk was called with.
+    unsafe { undoing_or_redoing(0, stack) };
     let original = *ORIGINAL_UNDO.get().expect("hook recorded before use");
     // SAFETY: the thunk's own arguments, passed on.
     timings::game("UBaseEditorInputComponent::execAction_Undo", || unsafe {
@@ -307,12 +311,28 @@ unsafe extern "C" fn undo_detour(context: *mut c_void, stack: *mut c_void, resul
 
 unsafe extern "C" fn redo_detour(context: *mut c_void, stack: *mut c_void, result: *mut c_void) {
     let _span = timings::span("map_in_editor::redo_detour");
-    BOX_DIRTY.store(true, Ordering::Relaxed);
+    // SAFETY: the frame the redo action's thunk was called with.
+    unsafe { undoing_or_redoing(1, stack) };
     let original = *ORIGINAL_REDO.get().expect("hook recorded before use");
     // SAFETY: the thunk's own arguments, passed on.
     timings::game("UBaseEditorInputComponent::execAction_Redo", || unsafe {
         original(context, stack, result)
     })
+}
+
+/// Marks the box as possibly changed by a call of the action `index` of [`UNDO_REDO`], unless it only
+/// asks whether there's something to undo or redo (as the buttons shown do, often).
+///
+/// # Safety
+/// `stack` must be the frame that action's thunk was called with.
+unsafe fn undoing_or_redoing(index: usize, stack: *const c_void) {
+    let asks = UNDO_REDO
+        .get()
+        // SAFETY: per the contract.
+        .is_some_and(|actions| unsafe { actions[index].is_test(stack) });
+    if !asks {
+        mark_box_dirty();
+    }
 }
 
 fn mark_box_dirty() {

@@ -423,6 +423,11 @@ pub unsafe fn typed_key(key: &FName, event: i32) -> bool {
     typed_length::key(&name, event)
 }
 
+/// Whether the type key ([`keybinds::TYPE_LENGTH`]) does something now.
+pub fn takes_typed_keys() -> bool {
+    typed_length::is_listening()
+}
+
 /// Whether fast editing drags something now (a resize, a move, a spinner's handle). Game thread
 /// only.
 pub fn is_dragging() -> bool {
