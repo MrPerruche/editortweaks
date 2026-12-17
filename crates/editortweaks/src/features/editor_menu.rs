@@ -15,25 +15,30 @@
 //! as a row of the editor's bottom bar, added after the bar's own widgets the same way;
 //! [`refresh_bottom_bar`] has the bar list its widgets again when that changes.
 //!
-//! A feature can also give the bottom bar a row of buttons of its own ([`add_bar_row`]), above the
-//! game's: they're only there, run the same way, and one can show selected (what's on).
+//! The bottom bar also has the row of the editor's modes ([`set_mode_row`], for `editor_modes`)
+//! above the game's: narrower buttons, the modes from the left and what the current one offers from
+//! the right, run the same way. The bar's grid gets more columns for it (`::editor_modes::bar`), and
+//! what the game lists is spread over them. With that row the bar isn't at the bottom: it's moved
+//! right under the top one (`game::editor_bars`).
 //!
 //! Entries made for the game's File menu ([`keybinds::file_menu_keybinds`]) go there instead: the
 //! stub of the input help's `AddCategoriesAndActions` is hooked, and when it lists the File
 //! category, ours are put after the game's Save actions ([`file_position`]). Without the stub they
 //! stay in the Editor tweaks menu.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
+use editor_modes::bar::{self, Cell};
 
 use super::keybinds::{self, Keybind};
 use crate::framework::{hook, timings};
 use crate::game::brick_editor;
+use crate::game::editor_bars::{self, Bars, Place};
 use crate::game::input_help::{
-    self, AddActionsFn, ExecuteActionFn, InfoArray, InputHelp, PopulateFn, UpdateActionsFn,
+    self, AddActionsFn, ExecuteActionFn, InfoArray, InputHelp, Listed, PopulateFn, UpdateActionsFn,
 };
 use crate::game::reflection;
 use crate::game::weak_object::WeakObject;
@@ -50,7 +55,7 @@ pub fn on_click(keybind: &'static Keybind, handler: Handler) {
         keybind,
         handler,
         available: None,
-        row: None,
+        button: None,
     });
 }
 
@@ -63,37 +68,50 @@ pub fn on_click_when(keybind: &'static Keybind, handler: Handler, available: fn(
         keybind,
         handler,
         available: Some(available),
-        row: None,
+        button: None,
     });
 }
 
-/// A button of a row of the bottom bar ([`add_bar_row`]).
+/// A button of the modes' row ([`set_mode_row`]).
+///
+/// Its questions are asked whenever the bar lists its widgets or the game asks about the button, on
+/// the game thread: keep them short. Call [`refresh_bottom_bar`] when an answer changes.
 pub struct BarButton {
     pub keybind: &'static Keybind,
     /// Run by a click, as for [`on_click`].
     pub handler: Handler,
+    /// Whether the row has it.
+    pub shown: fn() -> bool,
+    /// Whether it can be clicked: grey otherwise.
+    pub available: fn() -> bool,
     /// Whether it shows selected: what it's for is on.
     pub active: fn() -> bool,
 }
 
-/// Puts `buttons` in a row of their own at the top of the editor's bottom bar, sharing its width,
-/// while `shown` says so. It's asked whenever the bar lists its widgets, and with `active` whenever
-/// the game asks about a button: keep them short. Call [`refresh_bottom_bar`] when an answer
-/// changes. Before engine init (in `on_load`).
-pub fn add_bar_row(buttons: &[BarButton], shown: fn() -> bool) {
-    static ROWS: AtomicUsize = AtomicUsize::new(0);
-    let row = ROWS.fetch_add(1, Ordering::Relaxed);
-    for button in buttons {
-        add_entry(Entry {
-            keybind: button.keybind,
-            handler: button.handler,
-            available: Some(shown),
-            row: Some(Row {
-                id: row,
-                active: button.active,
-            }),
-        });
+/// Gives the editor's bottom bar a first row of its own: `left` from its left end, `right` up to its
+/// right end. Before engine init (in `on_load`), once.
+pub fn set_mode_row(left: &[BarButton], right: &[BarButton]) {
+    let sides = [(Side::Left, left), (Side::Right, right)];
+    for (side, buttons) in sides {
+        for button in buttons {
+            add_entry(Entry {
+                keybind: button.keybind,
+                handler: button.handler,
+                available: Some(button.available),
+                button: Some(Button {
+                    side,
+                    shown: button.shown,
+                    active: button.active,
+                }),
+            });
+        }
     }
+}
+
+/// Has the bottom bar of every editor from now on right under the top one, e.g. because the modes'
+/// row works. From `on_engine_init`.
+pub fn raise_bottom_bar() {
+    RAISE.store(true, Ordering::Relaxed);
 }
 
 fn add_entry(entry: Entry) {
@@ -126,16 +144,22 @@ struct Entry {
     handler: Handler,
     /// `None`: always.
     available: Option<fn() -> bool>,
-    /// For a button of a row of the bottom bar.
-    row: Option<Row>,
+    /// For a button of the modes' row.
+    button: Option<Button>,
 }
 
-/// Which row of the bottom bar a button is in (one per [`add_bar_row`]), and whether it shows
-/// selected.
+/// What a [`BarButton`] has that a menu entry doesn't.
 #[derive(Clone, Copy)]
-struct Row {
-    id: usize,
+struct Button {
+    side: Side,
+    shown: fn() -> bool,
     active: fn() -> bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
 }
 
 impl Entry {
@@ -151,6 +175,14 @@ static GAME: OnceLock<InputHelp> = OnceLock::new();
 static EDITOR_INPUT: Mutex<Option<Kept>> = Mutex::new(None);
 /// The editor's bottom bar, last seen populating.
 static BOTTOM_BAR: Mutex<Option<Kept>> = Mutex::new(None);
+/// Whether it goes under the top bar ([`raise_bottom_bar`]), and the last one that did, or that
+/// couldn't.
+static RAISE: AtomicBool = AtomicBool::new(false);
+static RAISED: Mutex<Option<Kept>> = Mutex::new(None);
+static BARS: OnceLock<Bars> = OnceLock::new();
+
+/// How wide a button of the modes' row is: an eighth of the bar.
+const BUTTON_SHARE: i32 = 8;
 
 /// A weak pointer to an object kept between calls.
 struct Kept(WeakObject);
@@ -173,6 +205,7 @@ static LOG_NO_CATEGORY: Once = Once::new();
 static LOG_NO_ACTIONS: Once = Once::new();
 static LOG_BAR: Once = Once::new();
 static LOG_ROW: Once = Once::new();
+static LOG_RAISED: Once = Once::new();
 
 impl Feature for EditorMenu {
     fn id(&self) -> &'static str {
@@ -180,13 +213,22 @@ impl Feature for EditorMenu {
     }
 
     fn on_load(&self) -> LoadResult {
-        brick_editor::after_tick(remember_input)
+        brick_editor::after_tick(|editor, _delta| {
+            remember_input(editor);
+            raise_bar();
+        })
     }
 
     fn on_engine_init(&self) {
         match engine_init() {
             Ok(()) => log!("active: Editor tweaks menu in the editor's top bar"),
             Err(reason) => log!("inactive: {reason}"),
+        }
+        match editor_bars::find() {
+            Ok(bars) => {
+                let _ = BARS.set(bars);
+            }
+            Err(reason) => log!("the editor's bottom bar can't be moved: {reason}"),
         }
     }
 }
@@ -277,29 +319,25 @@ fn entry_of(name: &FName) -> Option<Entry> {
 
 /// The actions of the menu entries shown in the bottom bar now.
 fn bottom_bar_actions() -> Vec<FName> {
-    entries_of(|entry| entry.row.is_none() && entry.available.is_some())
+    entries_of(|entry| entry.button.is_none() && entry.available.is_some())
         .iter()
         .filter(|entry| entry.is_available())
         .filter_map(|entry| entry.keybind.action())
         .collect()
 }
 
-/// The actions of each row of buttons shown in the bottom bar now.
-fn bottom_bar_rows() -> Vec<Vec<FName>> {
-    let mut rows: Vec<(usize, Vec<FName>)> = Vec::new();
-    for entry in entries_of(|entry| entry.row.is_some()) {
-        let (Some(row), Some(action)) = (entry.row, entry.keybind.action()) else {
-            continue;
-        };
-        if !entry.is_available() {
-            continue;
-        }
-        match rows.last_mut() {
-            Some((id, actions)) if *id == row.id => actions.push(action),
-            _ => rows.push((row.id, vec![action])),
-        }
-    }
-    rows.into_iter().map(|(_, actions)| actions).collect()
+/// The modes' row as it is now: its buttons' actions, the left ones first, and how many those are.
+fn mode_row() -> (Vec<FName>, usize) {
+    let shown: Vec<_> = entries_of(|entry| entry.button.is_some())
+        .into_iter()
+        .filter_map(|entry| Some((entry.button?, entry.keybind.action()?)))
+        .filter(|(button, _)| (button.shown)())
+        .collect();
+    let left = shown
+        .iter()
+        .filter(|(button, _)| button.side == Side::Left)
+        .count();
+    (shown.into_iter().map(|(_, action)| action).collect(), left)
 }
 
 /// The entries `wanted`, copied out: what they ask may need the lock.
@@ -322,46 +360,90 @@ fn live_input() -> Option<*mut UObjectBase> {
         .and_then(|input| input.0.get_live())
 }
 
-/// The bottom bar populates: remembers it, and adds our rows, each button as wide as the others.
-/// Before the game's own widgets, which the bar then puts on the rows below.
+/// The bottom bar lists its widgets: the modes' row, the game's own with `original`, then the menu
+/// entries available now.
 ///
 /// # Safety
-/// `bar` must be the live bottom bar, populating. Game thread only.
-unsafe fn populate_bar_rows(game: &InputHelp, bar: *mut UObjectBase) {
+/// `dashboard` must be the live bottom bar, populating. Game thread only.
+unsafe fn populate_bottom_bar(
+    game: &InputHelp,
+    dashboard: *mut UObjectBase,
+    original: impl FnOnce(),
+) {
     // SAFETY: per the contract.
     *BOTTOM_BAR.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some(Kept(unsafe { WeakObject::new(bar) }));
-    let rows = bottom_bar_rows();
-    let Some(input) = live_input().filter(|_| !rows.is_empty()) else {
+        Some(Kept(unsafe { WeakObject::new(dashboard) }));
+    // SAFETY: per the contract, before anything is listed.
+    let widened = unsafe { add_mode_row(game, dashboard) };
+    original();
+    // SAFETY: per the contract, after the game's widgets.
+    unsafe { add_available_entries(game, dashboard) };
+    let Some(Widened { row, times }) = widened else {
         return;
     };
-    for actions in rows {
-        // SAFETY: per the contract; the component is alive, the names are a table's rows'.
-        let added = unsafe {
-            (|| {
-                let columns = game.columns(bar)?;
-                let span = (columns / actions.len().max(1) as i32).max(1);
-                for action in &actions {
-                    game.add_bar_action(bar, input, *action, span)?;
-                }
-                game.end_row(bar, true)
-            })()
-        };
-        LOG_ROW.call_once(|| match added {
-            Ok(()) => log!(
-                "a row of {} buttons added to the editor's bottom bar",
-                actions.len()
-            ),
-            Err(reason) => log!("bottom bar row not added: {reason}"),
-        });
+    // The last row's blank cell, which the bar would add itself after this, has to be widened too.
+    // SAFETY: per the contract.
+    let spread = unsafe {
+        game.end_row(dashboard, false)
+            .and_then(|()| game.widen_columns(dashboard, &row, times))
+    };
+    if let Err(reason) = spread {
+        static LOG: Once = Once::new();
+        LOG.call_once(|| log!("the game's buttons under the modes are too narrow: {reason}"));
     }
 }
 
-/// The bottom bar populated: adds the menu entries available now, each on a row of its own.
+/// The bar has the modes' row: what's listed after `row` needs `times` more columns.
+struct Widened {
+    row: Listed,
+    times: i32,
+}
+
+/// Adds the modes' row to the bottom bar, if it shows now. The game's widgets go on the rows below,
+/// counted in its own columns.
+///
+/// # Safety
+/// `dashboard` must be the live bottom bar, populating, with nothing listed yet. Game thread only.
+unsafe fn add_mode_row(game: &InputHelp, dashboard: *mut UObjectBase) -> Option<Widened> {
+    let (actions, left) = mode_row();
+    let input = live_input().filter(|_| !actions.is_empty())?;
+    // SAFETY: per the contract; the component is alive, the names are an input table's rows'.
+    let added = unsafe {
+        (|| {
+            let columns = game.columns(dashboard)?;
+            let times = bar::finer(columns, BUTTON_SHARE);
+            let cells = bar::row(columns * times, BUTTON_SHARE, left, actions.len() - left);
+            game.set_columns(dashboard, columns * times)?;
+            let row = cells.iter().try_for_each(|&(cell, span)| match cell {
+                Cell::Button(index) => game.add_bar_action(dashboard, input, actions[index], span),
+                Cell::Blank => game.add_blank(dashboard, span),
+            });
+            // Even with a button missing: what follows is counted in the game's columns.
+            let ended = game.end_row(dashboard, true);
+            game.set_columns(dashboard, columns)?;
+            let widened = Widened {
+                row: game.listed(dashboard)?,
+                times,
+            };
+            Ok::<_, String>((widened, row.and(ended)))
+        })()
+    };
+    let (widened, row) = match added {
+        Ok((widened, row)) => (Some(widened), row),
+        Err(reason) => (None, Err(reason)),
+    };
+    LOG_ROW.call_once(|| match row {
+        Ok(()) => log!("the modes' row added to the editor's bar, {left} from the left"),
+        Err(reason) => log!("the modes' row isn't complete: {reason}"),
+    });
+    widened
+}
+
+/// Adds the menu entries available now to the bottom bar, each on a row of its own.
 ///
 /// # Safety
 /// `bar` must be the live bottom bar, populating. Game thread only.
-unsafe fn populate_bottom_bar(game: &InputHelp, bar: *mut UObjectBase) {
+unsafe fn add_available_entries(game: &InputHelp, bar: *mut UObjectBase) {
     let actions = bottom_bar_actions();
     let Some(input) = live_input().filter(|_| !actions.is_empty()) else {
         return;
@@ -379,35 +461,59 @@ fn same(a: &FName, b: &FName) -> bool {
     a.comparison_index == b.comparison_index && a.number == b.number
 }
 
-/// A dashboard adds its widgets: after the top bar's, the menu; before and after the bottom bar's,
-/// ours.
+/// Moves the bottom bar under the top one ([`raise_bottom_bar`]), if it's a new one. Between frames
+/// of its widgets: from the editor's tick.
+fn raise_bar() {
+    let Some(bars) = BARS.get().filter(|_| RAISE.load(Ordering::Relaxed)) else {
+        return;
+    };
+    let live = |kept: &Mutex<Option<Kept>>| {
+        kept.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|kept| kept.0.get_live())
+    };
+    let Some(bar) = live(&BOTTOM_BAR).filter(|&bar| live(&RAISED) != Some(bar)) else {
+        return;
+    };
+    // SAFETY: the live bar, on the game thread; nothing lists or makes its widgets in the editor's
+    // tick.
+    let place = unsafe { bars.move_up(bar) };
+    if place == Ok(Place::NotYet) {
+        return;
+    }
+    // SAFETY: as above.
+    *RAISED.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(Kept(unsafe { WeakObject::new(bar) }));
+    LOG_RAISED.call_once(|| match place {
+        Ok(_) => log!("the editor's bottom bar moved under the top one"),
+        Err(reason) => log!("the editor's bottom bar left where it is: {reason}"),
+    });
+}
+
+/// A dashboard adds its widgets: after the top bar's, the menu; around the bottom bar's, ours.
 unsafe extern "C" fn populate(dashboard: *mut UObjectBase) {
     let _span = timings::span("editor_menu::populate");
     let Some(original) = ORIGINAL_POPULATE.get() else {
         return;
     };
-    if let Some(game) = GAME.get()
-        // SAFETY: the live dashboard populating, on the game thread.
-        && unsafe { game.is_bottom_bar(dashboard) }
-    {
-        // SAFETY: as above.
-        unsafe { populate_bar_rows(game, dashboard) };
-    }
-    // SAFETY: forwards the caller's argument.
-    unsafe {
-        timings::game("UDashboardWidget::PopulateDashboard", || {
+    let original = || {
+        // SAFETY: forwards the caller's argument.
+        timings::game("UDashboardWidget::PopulateDashboard", || unsafe {
             original(dashboard)
-        })
+        });
     };
     let Some(game) = GAME.get() else {
+        original();
         return;
     };
     // SAFETY: the live dashboard populating, on the game thread.
     if unsafe { game.is_bottom_bar(dashboard) } {
         // SAFETY: as above.
-        unsafe { populate_bottom_bar(game, dashboard) };
+        unsafe { populate_bottom_bar(game, dashboard, original) };
         return;
     }
+    original();
     let Some(menu) = keybinds::menu_category() else {
         LOG_NO_CATEGORY.call_once(|| log!("menu not added: its category isn't made yet"));
         return;
@@ -434,8 +540,8 @@ unsafe extern "C" fn populate(dashboard: *mut UObjectBase) {
 }
 
 /// The editor ticked: remembers its input component, if it's a new one, and has the bottom bar,
-/// listed before that, get its rows.
-fn remember_input(editor: *mut UObjectBase, _delta: f32) {
+/// listed before that, get the modes' row.
+fn remember_input(editor: *mut UObjectBase) {
     let Some(game) = GAME.get() else {
         return;
     };
@@ -453,7 +559,7 @@ fn remember_input(editor: *mut UObjectBase, _delta: f32) {
     // SAFETY: the editor's live component.
     *remembered = Some(Kept(unsafe { WeakObject::new(input) }));
     drop(remembered);
-    if !bottom_bar_rows().is_empty() {
+    if !mode_row().0.is_empty() {
         refresh_bottom_bar();
     }
 }
@@ -590,7 +696,7 @@ unsafe extern "C" fn execute_action(
     // SAFETY: the caller's name and parameters, valid for the call.
     let (entry, run) = unsafe { (entry_of(&*name), game.params(params)) };
     if let Some(entry) = entry.filter(Entry::is_available) {
-        let active = entry.row.is_some_and(|row| (row.active)());
+        let active = entry.button.is_some_and(|button| (button.active)());
         // SAFETY: the result the original just made.
         unsafe { game.enable(returned, active) };
         // A click: not a held widget's run each frame.

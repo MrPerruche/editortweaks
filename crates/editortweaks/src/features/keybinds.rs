@@ -302,7 +302,7 @@ pub static QUICK_IMPORT: Keybind = Keybind::file_menu(
 );
 
 /// Goes to the editor mode where bricks are selected and edited, the game's own (`editor_modes`). A
-/// button of the editor's bottom bar; no key by default.
+/// button of the modes' row in the editor's bars, like the ones below; no key by default.
 pub static MODE_SELECT: Keybind = Keybind::bar(
     "EditorTweaks_ModeSelect",
     "Select",
@@ -310,8 +310,33 @@ pub static MODE_SELECT: Keybind = Keybind::bar(
     "/Game/BrickRigs/UI/Textures/Icons/T_Select.T_Select",
 );
 
-/// Goes to the editor mode where references are selected instead of bricks (`references`). A button
-/// of the editor's bottom bar; no key by default.
+/// Moves the selected bricks with the game's move mode, starting with its gizmo (`editor_modes`). No
+/// key by default: the game's own, G, starts with the mouse.
+pub static MODE_MOVE: Keybind = Keybind::bar(
+    "EditorTweaks_ModeMove",
+    "Move",
+    "Move the selected bricks, starting with the gizmo.",
+    "/Game/BrickRigs/UI/Textures/Icons/T_MoveSelection.T_MoveSelection",
+);
+
+/// While moving bricks: they follow the mouse. No key by default: G switches between both.
+pub static MOVE_MOUSE: Keybind = Keybind::bar(
+    "EditorTweaks_MoveMouse",
+    "Mouse",
+    "Move the bricks with the mouse.",
+    "/Game/BrickRigs/UI/Textures/Icons/T_MouseX.T_MouseX",
+);
+
+/// While moving bricks: the gizmo moves them. No key by default, as for [`MOVE_MOUSE`].
+pub static MOVE_GIZMO: Keybind = Keybind::bar(
+    "EditorTweaks_MoveGizmo",
+    "Gizmo",
+    "Move or turn the bricks with the gizmo's handles.",
+    "/Game/BrickRigs/UI/Textures/Icons/T_WorldSpace.T_WorldSpace",
+);
+
+/// Goes to the editor mode where references are selected instead of bricks (`references`). No key by
+/// default.
 pub static MODE_REFERENCES: Keybind = Keybind::bar(
     "EditorTweaks_ModeReferences",
     "References",
@@ -334,7 +359,13 @@ static SECTIONS: [Section; 7] = [
     Section {
         name: "IC_EditorTweaks_Modes",
         title: "Editor modes",
-        keybinds: &[&MODE_SELECT, &MODE_REFERENCES],
+        keybinds: &[
+            &MODE_SELECT,
+            &MODE_MOVE,
+            &MODE_REFERENCES,
+            &MOVE_MOUSE,
+            &MOVE_GIZMO,
+        ],
     },
     Section {
         name: "IC_EditorTweaks_FastEditing",
@@ -433,7 +464,7 @@ enum Place {
     Menu,
     /// The game's File menu there.
     FileMenu,
-    /// Only the bars, where a feature puts it (`editor_menu::add_bar_row`).
+    /// Only the bars, where a feature puts it (`editor_menu::set_mode_row`).
     Bar,
 }
 
@@ -508,7 +539,7 @@ impl Keybind {
         }
     }
 
-    /// An action made for a button of the editor's bars (`editor_menu::add_bar_row`), shown there
+    /// An action made for a button of the editor's bars (`editor_menu::set_mode_row`), shown there
     /// with the texture at the path `icon`. No key by default.
     const fn bar(
         name: &'static str,

@@ -13,9 +13,13 @@
 //! (`::editor_modes::Switch`). A mode that isn't about bricks keeps none selected: whatever selected
 //! one (a brick placed, the right click's menu) is undone at the next tick.
 //!
-//! If the game's mode can't be answered for (after a game update, say), the editor stays in Select
-//! and there are no buttons to leave it. They're a row of the bottom bar for now: how modes are
-//! picked is still to be designed.
+//! The modes are picked in a row of buttons ([`Act`]) at the top of the editor's second bar, which is
+//! the game's bottom one moved up (`editor_menu`): the modes on the left, on the right what the one
+//! that's on offers. Moving bricks has a button among them, although it's the game's: the row has to
+//! show all there is. It starts and ends as with the game's keys (`game::editor_actions`).
+//!
+//! If the game's mode can't be answered for (after a game update, say), the editor stays in Select,
+//! without those buttons and with the game's bar where it was.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
@@ -28,7 +32,8 @@ use super::editor_menu::{self, BarButton};
 use super::keybinds::{self, Keybind};
 use crate::game::brick_editor;
 use crate::game::default_mode::{self, Answers, Attached, DefaultMode};
-use crate::game::editor_mode::{self, EditorModes as GameModes, Selector};
+use crate::game::editor_actions::{self, MoveActions};
+use crate::game::editor_mode::{self, EditorModes as GameModes, Moving, Selector};
 use crate::game::editor_object::{self, Selection};
 use crate::game::editor_view::{self, Bricks};
 use crate::game::kismet;
@@ -104,11 +109,55 @@ const BRICK_ACTIONS: [&str; 18] = [
     "RemoveFromWeldGroup",
 ];
 
-/// The keys going to a mode (none by default: the bottom bar's buttons do the same).
-static KEYS: [(&Keybind, Mode); 2] = [
-    (&keybinds::MODE_SELECT, Mode::Select),
-    (&keybinds::MODE_REFERENCES, Mode::References),
+/// What a button of the modes' row does, or its key (none by default).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    /// Goes to a mode of ours, applying the move going on.
+    Go(Mode),
+    /// Moves the selected bricks: the game's move mode, starting with the gizmo. The mouse stays
+    /// free, to go on from the button (with the game's key it's the bricks that follow the mouse).
+    Move,
+    /// While moving bricks, changes how.
+    MoveBy(By),
+}
+
+/// How bricks are moved: the two submodes of the game's move mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum By {
+    Mouse,
+    Gizmo,
+}
+
+impl By {
+    /// `None` if it isn't known.
+    fn of(moving: Moving) -> Option<Self> {
+        match moving {
+            Moving::Freely => Some(By::Mouse),
+            Moving::ByGizmo | Moving::Precisely => Some(By::Gizmo),
+            Moving::Somehow => None,
+        }
+    }
+}
+
+const ACTS: [(&Keybind, Act); 5] = [
+    (&keybinds::MODE_SELECT, Act::Go(Mode::Select)),
+    (&keybinds::MODE_MOVE, Act::Move),
+    (&keybinds::MODE_REFERENCES, Act::Go(Mode::References)),
+    (&keybinds::MOVE_MOUSE, Act::MoveBy(By::Mouse)),
+    (&keybinds::MOVE_GIZMO, Act::MoveBy(By::Gizmo)),
 ];
+
+/// The button of the modes' row for `ACTS[INDEX]`.
+const fn button<const INDEX: usize>() -> BarButton {
+    BarButton {
+        keybind: ACTS[INDEX].0,
+        // During the game's event: done at the editor's next tick.
+        handler: || *PRESSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(ACTS[INDEX].1),
+        shown: || Now::get().is_some_and(|now| now.shows(ACTS[INDEX].1)),
+        available: || Now::get().is_some_and(|now| now.can(ACTS[INDEX].1)),
+        active: || Now::get().is_some_and(|now| now.is_on(ACTS[INDEX].1)),
+    }
+}
 
 pub struct EditorModes;
 
@@ -119,6 +168,8 @@ struct Game {
     selector: Selector,
     bricks: Bricks,
     selection: Selection,
+    /// `None` (logged): the row only has modes of ours, and they wait for the end of a move.
+    moves: Option<MoveActions>,
 }
 
 static GAME: OnceLock<Game> = OnceLock::new();
@@ -128,6 +179,8 @@ static TOOLS: Mutex<Vec<(Mode, &'static dyn Tool)>> = Mutex::new(Vec::new());
 static STATE: Mutex<State> = Mutex::new(State::new());
 /// The mode that's on, as [`State::switch`] has it: asked from anywhere, also while that's used.
 static CURRENT: AtomicU8 = AtomicU8::new(Mode::Select as u8);
+/// What the button clicked last does, until the editor's next tick.
+static PRESSED: Mutex<Option<Act>> = Mutex::new(None);
 
 struct State {
     /// The editor the rest is about.
@@ -135,9 +188,14 @@ struct State {
     switch: Switch<Mode>,
     /// Its default mode asks us; `Err` if that can't be (logged).
     attached: Result<bool, ()>,
-    /// The keys of [`KEYS`] that were held at the last tick.
-    held: [bool; KEYS.len()],
+    /// The keys of [`ACTS`] that were held at the last tick.
+    held: [bool; ACTS.len()],
+    /// What the modes' row last showed.
+    row: Option<Look>,
 }
+
+/// What the buttons of the modes' row look like: the same as long as this is.
+type Look = [(bool, bool, bool); ACTS.len()];
 
 // SAFETY: a weak pointer, only used on the game thread.
 unsafe impl Send for State {}
@@ -148,8 +206,117 @@ impl State {
             editor: None,
             switch: Switch::new(Mode::Select),
             attached: Ok(false),
-            held: [false; KEYS.len()],
+            held: [false; ACTS.len()],
+            row: None,
         }
+    }
+}
+
+/// What's going on in the editor, as the buttons need it.
+struct Now {
+    editor: *mut UObjectBase,
+    game: &'static Game,
+    /// The game's default mode is on: no move, pick, or brick being placed.
+    idle: bool,
+    /// How bricks are being moved, if they are.
+    moving: Option<Moving>,
+}
+
+impl Now {
+    /// `None` without an editor whose default mode asks us. Takes [`STATE`]'s lock. Game thread only.
+    fn get() -> Option<Self> {
+        let game = GAME.get()?;
+        let editor = {
+            let state = state();
+            if state.attached != Ok(true) {
+                return None;
+            }
+            state.editor.as_ref()?.get_live()?
+        };
+        // SAFETY: a live editor, on the game thread.
+        unsafe {
+            Some(Self {
+                editor,
+                game,
+                idle: game.modes.is_editing(editor),
+                moving: game.modes.moving(editor),
+            })
+        }
+    }
+
+    /// Whether the row has `act`'s button.
+    fn shows(&self, act: Act) -> bool {
+        match act {
+            Act::Go(mode) => is_offered(mode),
+            Act::Move => self.game.moves.is_some(),
+            Act::MoveBy(_) => self.game.moves.is_some() && self.moving.is_some(),
+        }
+    }
+
+    /// Whether `act` can be done now.
+    fn can(&self, act: Act) -> bool {
+        let Some(moves) = &self.game.moves else {
+            return self.idle && matches!(act, Act::Go(_));
+        };
+        match act {
+            Act::Go(_) => self.idle || self.moving.is_some(),
+            Act::MoveBy(_) => self.moving.is_some(),
+            // SAFETY: the live editor, on the game thread.
+            Act::Move => {
+                self.moving.is_some()
+                    || (self.idle && unsafe { moves.toggle.is_enabled(self.editor) })
+            }
+        }
+    }
+
+    /// Whether what `act` is for is on.
+    fn is_on(&self, act: Act) -> bool {
+        match act {
+            Act::Go(mode) => self.moving.is_none() && mode == current(),
+            Act::Move => self.moving.is_some(),
+            Act::MoveBy(by) => self.moving.and_then(By::of) == Some(by),
+        }
+    }
+
+    fn look(&self) -> Look {
+        ACTS.map(|(_, act)| (self.shows(act), self.can(act), self.is_on(act)))
+    }
+
+    /// Does `act`.
+    ///
+    /// # Safety
+    /// From the editor's tick, holding no lock.
+    unsafe fn act(&self, act: Act) {
+        if !self.shows(act) || !self.can(act) {
+            return;
+        }
+        if let Act::Go(mode) = act {
+            ask(mode);
+        }
+        let Some(moves) = &self.game.moves else {
+            return;
+        };
+        let by = self.moving.and_then(By::of);
+        // SAFETY: per the contract; the editor is live.
+        let ran = unsafe {
+            match act {
+                // The mode asked for waits until the move is over.
+                Act::Go(_) if self.moving.is_some() => moves.commit.run(self.editor),
+                Act::Move if self.moving.is_none() => {
+                    let started = moves.toggle.run(self.editor);
+                    // Right away: the mouse hasn't moved them yet.
+                    if self.game.modes.moving(self.editor) == Some(Moving::Freely) {
+                        moves.toggle.run(self.editor)
+                    } else {
+                        started
+                    }
+                }
+                Act::MoveBy(wanted) if by != Some(wanted) => moves.toggle.run(self.editor),
+                _ => return,
+            }
+        };
+        // Each time: it's a click, or a key.
+        log!("{act:?}, moving {:?} before: {ran:?}", self.moving);
     }
 }
 
@@ -174,9 +341,14 @@ pub fn is_about_bricks() -> bool {
 /// Asks for `mode` from the editor's next tick, or the end of the move if bricks are being moved.
 /// Nothing happens if no feature [offers](offer) it.
 pub fn ask(mode: Mode) {
-    if mode == Mode::Select || tool_of(mode).is_some() {
+    if is_offered(mode) {
         state().switch.ask(mode);
     }
+}
+
+/// Whether `mode` can be on.
+fn is_offered(mode: Mode) -> bool {
+    mode == Mode::Select || tool_of(mode).is_some()
 }
 
 /// Makes `mode` one that can be on, with `tool` for what it does. In the feature's
@@ -204,20 +376,9 @@ impl Feature for EditorModes {
 
     fn on_load(&self) -> LoadResult {
         brick_editor::after_tick(after_tick)?;
-        editor_menu::add_bar_row(
-            &[
-                BarButton {
-                    keybind: &keybinds::MODE_SELECT,
-                    handler: || ask(Mode::Select),
-                    active: || current() == Mode::Select,
-                },
-                BarButton {
-                    keybind: &keybinds::MODE_REFERENCES,
-                    handler: || ask(Mode::References),
-                    active: || current() == Mode::References,
-                },
-            ],
-            shows_buttons,
+        editor_menu::set_mode_row(
+            &[button::<0>(), button::<1>(), button::<2>()],
+            &[button::<3>(), button::<4>()],
         );
         Ok(())
     }
@@ -241,29 +402,15 @@ fn engine_init() -> Result<(), String> {
         selector: editor_mode::selector()?,
         bricks: editor_view::bricks()?,
         selection: editor_object::selection()?,
+        moves: editor_actions::moves()
+            .inspect_err(|reason| log!("no Move button: {reason}"))
+            .ok(),
         // Last: it can't be tried again.
         default_mode: default_mode::take_over(&AnswerForMode)?,
     };
     let _ = GAME.set(game);
+    editor_menu::raise_bottom_bar();
     Ok(())
-}
-
-/// Whether the bottom bar has the modes' buttons: there's another mode than Select, and the game
-/// isn't doing something else (the bar then shows what that needs).
-fn shows_buttons() -> bool {
-    let Some(game) = GAME.get() else {
-        return false;
-    };
-    let editor = {
-        let state = state();
-        if state.attached != Ok(true) {
-            return false;
-        }
-        state.editor.as_ref().and_then(WeakObject::get_live)
-    };
-    // SAFETY: a live editor, on the game thread (the bar lists its widgets, or asks about one).
-    editor.is_some_and(|editor| unsafe { game.modes.is_editing(editor) })
-        && tool_of(Mode::References).is_some()
 }
 
 fn after_tick(editor: *mut UObjectBase, _delta: f32) {
@@ -294,15 +441,12 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
         };
         CURRENT.store(Mode::Select as u8, Ordering::Relaxed);
     }
-    let mut relist = false;
     if state.attached == Ok(false) {
         // SAFETY: per the contract.
         state.attached = match unsafe { game.default_mode.attach(editor) } {
             Ok(Attached::NotYet) => Ok(false),
             Ok(Attached::Now) => {
                 log!("a new editor, in {:?}", state.switch.current());
-                // The bottom bar listed its buttons already, without ours.
-                relist = true;
                 Ok(true)
             }
             Ok(Attached::Already) => Ok(true),
@@ -315,20 +459,31 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
     if state.attached != Ok(true) {
         return;
     }
-    for (index, (key, mode)) in KEYS.iter().enumerate() {
+    let mut pressed = PRESSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    for (index, (key, act)) in ACTS.into_iter().enumerate() {
         let held = key.is_held();
-        if held && !state.held[index] && (*mode == Mode::Select || tool_of(*mode).is_some()) {
-            state.switch.ask(*mode);
+        if held && !state.held[index] {
+            pressed = Some(act);
         }
         state.held[index] = held;
     }
+    // What it does can have the bar list its buttons, which asks for the state.
+    drop(state);
+    if let (Some(act), Some(now)) = (pressed, Now::get()) {
+        // SAFETY: per the contract, no lock is held.
+        unsafe { now.act(act) };
+    }
+
     // SAFETY: per the contract.
     let mode_object = unsafe { game.modes.default_mode(editor) };
-    let events = state.switch.tick(mode_object.is_some());
-    let mode = state.switch.current();
+    let (events, mode) = {
+        let switch = &mut self::state().switch;
+        (switch.tick(mode_object.is_some()), switch.current())
+    };
     CURRENT.store(mode as u8, Ordering::Relaxed);
-    // What follows asks for the mode, the buttons and the panel's rows.
-    drop(state);
 
     let mut switched = false;
     for event in events {
@@ -366,7 +521,9 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
         // SAFETY: per the contract.
         unsafe { game.default_mode.refresh(editor) };
     }
-    if switched || relist {
+    // The bar only asks about its buttons as it lists them.
+    let look = Now::get().map(|now| now.look());
+    if look != core::mem::replace(&mut self::state().row, look) {
         editor_menu::refresh_bottom_bar();
     }
 }

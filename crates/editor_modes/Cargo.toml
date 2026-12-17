@@ -1,6 +1,6 @@
 [package]
 name = "editor_modes"
-description = "Which of the mod's editor modes is on, and the game's name set as plain data (no game code)"
+description = "Which of the mod's editor modes is on, their row of buttons, and the game's name set as plain data (no game code)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

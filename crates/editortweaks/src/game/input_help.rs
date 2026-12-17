@@ -141,7 +141,23 @@ struct Grid {
     column: usize,
     /// `UGridSlot::SetColumn(int32 InColumn)`, which moves the widget (setting `Column` doesn't).
     set_column: SingleCall,
+    /// Offset of `UGridSlot::ColumnSpan` (`int32`), and `SetColumnSpan(int32 InColumnSpan)`.
+    span: usize,
+    set_span: SingleCall,
 }
+
+/// The kinds of widgets a dashboard has, as its Blueprint's variables: the pool, and how many of it
+/// are used so far.
+const DASHBOARD_POOLS: [(&str, &str); 5] = [
+    ("ActionWidgets", "NumActions"),
+    ("SliderWidgets", "NumSliders"),
+    ("BorderWidgets", "NumBorders"),
+    ("SpacerWidgets", "NumSpacers"),
+    ("InputCategoryWidgets", "NumInputCategories"),
+];
+
+/// What a dashboard listed up to a moment: how many of each of [`DASHBOARD_POOLS`].
+pub struct Listed([usize; DASHBOARD_POOLS.len()]);
 
 // SAFETY: code pointers and reflection records living as long as the game; only used on the game
 // thread.
@@ -321,6 +337,107 @@ impl InputHelp {
             let class = reflection::class_of(dashboard.cast());
             Ok(int_variable(dashboard, class, "NumColumns")?.read())
         }
+    }
+
+    /// Has `dashboard` list what comes next in rows of `columns` columns.
+    ///
+    /// # Safety
+    /// As for [`Self::end_row`], between two rows.
+    pub unsafe fn set_columns(
+        &self,
+        dashboard: *mut UObjectBase,
+        columns: i32,
+    ) -> Result<(), String> {
+        // SAFETY: per the contract.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            int_variable(dashboard, class, "NumColumns")?.write(columns);
+        }
+        Ok(())
+    }
+
+    /// What `dashboard` listed so far.
+    ///
+    /// # Safety
+    /// `dashboard` must be a live dashboard widget, populating. Game thread only.
+    pub unsafe fn listed(&self, dashboard: *mut UObjectBase) -> Result<Listed, String> {
+        let mut counts = [0; DASHBOARD_POOLS.len()];
+        // SAFETY: per the contract.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            for (count, (_, used)) in counts.iter_mut().zip(DASHBOARD_POOLS) {
+                let used = int_variable(dashboard, class, used)?.read();
+                *count = usize::try_from(used).unwrap_or(0);
+            }
+        }
+        Ok(Listed(counts))
+    }
+
+    /// Gives what `dashboard` listed after `since` a grid of `times` more columns: each widget keeps
+    /// its place and width.
+    ///
+    /// # Safety
+    /// As for [`Self::listed`].
+    pub unsafe fn widen_columns(
+        &self,
+        dashboard: *mut UObjectBase,
+        since: &Listed,
+        times: i32,
+    ) -> Result<(), String> {
+        let grid = self.grid.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract; the pools hold the dashboard's live widgets, the used ones in
+        // its grid.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            for ((pool, used), &before) in DASHBOARD_POOLS.iter().zip(&since.0) {
+                let widgets = used_widgets(dashboard, class, pool, used)?;
+                for &widget in widgets.iter().skip(before) {
+                    if let Some(slot) = grid.slot(widget) {
+                        let column = grid.place(slot).1;
+                        let span = slot.cast::<u8>().add(grid.span).cast::<i32>().read();
+                        grid.set_column.call(slot, column * times);
+                        grid.set_span.call(slot, span * times);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds nothing to `dashboard`, `span` columns wide: what's next goes further right.
+    ///
+    /// # Safety
+    /// As for [`Self::end_row`].
+    pub unsafe fn add_blank(&self, dashboard: *mut UObjectBase, span: i32) -> Result<(), String> {
+        let bar = self.bar_action.as_ref().map_err(Clone::clone)?;
+        // SAFETY: per the contract; each parameter goes to its reflected offset. The text is only
+        // read (a shallow copy of ours, which lives for the whole game).
+        unsafe {
+            let class = reflection::class_of(dashboard.cast()).cast::<UClass>();
+            let add = Function::find(class, "AddBorder")?;
+            let mut parameters = Parameters::new();
+            let text = add.parameter("Text", "TextProperty", 0x18)?;
+            core::ptr::copy_nonoverlapping(
+                &raw const bar.no_text,
+                parameters.as_mut_ptr().add(text).cast(),
+                1,
+            );
+            // Whether the input help is open or not.
+            for shown in ["bInputHelpVisible", "bNonInputHelpVisible"] {
+                reflection::put(
+                    &mut parameters,
+                    add.parameter(shown, "BoolProperty", 1)?,
+                    true,
+                );
+            }
+            reflection::put(
+                &mut parameters,
+                add.parameter("ColumnSpan", "IntProperty", 4)?,
+                span,
+            );
+            add.call(dashboard, &mut parameters);
+        }
+        Ok(())
     }
 
     /// Ends `dashboard`'s row: what's added next goes on a new one, after a thin space with
@@ -865,6 +982,14 @@ impl Grid {
             row: reflection::field_offset(grid_slot, "Row", "IntProperty", 4)?,
             column: reflection::field_offset(grid_slot, "Column", "IntProperty", 4)?,
             set_column: SingleCall::find(grid_slot, "SetColumn", "InColumn", "IntProperty", 4)?,
+            span: reflection::field_offset(grid_slot, "ColumnSpan", "IntProperty", 4)?,
+            set_span: SingleCall::find(
+                grid_slot,
+                "SetColumnSpan",
+                "InColumnSpan",
+                "IntProperty",
+                4,
+            )?,
         })
     }
 
