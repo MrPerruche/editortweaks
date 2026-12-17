@@ -176,6 +176,7 @@ pub fn rework(tag: &str, rework: ReworkFn) -> Result<(), String> {
 
 /// Calls `watch` with the property of each row the game adds for the field `name`, in any panel
 /// (the options, the match settings, the editor's), before it's added: to change its limits, say.
+/// After engine init, see [`hook_add_property`].
 pub fn watch(name: &'static str, watch: WatchFn) -> Result<(), String> {
     ADD_HOOKED.get_or_init(hook_add_property).clone()?;
     WATCHERS
@@ -185,6 +186,9 @@ pub fn watch(name: &'static str, watch: WatchFn) -> Result<(), String> {
     Ok(())
 }
 
+/// Only after engine init, once every mod is loaded: other mods look `AddProperty` up by its first
+/// bytes to add rows of their own (`sensor_mod` does, while it loads), and a hook changes those. The
+/// loader starts mods in any order, so hooked while this one loads, they'd miss it half of the time.
 fn hook_add_property() -> Result<(), String> {
     let target = ADD_PROPERTY.resolve()?;
     // SAFETY: `target` is the start of AddProperty, which `add_property` matches.

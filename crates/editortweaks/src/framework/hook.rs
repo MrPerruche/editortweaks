@@ -8,6 +8,10 @@ use std::sync::OnceLock;
 /// Limitation of the 0.1.0 loader: if another mod already hooked `target`, this returns that
 /// hook's trampoline without installing `detour`.
 ///
+/// A hook also changes `target`'s first bytes, so a mod loaded later (the order is random) can't
+/// find it by them anymore. Functions other mods are likely to call are hooked after engine init,
+/// when all are loaded (`settings_list`'s `AddProperty`).
+///
 /// # Safety
 /// `target` must be the start of a function, and `detour` a function with the exact same
 /// signature and calling convention.
