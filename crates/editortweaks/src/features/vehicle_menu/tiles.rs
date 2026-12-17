@@ -216,8 +216,8 @@ pub unsafe extern "C" fn initialize_entry(widget: *mut UObjectBase) {
 
 /// Shows ours on a row widget showing a vehicle (`tile` `None`) or a tile: on a folder the accent
 /// area, its vehicles' thumbnails in a 2x2 grid (blank cells when fewer) and the folder icon in
-/// the corner, on a pinned vehicle or folder of the Local list the pin there instead. The widget
-/// may have shown another row before.
+/// the corner, on a pinned vehicle or folder of the Local list the pin there instead (a folder's in
+/// the accent color). The widget may have shown another row before.
 ///
 /// # Safety
 /// `widget` must be a live row widget. Game thread only.
@@ -246,10 +246,11 @@ unsafe fn show_decor(widget: *mut UObjectBase, tile: Option<&Tile>) {
         _ => None,
     };
     let accent = grid.is_some();
-    let badge = if pinned {
-        Some(Badge::Pin)
-    } else {
-        grid.as_ref().map(|_| Badge::Folder)
+    let badge = match (pinned, grid.is_some()) {
+        (true, true) => Some(Badge::FolderPin),
+        (true, false) => Some(Badge::Pin),
+        (false, true) => Some(Badge::Folder),
+        (false, false) => None,
     };
     // SAFETY: per the contract.
     unsafe {
