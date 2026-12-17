@@ -82,6 +82,8 @@ class Snapshot:
         self.layout: int = data.get("layout", 0)
         self.stack: list[str] = data.get("stack", [])
         self.where: str = data.get("where", "")
+        # The setting "Key combinations block single keys", between the game's and the mod's.
+        self.combos: bool = data.get("combos", False)
         self.bindings: list[Binding] = []
         answers = iter(data.get("live", ""))
         for action in data.get("actions", []):
@@ -106,14 +108,27 @@ class Snapshot:
                 self.by_vk[binding.vk].append(binding)
 
 
-def on_key(bindings: list[Binding], held: int) -> list[tuple[str, Binding]]:
+def covers(more: int, fewer: int) -> bool:
+    """Whether a binding needing the modifier keys `more` covers one needing `fewer`."""
+    return more != fewer and more & fewer == fewer
+
+
+def is_ordinary(key: int) -> bool:
+    """Whether the mod's combinations cover the virtual key `key` alone: no mouse button or modifier
+    key (the crate `key_combos`' `is_ordinary`)."""
+    return key != 0 and key not in (1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5B, 0x5C) and not 0xA0 <= key <= 0xA5
+
+
+def on_key(bindings: list[Binding], held: int, combos: bool = False) -> list[tuple[str, Binding]]:
     """What each of a key's `bindings` does with the modifier keys `held`, best first.
 
     As Unreal does it: a binding is reached if the modifier keys it needs are held, whatever else
     is. Within a component, an action that's reached covers those needing fewer of them, even if it
     does nothing at the moment; axes neither cover nor are covered. What a component reaches is kept
     from the next ones (if its row says so, as most do), and so is a key it has without modifier
-    keys. The mod looks at the keys itself: its bindings cover none and aren't covered.
+    keys. The mod looks at the keys itself: its bindings cover none and aren't covered, unless
+    `combos` (the setting): then what does something now covers the rest both ways, the game's only if
+    the mod's cover everything it has on the key (the crate `key_combos`).
     """
     def reached(binding: Binding) -> bool:
         return binding.needs & ~held_with(binding, held) == 0
@@ -129,11 +144,18 @@ def on_key(bindings: list[Binding], held: int) -> list[tuple[str, Binding]]:
         asked_for = {b.needs for b, _, _ in here if b.scale is None}
         takes_it = False
         for binding, live, takes in here:
-            covered = binding.scale is None and any(
-                more != binding.needs and more & binding.needs == binding.needs for more in asked_for)
+            covered = binding.scale is None and any(covers(more, binding.needs) for more in asked_for)
             states[id(binding)].append(OFF if not live else COVERED if taken or covered else fires(binding))
             takes_it |= takes and (not covered or not binding.needs)
         taken |= takes_it
+
+    first: set[int] = set()
+    kept = False
+    if combos and bindings and is_ordinary(bindings[0].vk):
+        ours = {b.needs for b in bindings if b.mod and b.state == LIVE and reached(b)}
+        games = {b.needs for b in bindings if b.handlers and reached(b)}
+        first = ours | {b.needs for b in bindings if b.handlers and b.state == LIVE and reached(b)}
+        kept = bool(games) and all(any(covers(more, needs) for more in ours) for needs in games)
 
     found = []
     for binding in bindings:
@@ -142,9 +164,12 @@ def on_key(bindings: list[Binding], held: int) -> list[tuple[str, Binding]]:
         elif not reached(binding):
             state = OTHER
         elif binding.mod:
-            state = fires(binding) if binding.state == LIVE else OFF
+            state = OFF if binding.state != LIVE else COVERED if any(
+                covers(more, binding.needs) for more in first) else fires(binding)
         else:
             state = min(states[id(binding)], key=ORDER.index)
+            if kept and state in (LIVE, THROUGH):
+                state = COVERED
         found.append((state, binding))
     found.sort(key=lambda item: (ORDER.index(item[0]), item[1].mod, item[1].needs, item[1].title()))
     return found

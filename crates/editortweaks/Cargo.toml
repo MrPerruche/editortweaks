@@ -25,6 +25,7 @@ brickworks.workspace = true
 memchr = "2.8.3"
 editor_modes = { path = "../editor_modes" }
 file_compat = { path = "../file_compat" }
+key_combos = { path = "../key_combos" }
 model_io = { path = "../model_io" }
 coop = { path = "../coop" }
 release_check = { path = "../release_check" }

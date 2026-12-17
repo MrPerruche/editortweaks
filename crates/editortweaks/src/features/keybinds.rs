@@ -31,7 +31,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
-use super::click_swap;
+use super::{click_swap, key_combos};
 use crate::framework::{hook, timings};
 use crate::game::input_table::{self, Action, InputTables, LoadAssetLibrariesFn};
 use crate::game::kismet;
@@ -613,7 +613,9 @@ impl Keybind {
                         alt: chord.alt,
                         cmd: chord.cmd,
                     };
-                    pressed |= pressed_by(&chord.key.to_string(), &modifiers);
+                    let key = chord.key.to_string();
+                    pressed |= pressed_by(&key, &modifiers)
+                        && !key_combos::is_covered(&key, key_combos::needs(&chord));
                 });
                 Some(pressed)
             }
@@ -692,7 +694,8 @@ pub unsafe fn key_delivered(key: &FName, event: i32) {
     }
 }
 
-/// Whether `chord`'s key and the modifier keys it needs are held.
+/// Whether `chord`'s key and the modifier keys it needs are held, the key not for a combination
+/// covering it (`key_combos`).
 fn is_chord_held(chord: &Chord) -> bool {
     let modifiers = Modifiers {
         shift: chord.shift,
@@ -700,7 +703,10 @@ fn is_chord_held(chord: &Chord) -> bool {
         alt: chord.alt,
         cmd: chord.cmd,
     };
-    modifiers_held(&modifiers) && key_held(&chord.key.to_string())
+    let key = chord.key.to_string();
+    modifiers_held(&modifiers)
+        && key_held(&key)
+        && !key_combos::is_covered(&key, key_combos::needs(chord))
 }
 
 /// A key Unreal calls `key` with the modifier keys `modifiers`, for people: "Ctrl+Left Mouse

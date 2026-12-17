@@ -248,7 +248,7 @@ class Window:
         gap = 1.5
         x0, y0, x1, y1 = x + gap, y + gap, x + width * self.unit - gap, y + self.unit - gap
         self.spots.append((x0, y0, x1, y1, what))
-        does = keys.on_key(bindings, held)
+        does = keys.on_key(bindings, held, self.link.snapshot.combos)
         firing = [(state, b) for state, b in does if state in (LIVE, THROUGH)]
         idle = [b for state, b in does if state == OFF]
         away = [b for state, b in does if state == ELSEWHERE and self.elsewhere]
@@ -326,7 +326,7 @@ class Window:
                      "corner: what else to hold with it for something (C, S, A). Point at a key for all it does.")
             return
         legend, bindings, key = tile
-        does = [(state, b) for state, b in keys.on_key(bindings, held)]
+        does = [(state, b) for state, b in keys.on_key(bindings, held, self.link.snapshot.combos)]
         title = keys.modifier_text(held) + legend
         taken = keys.reserved(key, held)
         canvas.create_text(left, top, text=title, font=self.bold, fill=TEXT, anchor="nw")

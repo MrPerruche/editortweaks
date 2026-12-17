@@ -1,0 +1,10 @@
+[package]
+name = "key_combos"
+description = "Which of a key's bindings a press is for, when some need modifier keys (no game code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: pure logic, so `cargo test -p key_combos` runs anywhere.
+[dependencies]

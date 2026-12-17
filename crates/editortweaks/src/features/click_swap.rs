@@ -15,7 +15,8 @@
 //!
 //! The same hook tells `keybinds` which keys reach the viewport, as they come in (before the
 //! swap). First it lets fast editing take the keys typed into a line's length
-//! (`brick_resize::typed_key`), which then go no further.
+//! (`brick_resize::typed_key`), which then go no further; keys that key combinations keep from the
+//! game (`key_combos`) go no further than the keybinds.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -107,6 +108,9 @@ unsafe extern "C" fn input_key(
 ) -> bool {
     let _span = timings::span("click_swap::input_key");
     let original = *ORIGINAL.get().expect("hook recorded before use");
+    // SAFETY: the function's own arguments: a live player input and the caller's copy of the key, on
+    // the game thread. First, so typing a length can ask whether it's covered too.
+    let kept = unsafe { super::key_combos::keeps_from_game(input, &(*key).name, event) };
     // SAFETY: the function's own argument: the caller's live copy of the key, on the game thread.
     // A key taken for typing a line's length (`brick_resize`) goes no further, neither to the game
     // nor to the keybinds: the key is destroyed here, as the function would.
@@ -118,7 +122,13 @@ unsafe extern "C" fn input_key(
     }
     // SAFETY: the function's own argument: the caller's live copy of the key. Before the swap
     // below, which only touches mouse buttons: the keybinds want the physical key.
-    unsafe { keybinds::key_delivered(&(*key).name, event) };
+    unsafe {
+        keybinds::key_delivered(&(*key).name, event);
+        if kept {
+            (*key).discard();
+            return true;
+        }
+    }
     if let Some(game) = GAME.get() {
         // SAFETY: the function's own arguments: a live player input and the caller's copy of the
         // key, on the game thread.

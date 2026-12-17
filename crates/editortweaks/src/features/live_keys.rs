@@ -10,7 +10,7 @@
 //!   ([`PlayerInputs::handled`]). Put together again when the components change, and every
 //!   [`LISTING_LASTS`];
 //! - whether each does something now: for the game's, what the component answers when asked as the
-//!   game's buttons ask ([`ActionTest`]); for the mod's, [`CONDITIONS`].
+//!   game's buttons ask ([`key_context`], for the mod's too).
 //!
 //! What a key does with Control, Shift or Alt held is the window's to work out. Without the window,
 //! all this does is fail to open the memory once per second.
@@ -25,16 +25,15 @@ use std::time::{Duration, Instant};
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
+use super::key_context::{self, KeyContext, Now};
 use super::keybinds::{self, Keybind};
 use super::{
-    brick_resize, click_swap, drag_select, editor_modes, gun_preview, ortho_view, slider_drag,
+    brick_resize, click_swap, drag_select, editor_modes, key_combos, ortho_view, slider_drag,
 };
 use crate::framework::timings;
-use crate::game::editor_actions::ActionTest;
-use crate::game::editor_mode::{self, EditorModes, Moving};
-use crate::game::input_help;
+use crate::game::editor_mode::Moving;
 use crate::game::kismet::{self, Texts};
-use crate::game::player_input::{self, Binding, Handled, PlayerInputs, ViewTargets};
+use crate::game::player_input::{Binding, Handled};
 use crate::game::reflection;
 use crate::game::weak_object::WeakObject;
 use crate::platform::keyboard;
@@ -71,21 +70,11 @@ const NOT_HERE: u8 = 3;
 
 pub struct LiveKeys;
 
-static GAME: OnceLock<Game> = OnceLock::new();
-/// The start of `ExecuteAction`, looked up before it's hooked.
-static EXECUTE: OnceLock<usize> = OnceLock::new();
+static TEXTS: OnceLock<Texts> = OnceLock::new();
 
 thread_local! {
     /// The game thread's.
     static LINK: RefCell<Link> = const { RefCell::new(Link::new()) };
-}
-
-struct Game {
-    players: PlayerInputs,
-    view_targets: ViewTargets,
-    modes: EditorModes,
-    test: ActionTest,
-    texts: Texts,
 }
 
 impl Feature for LiveKeys {
@@ -94,13 +83,12 @@ impl Feature for LiveKeys {
     }
 
     fn on_load(&self) -> LoadResult {
-        let _ = EXECUTE.set(input_help::EXECUTE_ACTION.resolve()? as usize);
-        Ok(())
+        key_context::prepare()
     }
 
     fn on_engine_init(&self) {
-        let started = find().and_then(|game| {
-            let _ = GAME.set(game);
+        let started = key_context::get().and_then(|_| {
+            let _ = TEXTS.set(kismet::texts()?);
             ThreadTimer::start(INTERVAL_MS, tick).ok_or("Windows gives no timer".into())
         });
         match started {
@@ -112,17 +100,6 @@ impl Feature for LiveKeys {
             Err(reason) => log!("inactive: {reason}"),
         }
     }
-}
-
-fn find() -> Result<Game, String> {
-    let execute = *EXECUTE.get().ok_or("not loaded")? as *const u8;
-    Ok(Game {
-        players: player_input::find()?,
-        view_targets: player_input::view_targets()?,
-        modes: editor_mode::find()?,
-        test: ActionTest::find(execute)?,
-        texts: kismet::texts()?,
-    })
 }
 
 /// The window's memory, and what was told last.
@@ -215,7 +192,7 @@ enum Question {
 }
 
 fn tick() {
-    let Some(game) = GAME.get() else { return };
+    let Ok(game) = key_context::get() else { return };
     LINK.with(|link| {
         // Borrowed: the game handles messages while it answers. Nothing to do then.
         let Ok(mut link) = link.try_borrow_mut() else {
@@ -242,24 +219,12 @@ fn tick() {
 ///
 /// # Safety
 /// Game thread only, outside of the player's input handling.
-unsafe fn look(game: &Game, listing: &mut Option<Listing>) -> Result<String, String> {
+unsafe fn look(game: &KeyContext, listing: &mut Option<Listing>) -> Result<String, String> {
     // SAFETY: per the contract; components on their way out are left out (an actor destroyed since
     // the last frame), and so are those that aren't the game's own (which have no actions).
     unsafe {
         let input = game.players.local().ok_or("no player yet")?;
-        let base = reflection::find_class("BaseInputComponent")
-            .ok_or("class BaseInputComponent not found")?;
-        let mut blocked = false;
-        let mut stack = game.players.stack(input)?;
-        // The first to get keys first, down to one that keeps them from the rest.
-        stack.reverse();
-        stack.retain(|&component| {
-            if blocked || component.is_null() || WeakObject::new(component).get_live().is_none() {
-                return false;
-            }
-            blocked = game.players.blocks(component);
-            reflection::is_a(component, base.cast())
-        });
+        let stack = game.stack(input)?;
 
         let current = listing.take().filter(|listing| {
             listing.made.elapsed() < LISTING_LASTS
@@ -275,14 +240,7 @@ unsafe fn look(game: &Game, listing: &mut Option<Listing>) -> Result<String, Str
             None => list(game, input, &stack)?,
         };
 
-        let editor_input = stack
-            .iter()
-            .copied()
-            .find_map(|component| Some((component, game.modes.editor_of(component)?)))
-            .filter(|_| game.view_targets.in_editor(input));
-        let now = Now {
-            moving: editor_input.and_then(|(_, editor)| game.modes.moving(editor)),
-        };
+        let editor = game.editor(input, &stack);
         let answers: String = current
             .questions
             .iter()
@@ -291,11 +249,9 @@ unsafe fn look(game: &Game, listing: &mut Option<Listing>) -> Result<String, Str
                     Question::Game { name, component } => {
                         game.test.state(stack[*component], *name).1
                     }
-                    Question::Mod(keybind) => match editor_input {
+                    Question::Mod(keybind) => match &editor {
                         None => NOT_HERE,
-                        Some((component, _)) if does_something(game, keybind, component, &now) => {
-                            LIVE
-                        }
+                        Some(editor) if game.does_something(keybind, editor) => LIVE,
                         Some(_) => NOT_NOW,
                     },
                 };
@@ -307,7 +263,7 @@ unsafe fn look(game: &Game, listing: &mut Option<Listing>) -> Result<String, Str
         json += ",\"live\":";
         quote(&mut json, &answers);
         json += ",\"where\":";
-        quote(&mut json, &place(editor_input.is_some(), &now));
+        quote(&mut json, &place(editor.as_ref().map(|editor| &editor.now)));
         json.push('}');
         *listing = Some(current);
         Ok(json)
@@ -319,7 +275,7 @@ unsafe fn look(game: &Game, listing: &mut Option<Listing>) -> Result<String, Str
 /// # Safety
 /// `input` must be the local player's input, `stack` live input components. Game thread only.
 unsafe fn list(
-    game: &Game,
+    game: &KeyContext,
     input: *mut UObjectBase,
     stack: &[*mut UObjectBase],
 ) -> Result<Listing, String> {
@@ -328,7 +284,7 @@ unsafe fn list(
     // compared with the rows', its key's only read if it's a row's.
     let (rows, bindings) = unsafe {
         (
-            tables.rows(manager, &game.texts)?,
+            tables.rows(manager, TEXTS.get().ok_or("no texts")?)?,
             game.players.bindings(input),
         )
     };
@@ -344,6 +300,8 @@ unsafe fn list(
 
     let mut json = String::from("{\"layout\":");
     let _ = write!(json, "{}", keyboard::layout());
+    // Whether combinations cover the key alone, also between the game's and ours.
+    let _ = write!(json, ",\"combos\":{}", key_combos::is_on());
     json += ",\"stack\":[";
     for (index, &component) in stack.iter().enumerate() {
         if index > 0 {
@@ -381,7 +339,7 @@ unsafe fn list(
             json += ",\"when\":";
             quote(
                 &mut json,
-                condition(keybind).map_or("", |condition| condition.when),
+                key_context::condition(keybind).map_or("", |condition| condition.when),
             );
         } else {
             json += ",\"asked\":[";
@@ -481,22 +439,11 @@ fn id(name: FName) -> (u32, u32) {
     (name.comparison_index, name.number)
 }
 
-/// What the editor is doing, looked up once for every key of the mod.
-struct Now {
-    moving: Option<Moving>,
-}
-
-impl Now {
-    fn gizmo(&self) -> bool {
-        matches!(self.moving, Some(Moving::ByGizmo | Moving::Precisely))
-    }
-}
-
 /// Where the player is, for people.
-fn place(in_editor: bool, now: &Now) -> String {
-    if !in_editor {
+fn place(now: Option<&Now>) -> String {
+    let Some(now) = now else {
         return "Not in the editor".into();
-    }
+    };
     let mut place = match now.moving {
         Some(Moving::ByGizmo | Moving::Precisely) => "Editor, moving bricks by the gizmo".into(),
         Some(_) => "Editor, moving bricks with the mouse".into(),
@@ -514,137 +461,4 @@ fn place(in_editor: bool, now: &Now) -> String {
         }
     }
     place
-}
-
-/// When a key of the mod does something in the editor, if not always.
-struct Condition {
-    keybind: &'static Keybind,
-    /// For people: "while fast editing".
-    when: &'static str,
-    holds: fn(&Now) -> bool,
-}
-
-/// Those of the keys that don't do something all the time. Buttons of the editor's aren't here: the
-/// game asks whether they do (`editor_menu`), so does this.
-static CONDITIONS: &[Condition] = &[
-    Condition {
-        keybind: &keybinds::RESIZE_BRICKS,
-        when: "in the modes about bricks",
-        holds: |_| editor_modes::is_about_bricks(),
-    },
-    Condition {
-        keybind: &keybinds::MODEL_EDITING,
-        when: "while fast editing",
-        holds: |_| brick_resize::is_fast_editing(),
-    },
-    Condition {
-        keybind: &keybinds::SNAP_RESIZE,
-        when: "while fast editing",
-        holds: |_| brick_resize::is_fast_editing(),
-    },
-    Condition {
-        keybind: &keybinds::NEXT_ORIENTATION,
-        when: "while fast editing moved bricks",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_some(),
-    },
-    Condition {
-        keybind: &keybinds::NEXT_SPINNER_VARIANT,
-        when: "while fast editing, over a spinner",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
-    },
-    Condition {
-        keybind: &keybinds::NEXT_SPINNER_SHAPE,
-        when: "while fast editing, over a spinner",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
-    },
-    Condition {
-        keybind: &keybinds::LINE_POINT,
-        when: "while fast editing moved bricks with the gizmo showing",
-        holds: |now| brick_resize::is_fast_editing() && now.gizmo(),
-    },
-    Condition {
-        keybind: &keybinds::SLIDE_ALONG_LINE,
-        when: "while fast editing moved bricks with the gizmo showing",
-        holds: |now| brick_resize::is_fast_editing() && now.gizmo(),
-    },
-    Condition {
-        keybind: &keybinds::CLEAR_LINE,
-        when: "while moving bricks",
-        holds: |now| now.moving.is_some(),
-    },
-    Condition {
-        keybind: &keybinds::TYPE_LENGTH,
-        when: "over a face while fast editing, or with a line placed",
-        holds: |_| brick_resize::takes_typed_keys(),
-    },
-    Condition {
-        keybind: &keybinds::COPY_LOOKS,
-        when: "while fast editing, not moving bricks",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
-    },
-    Condition {
-        keybind: &keybinds::COPY_PROPERTIES,
-        when: "while fast editing, not moving bricks",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
-    },
-    Condition {
-        keybind: &keybinds::DRAG_SELECT,
-        when: "in the modes about bricks, not moving any",
-        holds: |now| editor_modes::is_about_bricks() && now.moving.is_none(),
-    },
-    Condition {
-        keybind: &keybinds::ADD_TO_DRAG_SELECTION,
-        when: "while drawing a selection box",
-        holds: |_| drag_select::dragging(),
-    },
-    Condition {
-        keybind: &keybinds::SLOW_MOVES,
-        when: "while moving bricks",
-        holds: |now| now.moving.is_some(),
-    },
-    Condition {
-        keybind: &keybinds::SLOW_GIZMO_MOVES,
-        when: "while moving bricks by the gizmo",
-        holds: Now::gizmo,
-    },
-    Condition {
-        keybind: &keybinds::PAN_VIEW,
-        when: "in the orthographic view",
-        holds: |_| ortho_view::pivot_depth().is_some(),
-    },
-    Condition {
-        keybind: &keybinds::KEEP_DRAGGING_SLIDERS,
-        when: "while dragging a slider",
-        holds: |_| slider_drag::is_dragging(),
-    },
-    Condition {
-        keybind: &keybinds::EXTENDED_TOOLTIP,
-        when: "while a shot preview's tooltip shows",
-        holds: |_| gun_preview::tooltip_shows(),
-    },
-];
-
-fn condition(keybind: &Keybind) -> Option<&'static Condition> {
-    CONDITIONS
-        .iter()
-        .find(|condition| core::ptr::eq(condition.keybind, keybind))
-}
-
-/// Whether `keybind` does something in the editor now, whose input component is `input`.
-///
-/// # Safety
-/// `input` must be a live editor input component. Game thread only.
-unsafe fn does_something(
-    game: &Game,
-    keybind: &Keybind,
-    input: *mut UObjectBase,
-    now: &Now,
-) -> bool {
-    if keybind.is_button() {
-        // SAFETY: per the contract; the name is our row's.
-        return keybind
-            .action()
-            .is_some_and(|action| unsafe { game.test.state(input, action).0 });
-    }
-    condition(keybind).is_none_or(|condition| (condition.holds)(now))
 }

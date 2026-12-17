@@ -22,7 +22,8 @@ def mod(name, *bound, when=""):
 
 
 def states(snapshot, key, held):
-    return {binding.action: state for state, binding in keys.on_key(snapshot.by_name[key], held)}
+    return {binding.action: state for state, binding in
+            keys.on_key(snapshot.by_name[key], held, snapshot.combos)}
 
 
 class Keys(unittest.TestCase):
@@ -87,6 +88,35 @@ class Keys(unittest.TestCase):
                 "actions": [game("Below", [1], ("E", 69, 0)), game("Above", [0], ("E", 69, 0), takes=takes)],
                 "live": "01"})
             self.assertEqual(states(snapshot, "E", 0), {"Below": below, "Above": OFF})
+
+    def test_combinations_first(self):
+        # Ours on Ctrl+X, over the game's (and ours) on X.
+        actions = [mod("Plain", ("X", 88, 0)), mod("Combo", ("X", 88, CTRL)), game("Game", [0], ("X", 88, 0))]
+        snapshot = keys.Snapshot({"combos": True, "actions": actions, "live": "000"})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Plain": COVERED, "Combo": LIVE, "Game": COVERED})
+        self.assertEqual(states(snapshot, "X", 0), {"Plain": LIVE, "Combo": OTHER, "Game": LIVE})
+        # Not while ours does nothing.
+        snapshot = keys.Snapshot({"combos": True, "actions": actions, "live": "020"})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Plain": THROUGH, "Combo": OFF, "Game": THROUGH})
+        # The game's on Ctrl+X, over ours on X, while it does something.
+        actions = [mod("Ours", ("X", 88, 0)), game("Game", [0], ("X", 88, CTRL))]
+        snapshot = keys.Snapshot({"combos": True, "actions": actions, "live": "00"})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Ours": COVERED, "Game": LIVE})
+        snapshot = keys.Snapshot({"combos": True, "actions": actions, "live": "01"})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Ours": THROUGH, "Game": OFF})
+
+    def test_the_same_combination_stays_the_games(self):
+        snapshot = keys.Snapshot({
+            "combos": True, "live": "000",
+            "actions": [mod("Ours", ("X", 88, CTRL)), game("Game", [0], ("X", 88, CTRL)),
+                        game("Axis", [0], ("X", 88, 0, 1.0))]})
+        self.assertEqual(states(snapshot, "X", CTRL), {"Ours": LIVE, "Game": LIVE, "Axis": THROUGH})
+
+    def test_combinations_leave_mouse_buttons(self):
+        snapshot = keys.Snapshot({
+            "combos": True, "live": "00",
+            "actions": [mod("Box", ("RightMouseButton", 2, CTRL)), game("Camera", [0], ("RightMouseButton", 2, 0))]})
+        self.assertEqual(states(snapshot, "RightMouseButton", CTRL), {"Box": LIVE, "Camera": THROUGH})
 
     def test_a_modifier_key_is_not_held_with_itself(self):
         snapshot = keys.Snapshot({"actions": [mod("Slow", ("LeftControl", 162, 0))], "live": "0"})

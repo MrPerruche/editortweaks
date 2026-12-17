@@ -32,6 +32,9 @@ mod editor_modes;
 mod free_pitch;
 mod gun_preview;
 mod hello;
+mod key_combos;
+/// What gets the player's keys now (not a feature).
+mod key_context;
 /// The mod's rebindable keys, which other features read.
 mod keybinds;
 /// What each key does now, for `et.py keys`.
@@ -110,6 +113,7 @@ pub static ALL: &[&dyn Feature] = &[
     &coop::Coop,
     &update_check::UpdateCheck,
     &removal_delay::RemovalDelay,
+    &key_combos::KeyCombos,
     &live_keys::LiveKeys,
     #[cfg(feature = "vehicle-menu")]
     &vehicle_menu::VehicleMenu,
@@ -125,6 +129,7 @@ pub static SETTINGS: &[&[Section]] = &[
     &vehicle_menu::SETTINGS,
     &PREVIEWS,
     &coop::SETTINGS,
+    &key_combos::SETTINGS,
     &update_check::SETTINGS,
 ];
 
