@@ -32,6 +32,7 @@ use crate::game::kismet;
 use crate::game::menu::SoftPointer;
 use crate::game::reflection::{self, BoolField, Function, Parameters, SingleCall};
 use crate::game::text::Text;
+use crate::prelude::log;
 
 /// `FBrActionResult UBaseInputComponent::ExecuteAction(const FName& Name, const FBrActionParams&
 /// Params)` (BRMK 0x234620, game RVA 0xDDB5F0): finds the action's binding in the component and
@@ -104,6 +105,9 @@ pub struct InputHelp {
     enabled: u8,
     /// Offset of `FBrActionResult::State` (a byte).
     state: usize,
+    /// `FBrActionResult::bIsActive`: the action's button shows selected. `None` (logged) if not
+    /// found.
+    active: Option<BoolField>,
     /// How widgets sit in a dashboard's grid, or why that wasn't found.
     grid: Result<Grid, String>,
     /// `UDashboardWidget::UpdateDashboard()`: lists its widgets again.
@@ -266,6 +270,9 @@ impl InputHelp {
             },
             enabled: byte("EBrActionState", "EBrActionState::Enabled")?,
             state: reflection::struct_field_offset(result, "State", "EnumProperty", 1)?,
+            active: reflection::bool_field(result, "bIsActive")
+                .map_err(|reason| log!("the button of what's on doesn't show selected: {reason}"))
+                .ok(),
             grid: Grid::find(),
             update_dashboard: reflection::find_function(
                 class("DashboardWidget")?,
@@ -304,10 +311,45 @@ impl InputHelp {
         unsafe { reflection::call(dashboard, self.update_dashboard, parameters.as_mut_ptr()) };
     }
 
-    /// Adds the action `name` to `dashboard` as a row of its own, run through `component`.
-    /// `WBP_Dashboard.AddAction` as a dashboard's Blueprint calls it, with a column span of 0 (the
-    /// row's width, on a row of its own), its text and no key shown, then `SetAction` again: without
-    /// a component the widget looks for one binding the action, and none binds ours.
+    /// How many columns `dashboard`'s rows have, all of the same width (6 in the editor's bars).
+    ///
+    /// # Safety
+    /// `dashboard` must be a live dashboard widget. Game thread only.
+    pub unsafe fn columns(&self, dashboard: *mut UObjectBase) -> Result<i32, String> {
+        // SAFETY: per the contract.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast());
+            Ok(int_variable(dashboard, class, "NumColumns")?.read())
+        }
+    }
+
+    /// Ends `dashboard`'s row: what's added next goes on a new one, after a thin space with
+    /// `spacer`. The columns left in the row are filled with an empty border.
+    ///
+    /// # Safety
+    /// `dashboard` must be a live dashboard widget, populating. Game thread only.
+    pub unsafe fn end_row(&self, dashboard: *mut UObjectBase, spacer: bool) -> Result<(), String> {
+        // SAFETY: per the contract; the parameter goes to its reflected offset.
+        unsafe {
+            let class = reflection::class_of(dashboard.cast()).cast::<UClass>();
+            let start = Function::find(class, "StartNextRow")?;
+            let mut parameters = Parameters::new();
+            reflection::put(
+                &mut parameters,
+                start.parameter("bAddSpacer", "BoolProperty", 1)?,
+                spacer,
+            );
+            start.call(dashboard, &mut parameters);
+        }
+        Ok(())
+    }
+
+    /// Adds the action `name` to `dashboard`, run through `component`, `span` columns wide: in the
+    /// current row if that many are left there, else on a new one (0: the row's whole width, so on
+    /// a row of its own).
+    /// `WBP_Dashboard.AddAction` as a dashboard's Blueprint calls it, its text and no key shown,
+    /// then `SetAction` again: without a component the widget looks for one binding the action, and
+    /// none binds ours.
     ///
     /// # Safety
     /// `dashboard` must be a live dashboard widget, populating; `component` a live input component
@@ -317,6 +359,7 @@ impl InputHelp {
         dashboard: *mut UObjectBase,
         component: *mut UObjectBase,
         name: FName,
+        span: i32,
     ) -> Result<(), String> {
         let bar = self.bar_action.as_ref().map_err(Clone::clone)?;
         // SAFETY: per the contract; each parameter goes to its reflected offset, checked by kind and
@@ -330,6 +373,11 @@ impl InputHelp {
                 &mut parameters,
                 add.parameter("ActionName", "NameProperty", 8)?,
                 name,
+            );
+            reflection::put(
+                &mut parameters,
+                add.parameter("ColumnSpan", "IntProperty", 4)?,
+                span,
             );
             reflection::put(
                 &mut parameters,
@@ -686,13 +734,19 @@ impl InputHelp {
     }
 
     /// Makes `result` (an `FBrActionResult` [`EXECUTE_ACTION`] returned) say the action is
-    /// enabled.
+    /// enabled, and with `active` that it's on now: its button shows selected.
     ///
     /// # Safety
     /// `result` must point to a valid `FBrActionResult`.
-    pub unsafe fn enable(&self, result: *mut u8) {
-        // SAFETY: per the contract; the state is a byte enum at its reflected offset.
-        unsafe { result.add(self.state).write(self.enabled) };
+    pub unsafe fn enable(&self, result: *mut u8, active: bool) {
+        // SAFETY: per the contract; the state is a byte enum at its reflected offset, the flag one
+        // of the result's.
+        unsafe {
+            result.add(self.state).write(self.enabled);
+            if let Some(field) = self.active.as_ref().filter(|_| active) {
+                field.set(result, true);
+            }
+        };
     }
 }
 

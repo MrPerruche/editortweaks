@@ -527,6 +527,12 @@ def cmd_blueprint(args: argparse.Namespace) -> None:
         print("\n".join(decompiler.lines(function)))
 
 
+def cmd_widgets(args: argparse.Namespace) -> None:
+    from etlib import blueprint, widgets
+
+    print("\n".join(widgets.Layout(blueprint.export_json(Path(args.asset))).lines()))
+
+
 def cmd_disasm(args: argparse.Namespace) -> None:
     try:
         from etlib.disasm import Disassembler
@@ -651,6 +657,10 @@ def main() -> None:
     p.add_argument("asset", help=".uasset file, e.g. BRMK's .../UI/Menu/Widgets/WBP_Menu.uasset")
     p.add_argument("function", nargs="*", help="only these functions or events")
     p.set_defaults(func=cmd_blueprint)
+
+    p = sub.add_parser("widgets", help="a widget Blueprint's layout: its widgets, slots and properties")
+    p.add_argument("asset", help=".uasset file, e.g. BRMK's .../UI/BrickEditor/WBP_BrickEditor.uasset")
+    p.set_defaults(func=cmd_widgets)
 
     args = parser.parse_args()
     args.func(args)

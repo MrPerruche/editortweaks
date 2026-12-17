@@ -27,6 +27,7 @@ pub mod component_collision;
 pub mod connectors_ism;
 pub mod console_variable;
 pub mod cooked_meshes;
+pub mod default_mode;
 pub mod display_name;
 #[cfg(feature = "vehicle-menu")]
 pub mod drag_ghost;

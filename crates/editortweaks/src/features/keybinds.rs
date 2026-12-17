@@ -301,6 +301,24 @@ pub static QUICK_IMPORT: Keybind = Keybind::file_menu(
     "/Game/BrickRigs/UI/Textures/Icons/T_ImportFile.T_ImportFile",
 );
 
+/// Goes to the editor mode where bricks are selected and edited, the game's own (`editor_modes`). A
+/// button of the editor's bottom bar; no key by default.
+pub static MODE_SELECT: Keybind = Keybind::bar(
+    "EditorTweaks_ModeSelect",
+    "Select",
+    "Select and edit bricks, as the game's editor does.",
+    "/Game/BrickRigs/UI/Textures/Icons/T_Select.T_Select",
+);
+
+/// Goes to the editor mode where references are selected instead of bricks (`references`). A button
+/// of the editor's bottom bar; no key by default.
+pub static MODE_REFERENCES: Keybind = Keybind::bar(
+    "EditorTweaks_ModeReferences",
+    "References",
+    "Select and edit the reference images and models, also through bricks. Bricks can't be selected meanwhile.",
+    "/Game/BrickRigs/UI/Textures/Icons/T_NoImage.T_NoImage",
+);
+
 /// The Tools section's keybinds (with coop's).
 const TOOLS: &[&Keybind] = &[
     &EXPORT_MODEL,
@@ -312,7 +330,12 @@ const TOOLS: &[&Keybind] = &[
 
 /// Every keybind, by section, in the order the settings list them. The sections are the
 /// changelog's headers (those having keys).
-static SECTIONS: [Section; 6] = [
+static SECTIONS: [Section; 7] = [
+    Section {
+        name: "IC_EditorTweaks_Modes",
+        title: "Editor modes",
+        keybinds: &[&MODE_SELECT, &MODE_REFERENCES],
+    },
     Section {
         name: "IC_EditorTweaks_FastEditing",
         title: "Fast editing",
@@ -368,12 +391,12 @@ struct Section {
 
 /// The keybinds of the editor menu, in its order.
 pub fn menu_keybinds() -> impl Iterator<Item = &'static Keybind> {
-    all().filter(|keybind| keybind.menu_icon.is_some() && !keybind.in_file_menu)
+    all().filter(|keybind| matches!(keybind.button, Some((Place::Menu, _))))
 }
 
 /// The keybinds added to the game's File menu, in their order there.
 pub fn file_menu_keybinds() -> impl Iterator<Item = &'static Keybind> {
-    all().filter(|keybind| keybind.menu_icon.is_some() && keybind.in_file_menu)
+    all().filter(|keybind| matches!(keybind.button, Some((Place::FileMenu, _))))
 }
 
 /// The editor menu's category, once made (see [`menu_keybinds`]).
@@ -403,6 +426,17 @@ const MENU_LABEL: &str = "Editor tweaks";
 const MENU_NAME: &str = "IC_EditorTweaks_Menu";
 const MENU_ICON: &str = "/Game/BrickRigs/UI/Textures/Icons/T_VehicleEditor.T_VehicleEditor";
 
+/// Where a keybind's button is in the editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The mod's menu in the top bar.
+    Menu,
+    /// The game's File menu there.
+    FileMenu,
+    /// Only the bars, where a feature puts it (`editor_menu::add_bar_row`).
+    Bar,
+}
+
 /// A key of the mod, which players can rebind in the game's input settings.
 pub struct Keybind {
     /// The action's name: its row's in the input tables, which the game saves bindings under
@@ -413,10 +447,8 @@ pub struct Keybind {
     description: &'static str,
     /// Its default keys: `FKey` names, after the modifier keys each needs (see [`DefaultKey`]).
     keys: &'static [&'static str],
-    /// For an entry of the editor menu (or of the File menu): its icon's path there.
-    menu_icon: Option<&'static str>,
-    /// An entry of the game's File menu rather than of the editor menu.
-    in_file_menu: bool,
+    /// For one that's also a button of the editor's: where, and its icon's path.
+    button: Option<(Place, &'static str)>,
     /// The action's name, once in the game's input tables.
     action: OnceLock<FName>,
 }
@@ -433,8 +465,7 @@ impl Keybind {
             label,
             description,
             keys,
-            menu_icon: None,
-            in_file_menu: false,
+            button: None,
             action: OnceLock::new(),
         }
     }
@@ -453,8 +484,7 @@ impl Keybind {
             label,
             description,
             keys,
-            menu_icon: Some(icon),
-            in_file_menu: false,
+            button: Some((Place::Menu, icon)),
             action: OnceLock::new(),
         }
     }
@@ -473,8 +503,25 @@ impl Keybind {
             label,
             description,
             keys,
-            menu_icon: Some(icon),
-            in_file_menu: true,
+            button: Some((Place::FileMenu, icon)),
+            action: OnceLock::new(),
+        }
+    }
+
+    /// An action made for a button of the editor's bars (`editor_menu::add_bar_row`), shown there
+    /// with the texture at the path `icon`. No key by default.
+    const fn bar(
+        name: &'static str,
+        label: &'static str,
+        description: &'static str,
+        icon: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            label,
+            description,
+            keys: &[],
+            button: Some((Place::Bar, icon)),
             action: OnceLock::new(),
         }
     }
@@ -991,6 +1038,9 @@ fn prepare_action(keybind: &Keybind) -> Result<PreparedAction, String> {
             .iter()
             .map(|key| DefaultKey::parse(key).chord())
             .collect::<Result<_, String>>()?,
-        menu_icon: keybind.menu_icon.map(kismet::string_to_name).transpose()?,
+        menu_icon: keybind
+            .button
+            .map(|(_, icon)| kismet::string_to_name(icon))
+            .transpose()?,
     })
 }

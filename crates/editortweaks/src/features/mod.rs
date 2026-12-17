@@ -28,6 +28,7 @@ mod editor_floor;
 mod editor_frame;
 mod editor_lighting;
 mod editor_menu;
+mod editor_modes;
 mod free_pitch;
 mod gun_preview;
 mod hello;
@@ -67,6 +68,8 @@ mod view_modes;
 pub static ALL: &[&dyn Feature] = &[
     &hello::Hello,
     &keybinds::Keybinds,
+    // Before the features asking which mode is on: they get the same answer for a whole frame.
+    &editor_modes::EditorModes,
     &property_limits::PropertyLimits,
     &precise_sliders::PreciseSliders,
     &slider_formulas::SliderFormulas,

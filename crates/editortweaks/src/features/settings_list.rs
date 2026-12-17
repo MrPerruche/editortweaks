@@ -6,7 +6,8 @@
 //! (`Properties.Settings.Gameplay`, ...), the editor's side panel for `Properties.Editor` when
 //! nothing is selected. Once the game listed its rows, each listing of ours ([`add`]) whose tag the
 //! panel asked for adds its sections, in the order they were added. A listing added by [`replace`]
-//! lists its sections instead of all that, while it says so. Rows are made with [`row`] and
+//! lists its sections instead of all that, while it says so, and [`only`] leaves just the sections
+//! of ours with the titles it names, while it says so. Rows are made with [`row`] and
 //! [`setting_row`] (`game::property_reflection`). Each new set of tags the list is asked for is
 //! logged once, to check the tags after a game update.
 //!
@@ -64,6 +65,14 @@ struct Listing {
     shown: Once,
 }
 
+/// The titles of the only sections listed for a tag at times ([`only`]).
+#[derive(Clone, Copy)]
+struct Only {
+    tag: FName,
+    titles: &'static [&'static str],
+    when: fn() -> bool,
+}
+
 /// A section title's text, made once per title.
 struct Title {
     name: &'static str,
@@ -82,6 +91,7 @@ static ORIGINAL: OnceLock<ReflectFn> = OnceLock::new();
 static HOOKED: OnceLock<Result<(), String>> = OnceLock::new();
 /// Kept for the whole game: the game holds references to the rows' properties.
 static LISTINGS: Mutex<Vec<&'static Listing>> = Mutex::new(Vec::new());
+static ONLY: Mutex<Vec<Only>> = Mutex::new(Vec::new());
 /// Kept for the whole game, as the listings using them.
 static TITLES: Mutex<Vec<&'static Title>> = Mutex::new(Vec::new());
 /// The sets of tags the list was asked for (by their names' indices), each logged once.
@@ -226,6 +236,22 @@ pub fn replace(tag: &str, sections: Vec<Section>, when: fn() -> bool) -> Result<
     add_listing(tag, sections, Some(when))
 }
 
+/// Lists only our sections titled `titles` (added with [`add`]) wherever a panel asks the settings
+/// list for `tag` while `when` says so: not the game's rows, nor our other sections. Sections of
+/// [`replace`] still come before that. After engine init.
+pub fn only(tag: &str, titles: &'static [&'static str], when: fn() -> bool) -> Result<(), String> {
+    install()?;
+    let only = Only {
+        tag: kismet::string_to_name(tag)?,
+        titles,
+        when,
+    };
+    ONLY.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(only);
+    Ok(())
+}
+
 fn add_listing(
     tag: &str,
     sections: Vec<Section>,
@@ -330,7 +356,20 @@ unsafe extern "C" fn reflect(user_settings: *const c_void, reflection: *mut Refl
             .copied()
             .find(|&listing| shown(listing) && listing.replacing.is_some_and(|when| when()));
         if let Some(listing) = replacing {
-            list(rows, reflection, listing);
+            list(rows, reflection, listing, None);
+            return;
+        }
+        // Copied out, as the listings.
+        let only = ONLY.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let only = only
+            .iter()
+            .find(|only| (*reflection).shows(&only.tag) && (only.when)());
+        if let Some(only) = only {
+            for listing in listings {
+                if listing.replacing.is_none() && shown(listing) {
+                    list(rows, reflection, listing, Some(only.titles));
+                }
+            }
             return;
         }
         list_reworked(reflection, || {
@@ -340,7 +379,7 @@ unsafe extern "C" fn reflect(user_settings: *const c_void, reflection: *mut Refl
         });
         for listing in listings {
             if listing.replacing.is_none() && shown(listing) {
-                list(rows, reflection, listing);
+                list(rows, reflection, listing, None);
             }
         }
     }
@@ -530,8 +569,11 @@ unsafe fn own_units(row: *mut c_void, update: &mut dyn FnMut()) {
 ///
 /// # Safety
 /// `reflection` must be the reflection the game is filling. Game thread only.
-unsafe fn list(rows: &Rows, reflection: *mut Reflection, listing: &Listing) {
+unsafe fn list(rows: &Rows, reflection: *mut Reflection, listing: &Listing, only: Option<&[&str]>) {
     for (title, section) in &listing.sections {
+        if only.is_some_and(|titles| !titles.contains(&title.name)) {
+            continue;
+        }
         let listed: Vec<&Row> = section.iter().filter(|row| row.is_listed()).collect();
         if listed.is_empty() {
             continue;

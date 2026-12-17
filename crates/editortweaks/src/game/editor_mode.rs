@@ -90,6 +90,11 @@ pub fn selector() -> Result<Selector, String> {
 }
 
 impl Selector {
+    /// Offset of `SelectObjects` in an editor mode's table of virtual functions.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
     /// Makes `objects` the selection of the editor whose current mode is `mode`, or adds them to it
     /// (`add`; then none may be selected already, or they may be unselected instead), like a click
     /// with or without the add key does. No objects and not adding: nothing stays selected.

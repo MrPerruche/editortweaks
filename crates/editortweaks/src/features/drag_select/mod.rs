@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, TryLockError};
 use brickrust::ue::coreuobject::UObjectBase;
 
 use super::editor_buttons::{self, Button, Click, Press};
+use super::editor_modes;
 use super::keybinds;
 use super::mouse_moves::{self, Handling, Movement, Pointer};
 use crate::framework::settings::{Alternative, Choice};
@@ -352,11 +353,15 @@ impl State {
         }
     }
 
-    /// Starts a box in `editor` at the mouse, if it's in its default mode; whether it did.
+    /// Starts a box in `editor` at the mouse, if it's in its default mode and the mod's mode is about
+    /// bricks; whether it did.
     ///
     /// # Safety
     /// `editor` must be a live editor. Game thread only.
     unsafe fn start(&mut self, game: &Game, editor: *mut UObjectBase) -> bool {
+        if !editor_modes::is_about_bricks() {
+            return false;
+        }
         // SAFETY: per the contract; the controller is live if not null.
         unsafe {
             if game.modes.default_mode(editor).is_none() {

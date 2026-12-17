@@ -1,0 +1,10 @@
+[package]
+name = "editor_modes"
+description = "Which of the mod's editor modes is on, and the game's name set as plain data (no game code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: pure logic, so `cargo test -p editor_modes` runs anywhere.
+[dependencies]

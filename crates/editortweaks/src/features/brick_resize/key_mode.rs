@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::features::keybinds;
+use crate::features::{editor_modes, keybinds};
 use crate::framework::settings::{Alternative, Choice};
 use crate::platform::keyboard;
 
@@ -52,9 +52,13 @@ pub(super) static KEY_MODE: Choice = Choice::new(
 
 static TAP: Mutex<Tap> = Mutex::new(Tap::new());
 
-/// Whether fast editing is on now: the key is held, or (with the key a toggle) it was tapped on.
+/// Whether fast editing is on now: the key is held, or (with the key a toggle) it was tapped on, in
+/// a mode of the editor that's about bricks (`editor_modes`).
 /// Game thread only, like [`keybinds::Keybind::is_held`].
 pub fn is_on() -> bool {
+    if !editor_modes::is_about_bricks() {
+        return false;
+    }
     if keybinds::RESIZE_BRICKS.is_held() {
         return true;
     }
