@@ -81,9 +81,12 @@ pub struct Picker {
     delegate_size: usize,
     /// Byte offset of `Execute` in the delegate instance's virtual table.
     execute: usize,
-    /// The mode's offset in the browser, and `EUGCBrowserMode::ArrayProperty`.
+    /// The mode's offset in the browser, and `EUGCBrowserMode`'s `ArrayProperty`, `Spawn` and
+    /// `Open`.
     mode: usize,
     array_mode: u8,
+    spawn_mode: u8,
+    open_mode: u8,
 }
 
 /// The vehicles picked in an open picker, only valid while the game doesn't run.
@@ -134,6 +137,10 @@ impl Picker {
                 read(limit.address.add(LIMIT_COUNT_AT)),
             )
         };
+        let mode_value = |entry: &str| {
+            u8::try_from(reflection::enum_value("EUGCBrowserMode", entry)?)
+                .map_err(|_| "EUGCBrowserMode isn't one byte".to_string())
+        };
         let array = narrow(ARRAY);
         let found = Self {
             // SAFETY: the function `ClearItems` calls with its browser, using what it returns as
@@ -146,11 +153,9 @@ impl Picker {
             delegate_size: wide(DELEGATE_SIZE),
             execute: narrow(EXECUTE),
             mode,
-            array_mode: u8::try_from(reflection::enum_value(
-                "EUGCBrowserMode",
-                "EUGCBrowserMode::ArrayProperty",
-            )?)
-            .map_err(|_| "EUGCBrowserMode isn't one byte")?,
+            array_mode: mode_value("EUGCBrowserMode::ArrayProperty")?,
+            spawn_mode: mode_value("EUGCBrowserMode::Spawn")?,
+            open_mode: mode_value("EUGCBrowserMode::Open")?,
         };
         // One array, read the same way everywhere: a `TArray`'s count is at +8.
         let offsets = [
@@ -169,6 +174,18 @@ impl Picker {
             return Err("the picked vehicles aren't laid out as expected".into());
         }
         Ok(found)
+    }
+
+    /// Whether `browser` was opened to spawn or open vehicles: the only modes where the game has
+    /// its buttons managing them (Duplicate, Delete, ...). The others import, save over, upload or
+    /// pick one.
+    ///
+    /// # Safety
+    /// `browser` must be a live vehicle browser. Game thread only.
+    pub unsafe fn manages_vehicles(&self, browser: *const UObjectBase) -> bool {
+        // SAFETY: per the contract; read where the game's own code reads it.
+        let mode = unsafe { browser.cast::<u8>().add(self.mode).read() };
+        mode == self.spawn_mode || mode == self.open_mode
     }
 
     /// The vehicles picked in `browser`, if it was opened to pick several.

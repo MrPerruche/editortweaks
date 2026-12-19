@@ -42,6 +42,7 @@ use crate::game::kismet;
 use crate::game::menu::{
     self, AddPropertiesFn, ButtonGrid, Menus, OpenMenuFn, RemoveUnusedButtonsFn, WindowManager,
 };
+use crate::game::own_icon;
 use crate::game::property_reflection::{Label, List, Value};
 use crate::game::row_layout::{self, RowLayout, Widened};
 use crate::game::text::Text;
@@ -347,13 +348,10 @@ pub fn open(dialog: &'static Dialog) {
 }
 
 /// The button's text and the page's title.
-const TITLE: &str = "Editor tweaks";
+const TITLE: &str = crate::MENU_TITLE;
 
 /// Our category: a gameplay tag the game doesn't know, which only our page asks for.
 const CATEGORY: &str = "Properties.Settings.EditorTweaks";
-
-/// The button's icon.
-const ICON: &str = "/Game/BrickRigs/UI/Textures/Icons/T_VehicleEditor.T_VehicleEditor";
 
 /// Our page: the game's gameplay settings page, listing our category instead.
 const PAGE: &str = "/Game/BrickRigs/UI/Menu/Settings/WBP_GameplaySettings.WBP_GameplaySettings_C";
@@ -548,7 +546,7 @@ fn start() -> Result<(), String> {
     let _ = OURS.set(Ours {
         category: kismet::string_to_name(CATEGORY)?,
         title: kismet::string_to_text(TITLE)?,
-        icon: kismet::string_to_name(ICON)?,
+        icon: own_icon::path()?,
         page: kismet::string_to_name(PAGE)?,
         context: kismet::string_to_name(CONTEXT)?,
         dialogs: dialog_names,

@@ -393,6 +393,8 @@ pub struct Browsers {
     entry_widgets: usize,
     /// `UPopupWidget::GetPopupContainer()`: null once the popup is closed.
     popup_container: Getter<*mut UObjectBase>,
+    /// `UPopupContainerWidget::PopupParams`: null once the container lets go of its popup.
+    container_params: usize,
     /// `UPagedListWidget::GetSelectedEntryWidget()`: the row the game has selected.
     selected_entry: Getter<*mut UObjectBase>,
     /// `UPopupWidget::GetButtonPanel()`: the left panel the browser makes its buttons in.
@@ -419,6 +421,8 @@ impl Browsers {
             reflection::find_class("PagedListWidget").ok_or("class PagedListWidget not found")?;
         let popup_class =
             reflection::find_class("PopupWidget").ok_or("class PopupWidget not found")?;
+        let container_class = reflection::find_class("PopupContainerWidget")
+            .ok_or("class PopupContainerWidget not found")?;
         let string = size_of::<FString>() as i32;
         // SAFETY: a live class record; property records live as long as it.
         let query_type = unsafe {
@@ -472,6 +476,12 @@ impl Browsers {
                 0x10,
             )?,
             popup_container: Getter::find(popup_class, "GetPopupContainer", "ObjectProperty")?,
+            container_params: reflection::field_offset(
+                container_class,
+                "PopupParams",
+                "ObjectProperty",
+                8,
+            )?,
             selected_entry: Getter::find(list_class, "GetSelectedEntryWidget", "ObjectProperty")?,
             button_panel: Getter::find(popup_class, "GetButtonPanel", "ObjectProperty")?,
             entry_selected,
@@ -617,6 +627,28 @@ impl Browsers {
     pub unsafe fn is_open(&self, browser: *mut UObjectBase) -> bool {
         // SAFETY: per the contract.
         unsafe { !self.popup_container.call(browser).is_null() }
+    }
+
+    /// Whether the browser's container is letting go of it (`UPopupContainerWidget::
+    /// UninitializePopup`, BRMK 0x3F6130, game 0xEFDE80): it forgets the popup's params, empties its
+    /// button panel (`RemoveUnusedButtons`, with none used) and only then removes the browser. The
+    /// container is kept for the next popup, with any button added to its panel meanwhile.
+    ///
+    /// # Safety
+    /// `browser` must be a live vehicle browser. Game thread only.
+    pub unsafe fn is_closing(&self, browser: *mut UObjectBase) -> bool {
+        // SAFETY: per the contract; the getter returns a live container or null, the offset is its
+        // class's, reflected.
+        unsafe {
+            let container = self.popup_container.call(browser);
+            !container.is_null()
+                && container
+                    .cast::<u8>()
+                    .add(self.container_params)
+                    .cast::<*mut UObjectBase>()
+                    .read()
+                    .is_null()
+        }
     }
 
     /// Whether the browser filters by a search text or tags (it then lists matches from every

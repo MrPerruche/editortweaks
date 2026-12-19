@@ -1,6 +1,6 @@
 //! Our buttons in the vehicle browser's left panel, after the game's (Local and Subscribed lists): New folder
-//! while nothing is selected (the folder made is selected, to name it in the side panel:
-//! `details`); for the selected vehicle or folder tile Pin / Unpin, Delete folder for a folder; where
+//! while nothing is selected, in the menus spawning and opening vehicles only (the folder made is
+//! selected, to name it in the side panel: `details`); for the selected vehicle or folder tile Pin / Unpin, Delete folder for a folder; where
 //! the menu picks a list of vehicles (the server's whitelist), Select all / Unselect all for a folder
 //! (`picker`).
 //! Moving is dragging (`drag`). The panel makes its buttons in `UpdateButtons`, then pools the
@@ -195,6 +195,13 @@ fn make(panel: *mut UObjectBase) {
     if !browser_panel {
         return;
     }
+    // The menu closes: its panel is emptied for the next popup using it (Edit info, a question...),
+    // which would show a button added now.
+    // SAFETY: as above.
+    if unsafe { browsers.is_closing(browser) } {
+        SHOWN.with_borrow_mut(Vec::clear);
+        return;
+    }
     // SAFETY: as above.
     MADE_FOR.set(Some(unsafe { browsers.query_type(browser) }));
     // Its buttons are made anew: ours from before may be pooled, or reused as the game's.
@@ -204,7 +211,8 @@ fn make(panel: *mut UObjectBase) {
     }
     // SAFETY: as above.
     let target = unsafe { target(browser) };
-    let folders = view_mode() != ViewMode::Off;
+    // SAFETY: as above.
+    let can_make = view_mode() != ViewMode::Off && unsafe { picker::manages_vehicles(browser) };
     let offer = match &target {
         // SAFETY: as above.
         Some(Target::Folder(path)) => unsafe { picker::offer(browser, path) },
@@ -213,7 +221,7 @@ fn make(panel: *mut UObjectBase) {
     let actions = with_state(|state| {
         let tree = state.tree();
         let mut actions = Vec::new();
-        if folders && target.is_none() {
+        if can_make && target.is_none() {
             actions.push(Action::NewFolder);
         }
         match &target {

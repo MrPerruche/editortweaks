@@ -35,6 +35,7 @@ use super::click_swap;
 use crate::framework::{hook, timings};
 use crate::game::input_table::{self, Action, InputTables, LoadAssetLibrariesFn};
 use crate::game::kismet;
+use crate::game::own_icon;
 use crate::game::player_input::{self, Chord, PlayerInputs};
 use crate::game::reflection;
 use crate::game::text::Text;
@@ -397,11 +398,10 @@ const EDITOR_CATEGORY: &str = "IC_BrickEditor";
 const CATEGORY_LABEL: &str = "Editor tweaks (mod)";
 const CATEGORY_NAME: &str = "IC_EditorTweaks";
 const TABLE_NAME: &str = "EditorTweaksInputTable";
-/// The editor menu's category: its name in the top bar, its object's and its icon's path. Not one of
-/// the settings' categories.
-const MENU_LABEL: &str = "Editor tweaks";
+/// The editor menu's category: its name in the top bar and its object's (its icon is the mod's).
+/// Not one of the settings' categories.
+const MENU_LABEL: &str = crate::MENU_TITLE;
 const MENU_NAME: &str = "IC_EditorTweaks_Menu";
-const MENU_ICON: &str = "/Game/BrickRigs/UI/Textures/Icons/T_VehicleEditor.T_VehicleEditor";
 
 /// A key of the mod, which players can rebind in the game's input settings.
 pub struct Keybind {
@@ -969,7 +969,7 @@ fn prepare() -> Result<Prepared, String> {
         table_name: kismet::string_to_name(TABLE_NAME)?,
         category: prepare_category(CATEGORY_NAME, CATEGORY_LABEL)?,
         menu: prepare_category(MENU_NAME, MENU_LABEL)?,
-        menu_icon: kismet::string_to_name(MENU_ICON)?,
+        menu_icon: own_icon::path()?,
         sections,
     })
 }

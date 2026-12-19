@@ -25,6 +25,18 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `browser` is where vehicles are managed (the menus spawning and opening them), not one
+/// to import, save or pick a vehicle. Also if that can't be told (logged at start).
+///
+/// # Safety
+/// `browser` must be the live browser. Game thread only.
+pub unsafe fn manages_vehicles(browser: *const UObjectBase) -> bool {
+    PICKER
+        .get()
+        // SAFETY: per the contract.
+        .is_none_or(|picker| unsafe { picker.manages_vehicles(browser) })
+}
+
 /// What can be done with a folder's vehicles.
 #[derive(Clone, Copy, Default)]
 pub struct Offer {

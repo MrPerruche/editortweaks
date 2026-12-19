@@ -73,6 +73,7 @@ pub mod numeric_property;
 pub mod object_order;
 pub mod outline;
 pub mod outline_cases;
+pub mod own_icon;
 #[cfg(feature = "vehicle-menu")]
 pub mod page_selector;
 pub mod penetration;
@@ -90,6 +91,7 @@ pub mod row_layout;
 pub mod scalable_brick;
 pub mod scene_component;
 pub mod scene_view;
+pub mod seat_camera;
 pub mod slate;
 pub mod slider;
 pub mod slider_drag;
