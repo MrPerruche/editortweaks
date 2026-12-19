@@ -753,10 +753,10 @@ fn stability(axis: centers::Axis, behind: f64, unit: &str) -> String {
     if behind.abs() < 0.005 {
         return format!("On the center of mass: neutral in {axis}");
     }
-    let (distance, side, verdict) = if behind > 0.0 {
-        (behind, "behind", "stable")
+    let (distance, side) = if behind > 0.0 {
+        (behind, "behind")
     } else {
-        (-behind, "ahead of", "unstable")
+        (-behind, "ahead of")
     };
     format!("{distance:.2} {unit} {side} the center of mass.")
 }

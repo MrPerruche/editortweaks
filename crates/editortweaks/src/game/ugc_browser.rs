@@ -18,7 +18,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::uclass::UClass;
 
 use crate::framework::hook;
-use crate::framework::sig::{CodeShape, FunctionSig, StringRefSig};
+use crate::framework::sig::{FunctionSig, InnerShape, StringRefSig};
 use crate::game::property_reflection::ReflectFn;
 use crate::game::reflection::{self, Function, Getter, NativeThunk, Parameters, SingleCall};
 use crate::game::slider_text::FString;
@@ -291,24 +291,21 @@ pub fn hook_query_complete(
 }
 
 /// `OnUGCQueryComplete`'s copy of the results into the browser: the copy constructor's call, then
-/// both pointers step by the row size (the immediates), then the count goes down.
-const COPY_LOOP: CodeShape = CodeShape {
+/// both pointers step by the row size (the immediates), then the count goes down. At +0x97 in game
+/// 1.11.8.
+const COPY_LOOP: InnerShape = InnerShape {
     name: "OnUGCQueryComplete's copy loop",
+    function: "UUGCBrowserWidget::OnUGCQueryComplete",
     shape: "e8 ?? ?? ?? ?? 48 81 c3 ?? ?? ?? ?? 48 81 c7 ?? ?? ?? ?? 83 ed 01",
+    within: 0x140,
 };
 /// Where [`COPY_LOOP`] holds the target's step (`add rbx, size`).
 const COPY_LOOP_STEP: usize = 8;
-/// How far into `OnUGCQueryComplete` the loop is looked for (game 1.11.8: at +0x97).
-const COPY_LOOP_WITHIN: usize = 0x140;
 
 /// The distance between rows in the game's result arrays, read from `OnUGCQueryComplete`'s code
 /// (the struct isn't reflected under that name; the item widget's reflected copy must match it).
 pub fn result_stride() -> Result<usize, String> {
-    let function = QUERY_COMPLETE.resolve()?;
-    let at = (0..COPY_LOOP_WITHIN)
-        .map(|offset| function.wrapping_add(offset))
-        .find(|&address| COPY_LOOP.matches(address))
-        .ok_or_else(|| format!("{} not found", COPY_LOOP.name))?;
+    let at = COPY_LOOP.find(QUERY_COMPLETE.resolve()?)?;
     // SAFETY: the shape matched covers the immediate.
     let step = unsafe { at.add(COPY_LOOP_STEP).cast::<u32>().read_unaligned() };
     Ok(step as usize)

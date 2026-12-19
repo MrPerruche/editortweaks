@@ -68,6 +68,55 @@ fn string_to_text_conversion() -> Result<Conversion, String> {
 
 const TEXT_LIBRARY: &str = "KismetTextLibrary";
 
+/// The game's own text `key` of its string table `table` (`Content/Localization/StringTables/
+/// <table>.csv`), in the player's language: `UKismetTextLibrary::TextFromStringTable`, once
+/// `UKismetStringTableLibrary::IsRegisteredTableEntry` says it's there (a missing one would show as
+/// an error text). Walks every object: not for often. Game thread only, after engine init.
+pub fn table_text(table: &str, key: &str) -> Result<Text, String> {
+    const TABLES: &str = "KismetStringTableLibrary";
+    let table_name = string_to_name(table)?;
+    let key_string = OwnedFString::new(key);
+    let call = |library, defaults, function, kind, size| -> Result<(Parameters, usize), String> {
+        let class = reflection::find_class(library).ok_or(format!("class {library} not found"))?;
+        let defaults = reflection::find_object(defaults, library)
+            .ok_or(format!("{library}'s default object not found"))?;
+        let function = Function::find(class, function)?;
+        let name_at = function.parameter("TableId", "NameProperty", size_of::<FName>() as i32)?;
+        let key_at = function.parameter("Key", "StrProperty", size_of::<FString>() as i32)?;
+        let result = function.parameter("ReturnValue", kind, size)?;
+        let mut parameters = Parameters::new();
+        // SAFETY: a static function called on its library's default object, on the game thread (the
+        // contract); both parameters go at their reflected offsets, the key a bitwise copy of a
+        // string of ours that outlives the call, which only reads it (`const FString&`).
+        unsafe {
+            reflection::put(&mut parameters, name_at, table_name);
+            reflection::put(&mut parameters, key_at, key_string.as_ptr().read());
+            function.call(defaults, &mut parameters);
+        }
+        Ok((parameters, result))
+    };
+    let (found, result) = call(
+        TABLES,
+        "Default__KismetStringTableLibrary",
+        "IsRegisteredTableEntry",
+        "BoolProperty",
+        1,
+    )?;
+    // SAFETY: the call wrote its `bool` there.
+    if unsafe { reflection::take::<u8>(&found, result) } == 0 {
+        return Err(format!("no text {key} in the string table {table}"));
+    }
+    let (made, result) = call(
+        TEXT_LIBRARY,
+        "Default__KismetTextLibrary",
+        "TextFromStringTable",
+        "TextProperty",
+        size_of::<Text>() as i32,
+    )?;
+    // SAFETY: the result is a TextProperty, an FText holding one reference: now ours.
+    Ok(unsafe { reflection::take(&made, result) })
+}
+
 /// `UKismetTextLibrary`'s conversions between strings and texts, found once to be used often
 /// (finding them walks every object).
 pub struct Texts {
