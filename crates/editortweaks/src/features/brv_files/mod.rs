@@ -11,8 +11,11 @@
 //!   only saved vehicles, so the file is copied to `Vehicles\ET_Import\Vehicle.brv` for the
 //!   (synchronous) load and that folder deleted right after (and at start-up, if a crash left it).
 //!
-//! Each shows a notification of how it went (and logs it); the game tells about a file it refuses.
+//! Each shows a notification of how it went (and logs it). The game says nothing about a file it
+//! refuses, so when an import adds no brick, the reason the game gives when such a file doesn't
+//! spawn is shown the way it does then ([`refusal`]).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -27,6 +30,8 @@ use crate::game::brick_editor;
 use crate::game::editor_file::{EditorFile, FileInfo};
 use crate::game::editor_import::ImportAction;
 use crate::game::editor_save::SaveAction;
+use crate::game::editor_view::{self, Bricks};
+use crate::game::kismet;
 use crate::game::zoom_notification::{self, ZoomNotification};
 use crate::platform::{clipboard, file_dialog};
 use crate::prelude::*;
@@ -49,6 +54,9 @@ struct Game {
     file: EditorFile,
     /// Import, or why it wasn't found (Save and copy works without it).
     import: Result<ImportAction, String>,
+    /// The editor's bricks, to see whether an import added any; `None` (logged) if not found:
+    /// a file the game refuses isn't told then.
+    bricks: Option<Bricks>,
     /// Notifications; `None` (logged) if not found: only the log tells.
     notes: Option<ZoomNotification>,
 }
@@ -101,6 +109,9 @@ fn engine_init() -> Result<(), String> {
         save: SaveAction::find().inspect_err(|reason| log!("no Save and copy .brv: {reason}")),
         file: EditorFile::find()?,
         import: ImportAction::find().inspect_err(|reason| log!("no Import .brv file: {reason}")),
+        bricks: editor_view::bricks()
+            .inspect_err(|reason| log!("refused files won't be told: {reason}"))
+            .ok(),
         notes: zoom_notification::code()
             .and_then(zoom_notification::find)
             .inspect_err(|reason| log!("no notifications, only the log: {reason}"))
@@ -178,12 +189,28 @@ unsafe fn import(game: &Game, editor: *mut UObjectBase, picked: &Path) {
     let Ok(action) = &game.import else {
         return;
     };
+    // SAFETY: per the contract; only the count is kept.
+    let count = || {
+        let bricks = game.bricks.as_ref()?;
+        Some(unsafe { bricks.editor_objects(editor) }.len())
+    };
+    let before = count();
     let result = stage(picked).and_then(|()| {
         // SAFETY: per the contract.
         unsafe { action.import(editor, IMPORT_FOLDER) }
     });
     remove_import_folder();
     match result {
+        Ok(()) if before.is_some() && count() <= before => {
+            let refusal = refusal(first_byte(picked));
+            log!(
+                "Import .brv file: {} added nothing: {}",
+                picked.display(),
+                refusal.english
+            );
+            // SAFETY: per the contract.
+            unsafe { tell_refusal(game, &refusal) };
+        }
         Ok(()) => log!("Import .brv file: {} loaded", picked.display()),
         Err(reason) => {
             log!(
@@ -193,6 +220,77 @@ unsafe fn import(game: &Game, editor: *mut UObjectBase, picked: &Path) {
             // SAFETY: per the contract.
             unsafe { note(game, &format!("Not imported: {reason}")) };
         }
+    }
+}
+
+/// Why the game refused a file: its own text for it.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    /// The text's key in the string table [`TEXTS`].
+    key: &'static str,
+    /// What it reads in English, if the game's isn't found.
+    english: &'static str,
+}
+
+/// The string table with the reasons a vehicle didn't spawn.
+const TEXTS: &str = "Game";
+
+const CORRUPT: Refusal = Refusal {
+    key: "Name_PlayerSpawnResult_CorruptFile",
+    english: "File is corrupt",
+};
+const TOO_NEW: Refusal = Refusal {
+    key: "Name_PlayerSpawnResult_IncompatibleVersion",
+    english: "File was created with a newer game version",
+};
+
+/// Why a file starting with `first_byte` was refused (`None`: an empty file). That byte is the
+/// file's version: 0x12 for game 1.11.8, which refuses newer ones. Anything far past it is no
+/// version but another kind of file (text starts at 0x20), so corrupt rather than too new.
+fn refusal(first_byte: Option<u8>) -> Refusal {
+    match first_byte {
+        Some(0x13..0x20) => TOO_NEW,
+        _ => CORRUPT,
+    }
+}
+
+fn first_byte(file: &Path) -> Option<u8> {
+    let mut byte = [0];
+    std::fs::File::open(file)
+        .and_then(|mut file| file.read_exact(&mut byte))
+        .ok()
+        .map(|()| byte[0])
+}
+
+/// Shows `refusal` as the game tells why a vehicle didn't spawn, or as a plain notification if that
+/// fails.
+///
+/// # Safety
+/// Game thread only.
+unsafe fn tell_refusal(game: &Game, refusal: &Refusal) {
+    let Some(notes) = &game.notes else {
+        return;
+    };
+    let text = kismet::table_text(TEXTS, refusal.key).or_else(|reason| {
+        log!("the game's own text isn't used: {reason}");
+        kismet::string_to_text(refusal.english)
+    });
+    let shown = text.and_then(|text| {
+        // SAFETY: per the contract; the overlay is live when found, the text just made.
+        unsafe {
+            match notes.overlay() {
+                Some(overlay) => notes.show_failure(overlay, NOTE, text),
+                None => {
+                    text.release();
+                    Err("the HUD isn't showing".into())
+                }
+            }
+        }
+    });
+    if let Err(reason) = shown {
+        log!("no failure notification: {reason}");
+        // SAFETY: per the contract.
+        unsafe { note(game, refusal.english) };
     }
 }
 

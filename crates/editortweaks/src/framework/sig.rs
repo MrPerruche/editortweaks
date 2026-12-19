@@ -5,8 +5,9 @@
 //! So code added before the pattern in a game update doesn't break it, unlike "match + offset".
 //! Patterns must match exactly once; `et.py sigcheck` checks them against a new game build.
 //! A [`StringRefSig`] finds a function by a string constant it uses instead, a [`CodeShape`]
-//! checks a leaf function found another way (they aren't in `.pdata`), and a [`VtableSig`] finds a
-//! C++ class's virtual function table by the type name it reports.
+//! checks a leaf function found another way (they aren't in `.pdata`), an [`InnerShape`] finds code
+//! inside a function, and a [`VtableSig`] finds a C++ class's virtual function table by the type
+//! name it reports.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
@@ -250,6 +251,33 @@ impl CodeShape {
                     .zip(code)
                     .all(|(want, have)| want.is_none_or(|w| w == *have))
             })
+    }
+}
+
+/// Code looked for inside a function found another way, to read values from it. Keep the `name:
+/// "...", function: "...", shape: "...", within: N` shape: `et.py sigcheck` parses these
+/// declarations, and looks in the function of the [`FunctionSig`] called `function`.
+#[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]
+pub struct InnerShape {
+    pub name: &'static str,
+    pub function: &'static str,
+    pub shape: &'static str,
+    /// How far into the function the code may start.
+    pub within: usize,
+}
+
+#[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]
+impl InnerShape {
+    /// Where the code is in the function starting at `function`.
+    pub fn find(&self, function: *const u8) -> Result<*const u8, String> {
+        let code = CodeShape {
+            name: self.name,
+            shape: self.shape,
+        };
+        (0..self.within)
+            .map(|offset| function.wrapping_add(offset))
+            .find(|&address| code.matches(address))
+            .ok_or_else(|| format!("{} not found in {}", self.name, self.function))
     }
 }
 

@@ -10,7 +10,8 @@
 //!
 //! Any other notification works the same way, so [`ZoomNotification::show_text`] shows an
 //! arbitrary text under an arbitrary context name (a slot of its own), without an icon update: see
-//! its doc for what the icon then shows.
+//! its doc for what the icon then shows. [`ZoomNotification::show_failure`] shows one as the game
+//! tells why a vehicle didn't spawn (red, with the warning icon).
 
 use std::sync::OnceLock;
 
@@ -136,6 +137,32 @@ pub struct ZoomNotification {
     percent: u8,
     distance: u8,
     texts: Texts,
+    /// The failure notification's event, or why it wasn't found.
+    failure: Result<FailureEvent, String>,
+}
+
+/// `void UGameOverlayWidget::UpdateRestartFailedNotification(UHUDNotificationWidget* Widget, FText
+/// Message)` (BRMK 0x53FA60): the event `WBP_GameOverlay` answers with `InitializeNotification({
+/// Message, T_Warning }, 5 (Negative))`, as it does for a save that failed. Found 2026-12-19, see
+/// `docs/re/brv-save-import.md`.
+struct FailureEvent {
+    function: Function,
+    widget: usize,
+    message: usize,
+}
+
+impl FailureEvent {
+    fn find() -> Result<Self, String> {
+        let overlay = reflection::find_class("GameOverlayWidget")
+            .ok_or("class GameOverlayWidget not found")?;
+        let function = Function::find(overlay, "UpdateRestartFailedNotification")?;
+        let offsets = function.parameter_offsets(&["ObjectProperty", "TextProperty"])?;
+        Ok(Self {
+            function,
+            widget: offsets[0],
+            message: offsets[1],
+        })
+    }
 }
 
 // SAFETY: reflection records and game code living as long as the game; only used on the game
@@ -172,6 +199,7 @@ pub fn find(code: ZoomCode) -> Result<ZoomNotification, String> {
         percent: ui_library::value_type("Percent")?,
         distance: ui_library::value_type("DistanceAuto")?,
         texts: kismet::texts()?,
+        failure: FailureEvent::find(),
     })
 }
 
@@ -253,6 +281,47 @@ impl ZoomNotification {
             self.label(notification, text);
         }
         Ok(())
+    }
+
+    /// Shows `message` in the slot called `context` as the game tells why a vehicle didn't spawn:
+    /// red, with the warning icon. Gives up `message`'s reference. Fails if the overlay hides
+    /// notifications or the event wasn't found.
+    ///
+    /// # Safety
+    /// `overlay` must be the live overlay, `message` hold a live reference. Game thread only.
+    pub unsafe fn show_failure(
+        &self,
+        overlay: *mut UObjectBase,
+        context: &str,
+        message: Text,
+    ) -> Result<(), String> {
+        let shown = self
+            .failure
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|event| {
+                let context = self.names.name(context)?;
+                // SAFETY: per the contract; the notification is a live `UHUDNotificationWidget`, the
+                // name outlives the call, and both parameters go at their reflected offsets. The
+                // message goes in as is: the event copies it, ProcessEvent doesn't destroy it.
+                unsafe {
+                    let notification = (self.code.create)(overlay, &context, true);
+                    if notification.is_null() {
+                        return Err("the HUD hides notifications".into());
+                    }
+                    let mut parameters = Parameters::new();
+                    reflection::put(&mut parameters, event.widget, notification);
+                    reflection::put(
+                        &mut parameters,
+                        event.message,
+                        core::ptr::from_ref(&message).read(),
+                    );
+                    event.function.call_event(overlay, &mut parameters)
+                }
+            });
+        // SAFETY: per the contract; the copy passed above was bitwise and never released.
+        unsafe { message.release() };
+        shown
     }
 
     /// Sets the notification's text block to `text`.

@@ -10,6 +10,9 @@ Signatures are read straight from the Rust sources, so there's a single source o
 - our `CodeShape { name: "...", shape: "..." }` declarations (mode "Shape"): a leaf function's
   whole code, which the mod finds through a vtable at run time; at least one function (at a
   function boundary) must have it. Several identical ones are fine.
+- our `InnerShape { name: "...", function: "...", shape: "...", within: N }` declarations (mode
+  "Inner"): code starting within the first N bytes of the function the `FunctionSig` of that name
+  finds, like `framework::sig::InnerShape`.
 - our `VtableSig { name: "...", type_name: "...", length: N }` declarations (mode "Vtable"): the
   virtual function tables of exactly N functions whose entries 0, 2 and 3 load that ASCII type
   name, like `framework::sig::VtableSig`. Several (identical copies) are fine.
@@ -42,6 +45,11 @@ _CODE_SHAPE = re.compile(
     r'CodeShape\s*\{\s*name:\s*"(?P<name>[^"]+)",.*?shape:\s*"(?P<pattern>[^"]+)"',
     re.S,
 )
+_INNER_SHAPE = re.compile(
+    r'InnerShape\s*\{\s*name:\s*"(?P<name>[^"]+)",\s*function:\s*"(?P<function>[^"]+)",'
+    r'\s*shape:\s*"(?P<pattern>[^"]+)",\s*within:\s*(?P<within>0x[0-9A-Fa-f]+|\d+)',
+    re.S,
+)
 _VTABLE_SIG = re.compile(
     r'VtableSig\s*\{\s*name:\s*"(?P<name>[^"]+)",\s*type_name:\s*"(?P<type>[^"]+)",'
     r"\s*length:\s*(?P<length>\d+)",
@@ -58,6 +66,7 @@ class Signature:
     mode: str  # SignatureStart | Offset32 | Direct64
     pattern: str
     source: str  # file:line
+    function: str = ""  # mode Inner: the name of the signature of the function it's in
 
     def regex(self) -> re.Pattern[bytes]:
         parts = []
@@ -105,6 +114,18 @@ def find_signatures(roots: list[Path]) -> list[Signature]:
                 signatures.append(Signature(m["name"], 0, "StringRef", m["text"], source(m)))
             for m in _CODE_SHAPE.finditer(text):
                 signatures.append(Signature(m["name"], 0, "Shape", m["pattern"], source(m)))
+            for m in _INNER_SHAPE.finditer(text):
+                # The offset holds how far into the function the code may start.
+                signatures.append(
+                    Signature(
+                        m["name"],
+                        int(m["within"], 0),
+                        "Inner",
+                        m["pattern"],
+                        source(m),
+                        m["function"],
+                    )
+                )
             for m in _VTABLE_SIG.finditer(text):
                 # The pattern holds the type name, the offset the table's length.
                 signatures.append(
@@ -202,10 +223,27 @@ def resolve(image: PeImage, signature: Signature) -> list[int]:
     return targets
 
 
+def inner_matches(
+    image: PeImage, signature: Signature, signatures: list[Signature]
+) -> list[int]:
+    """Where an `InnerShape`'s code first is in the function it names (empty if neither is there)."""
+    for outer in signatures:
+        if outer.mode != "Function" or outer.name != signature.function:
+            continue
+        for start in resolve(image, outer):
+            for at in range(start, start + signature.offset) if start >= 0 else ():
+                if signature.regex().match(image.image, at):
+                    return [at]
+    return []
+
+
 def check(image: PeImage, signatures: list[Signature]) -> list[Result]:
     results = []
     for sig in signatures:
-        targets = resolve(image, sig)
+        if sig.mode == "Inner":
+            targets = inner_matches(image, sig, signatures)
+        else:
+            targets = resolve(image, sig)
         if sig.mode == "SignatureStart":
             function_ok = not targets or is_function_start(image, targets[0])
         elif sig.mode in ("Function", "StringRef"):

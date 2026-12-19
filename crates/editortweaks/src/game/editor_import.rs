@@ -2,9 +2,10 @@
 //! reflected `void ABrickPlayerController::EnterEditor(EUGCType, const FUGCFileInfo& InFileInfo,
 //! bool bImport, AActor*)` (BRMK 0x2A5840) with `bImport`, called through `ProcessEvent`. In the
 //! editor already, it loads the item additively (`UBrickEditorDefaultMode::LoadItem(Info, true)`):
-//! one undo step, no unsaved-changes question, the open vehicle's file info untouched, and the
-//! game's own error notification for a bad or too new file. Loading is synchronous. Found
-//! 2026-12-06 in BRMK 1.11.6, see `docs/re/brv-save-import.md`.
+//! one undo step, no unsaved-changes question, the open vehicle's file info untouched. Loading is
+//! synchronous. A bad or too new file adds nothing, and the game neither tells the player nor says
+//! so in the return value (seen in game 2026-12-19): the caller has to look whether bricks came.
+//! Found 2026-12-06 in BRMK 1.11.6, see `docs/re/brv-save-import.md`.
 //!
 //! The file info names a saved vehicle (`FileType` 1 `Saved`, `UGCType` 1 `Vehicle`, its folder's
 //! name as `LocalItemId`: values seen in game, `docs/re/references.md`). `FUGCFileInfo` has a
@@ -110,8 +111,8 @@ impl ImportAction {
     }
 
     /// Imports the bricks of the saved vehicle whose folder in `SavedRemastered\Vehicles` is
-    /// `local_id` into the vehicle open in `editor`. Returns once loaded (or refused: the game
-    /// tells the player).
+    /// `local_id` into the vehicle open in `editor`. Returns once loaded, or refused: `Ok` doesn't
+    /// tell which (see the module's doc).
     ///
     /// # Safety
     /// `editor` must be the live editor. Game thread only.

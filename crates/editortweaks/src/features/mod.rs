@@ -12,6 +12,7 @@ mod axis_permutations;
 mod brick_names;
 mod brick_resize;
 mod brv_files;
+mod camera_hold;
 mod camera_speed;
 mod camera_view;
 mod click_swap;
@@ -83,6 +84,7 @@ pub static ALL: &[&dyn Feature] = &[
     &camera_view::CameraView,
     &thruster_size::ThrusterSize,
     &camera_speed::CameraSpeed,
+    &camera_hold::CameraHold,
     &free_pitch::FreePitch,
     &editor_frame::EditorFrame,
     &ortho_view::OrthoView,
@@ -128,6 +130,7 @@ pub static SETTINGS: &[&[Section]] = &[
     #[cfg(feature = "vehicle-menu")]
     &vehicle_menu::SETTINGS,
     &PREVIEWS,
+    &camera_hold::SETTINGS,
     &coop::SETTINGS,
     &key_combos::SETTINGS,
     &update_check::SETTINGS,

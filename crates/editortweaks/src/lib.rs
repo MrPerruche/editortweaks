@@ -19,6 +19,18 @@ use brickworks::modinfo::ModInfo;
 /// `hello` feature warns when the running game reports a different version.
 pub const TARGET_GAME_VERSION: &CStr = c"1.11.8";
 
+/// The mod's name in the game's menus, with its version: "Editor tweaks 0.2" for 0.2.0, "Editor
+/// tweaks 0.2.1" for 0.2.1.
+pub const MENU_TITLE: &str = match env!("CARGO_PKG_VERSION_PATCH").as_bytes() {
+    b"0" => concat!(
+        "Editor tweaks ",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    ),
+    _ => concat!("Editor tweaks ", env!("CARGO_PKG_VERSION")),
+};
+
 /// Describes the mod to the loader (printed in `brickworks.txt`).
 #[unsafe(no_mangle)]
 pub extern "C" fn mod_info() -> ModInfo {
