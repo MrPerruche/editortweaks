@@ -63,6 +63,7 @@ pub mod menu;
 pub mod mesh_builder;
 pub mod mesh_component;
 pub mod mirror_mode;
+pub mod mirrored_copy;
 pub mod mirrored_size;
 pub mod move_mode;
 #[cfg(feature = "vehicle-menu")]

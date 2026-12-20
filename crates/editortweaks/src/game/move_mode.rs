@@ -415,6 +415,24 @@ impl MoveMode {
         }
     }
 
+    /// Puts `object` at `location`, `rotation` (pitch, yaw, roll): only the fields
+    /// [`Self::spawn`] reads.
+    ///
+    /// # Safety
+    /// `object` must be a live editor object. Game thread only.
+    pub unsafe fn set_spawn(&self, object: *mut UObjectBase, location: Vector, rotation: Vector) {
+        // SAFETY: per the contract; both offsets come from the game's own code reading them.
+        unsafe {
+            write(object, self.spawn_location, location);
+            write(object, self.spawn_rotation, rotation);
+        }
+    }
+
+    /// Where editor objects keep their spawn location and rotation.
+    pub fn spawn_offsets(&self) -> (usize, usize) {
+        (self.spawn_location, self.spawn_rotation)
+    }
+
     /// `EffectiveMoveLocation` and `Rotation`, where the flags make results close to them become
     /// them (see the module's documentation).
     ///
