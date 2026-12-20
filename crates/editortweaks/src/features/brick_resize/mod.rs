@@ -3529,11 +3529,10 @@ unsafe fn apply_spinner(game: &Game, editing: &mut SpinnerEditing, interactive: 
             };
             spinners.write(counterpart, &mirrored, changes, interactive);
             let (location, rotation) = if edit.turn != 0.0 {
-                let (location, turned) = mirror.mirrored_place(object, location, rotation, *axis);
-                let rotation = math::Quat::widen(turned).to_rotator();
-                (location, math::narrow(rotation))
+                precise_moves::mirrored(mirror, object, location, rotation, *axis)
             } else {
-                let location = mirror.mirrored_location(object, location, rotation, *axis);
+                let (location, _) =
+                    precise_moves::mirrored(mirror, object, location, rotation, *axis);
                 (location, other.rotation)
             };
             game.spawn.set(counterpart, location, rotation);
@@ -3575,8 +3574,8 @@ unsafe fn apply(game: &Game, resizing: &mut Resizing, size: Vector, interactive:
                 .and_then(|sizes| sizes.of_counterpart(counterpart, kept))
                 .unwrap_or(kept);
             game.sizes.resize(counterpart, size, interactive);
-            let mirrored =
-                mirror.mirrored_location(object, location, resizing.brick.rotation, *axis);
+            let (mirrored, _) =
+                precise_moves::mirrored(mirror, object, location, resizing.brick.rotation, *axis);
             game.spawn.set(counterpart, mirrored, other.rotation);
         }
     }

@@ -20,10 +20,14 @@
 //!
 //! The results replace the game's only where they agree with them to within the game's own
 //! rounding ([`ROTATION_MATCH`], [`LOCATION_MATCH`]): where the move isn't the plain one modeled
-//! here (mirror mode counterparts, moves the editor's bounds clamp), the game's result stays. Like
-//! the game, rotations and places a move leaves as they were stay exactly as they were. Only the
-//! editor changes: not how vehicles drive, and a vehicle saved this way loads the same without the
-//! mod.
+//! here (moves the editor's bounds clamp), the game's result stays. Like the game, rotations and
+//! places a move leaves as they were stay exactly as they were. Only the editor changes: not how
+//! vehicles drive, and a vehicle saved this way loads the same without the mod.
+//!
+//! Mirror mode's copies are computed from their source brick: the place it ends up stored at,
+//! mirrored in `f64` (`math::mirror`), so a copy is an exact mirror image, not one rounded on its
+//! own. The same goes for copies as they're created (`MirrorBrickEditorObject`) and those fast
+//! editing places ([`mirrored`]). Without what that needs, copies stay as the game computes them.
 //!
 //! How: `UBrickEditorMoveMode::SanitizeObjectTransform`, the last step of every brick's move, and
 //! `ApplyAccumulatedInput`, the fold, are hooked; their results are replaced after they run.
@@ -39,6 +43,8 @@ use brickrust::ue::coreuobject::UObjectBase;
 
 use crate::framework::{hook, timings};
 use crate::game::editor_object::Vector;
+use crate::game::mirror_mode::MirrorMode;
+use crate::game::mirrored_copy::{self, MirrorObjectFn, MovedCopies, TypeMirroring};
 use crate::game::move_mode::{
     self, Adjustment, ApplyInputFn, Move, MoveMode, MoveTransform, SanitizeFn, Sanitized,
 };
@@ -58,6 +64,14 @@ pub struct PreciseMoves;
 
 static ORIGINAL_SANITIZE: OnceLock<SanitizeFn> = OnceLock::new();
 static ORIGINAL_APPLY_INPUT: OnceLock<ApplyInputFn> = OnceLock::new();
+static ORIGINAL_MIRROR_OBJECT: OnceLock<MirrorObjectFn> = OnceLock::new();
+/// How brick types mirror, and what tells a moved copy, once found (after engine init).
+static MIRRORING: OnceLock<TypeMirroring> = OnceLock::new();
+static COPIES: OnceLock<MovedCopies> = OnceLock::new();
+/// How near its own place (per coordinate, cm or quaternion component) the game leaves a moved
+/// brick there (`game::move_mode`).
+const KEPT: f64 = 1e-4;
+
 /// Set once the offsets are checked against reflection; until then the hooks change nothing.
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +93,8 @@ struct Fold {
 /// the first few results left as the game computed them, with what they were computed from.
 static LOG_EXACT: Once = Once::new();
 static LOG_FOLD: Once = Once::new();
+static LOG_COPY: Once = Once::new();
+static LOG_CREATED: Once = Once::new();
 static MISMATCHES: AtomicU32 = AtomicU32::new(0);
 const LOGGED_MISMATCHES: u32 = 5;
 
@@ -104,8 +120,24 @@ impl Feature for PreciseMoves {
                 apply_input,
                 apply_input_detour as ApplyInputFn,
                 &ORIGINAL_APPLY_INPUT,
-            )
+            )?;
         }
+        // Without this one, copies are only created as the game rounds them.
+        let hooked = mirrored_copy::mirror_object(found).and_then(|target| {
+            // SAFETY: as above.
+            unsafe {
+                hook::install_typed(
+                    "UBrickEditorObject::MirrorBrickEditorObject",
+                    target,
+                    mirror_object_detour as MirrorObjectFn,
+                    &ORIGINAL_MIRROR_OBJECT,
+                )
+            }
+        });
+        if let Err(reason) = hooked {
+            log!("mirrored copies are created as the game computes them: {reason}");
+        }
+        Ok(())
     }
 
     fn on_engine_init(&self) {
@@ -116,6 +148,14 @@ impl Feature for PreciseMoves {
             }
             Ok(Err(reason)) => log!("inactive: {reason}"),
             Err(_) => {}
+        }
+        match TypeMirroring::find() {
+            Ok(found) => drop(MIRRORING.set(found)),
+            Err(reason) => log!("mirrored copies stay as the game computes them: {reason}"),
+        }
+        match MovedCopies::find() {
+            Ok(found) => drop(COPIES.set(found)),
+            Err(reason) => log!("moved mirrored copies stay as the game computes them: {reason}"),
         }
     }
 }
@@ -164,6 +204,115 @@ unsafe extern "C" fn apply_input_detour(mode: *mut UObjectBase) {
     }
 }
 
+unsafe extern "C" fn mirror_object_detour(object: *mut UObjectBase, axis: u32) {
+    let _span = timings::span("precise_moves::mirror_object_detour");
+    let original = *ORIGINAL_MIRROR_OBJECT
+        .get()
+        .expect("hook recorded before use");
+    // SAFETY: the game's own argument, a live editor object.
+    let before = found().map(|found| (found, unsafe { found.spawn(object) }));
+    // SAFETY: the original function with its own arguments.
+    unsafe {
+        timings::game("UBrickEditorObject::MirrorBrickEditorObject", || {
+            original(object, axis)
+        })
+    };
+    let (Some((found, (location, rotation))), Some(axis)) =
+        (before, mirrored_copy::axis_index(axis))
+    else {
+        return;
+    };
+    // SAFETY: as above.
+    unsafe {
+        let game = found.spawn(object);
+        let Some(exact) = exact_copy(object, location, rotation, axis) else {
+            return;
+        };
+        if exact.apart(&Place::stored(game.0, game.1)) > 1.0 {
+            log_copy_mismatch("a created", &exact, game);
+            return;
+        }
+        let (location, rotation) = exact.stored_as();
+        found.set_spawn(object, location, rotation);
+        LOG_CREATED.call_once(|| {
+            log!(
+                "first mirrored copy created in double precision: rotation {rotation:?} instead of \
+                 the game's {:?}, location {location:?} instead of {:?}",
+                game.1,
+                game.0
+            )
+        });
+    }
+}
+
+/// The mirror image of `object` if it's stored at `location`, `rotation` (pitch, yaw, roll), across
+/// the plane of `axis` (0 to 2), if it's known how its type mirrors.
+///
+/// # Safety
+/// `object` must be a live editor object. Game thread only.
+unsafe fn exact_copy(
+    object: *const UObjectBase,
+    location: Vector,
+    rotation: Vector,
+    axis: usize,
+) -> Option<Place> {
+    // SAFETY: per the contract.
+    let (location, rotation) = unsafe {
+        MIRRORING
+            .get()?
+            .mirrored(object, location, rotation, axis)?
+    };
+    Some(Place { location, rotation })
+}
+
+/// Where the mirror mode copy of `object` goes if `object` is stored at `location`, `rotation`
+/// (pitch, yaw, roll), across the plane of `axis` (1 to 3, see `MirrorMode::axis`): its exact mirror
+/// image, or the game's where they don't agree.
+///
+/// # Safety
+/// `object` must be a live editor object, `axis` 1 to 3. Game thread only.
+pub unsafe fn mirrored(
+    mirror: &MirrorMode,
+    object: *mut UObjectBase,
+    location: Vector,
+    rotation: Vector,
+    axis: u8,
+) -> (Vector, Vector) {
+    // SAFETY: per the contract.
+    let (game, exact) = unsafe {
+        let (place, turned) = mirror.mirrored_place(object, location, rotation, axis);
+        (
+            Place {
+                location: math::widen(place),
+                rotation: Quat::widen(turned),
+            },
+            mirrored_copy::axis_index(axis.into())
+                .and_then(|axis| exact_copy(object, location, rotation, axis)),
+        )
+    };
+    match exact {
+        Some(exact) if exact.apart(&game) <= 1.0 => exact.stored_as(),
+        Some(exact) => {
+            let game = game.stored_as();
+            log_copy_mismatch("an edited", &exact, game);
+            game
+        }
+        None => game.stored_as(),
+    }
+}
+
+/// Logs the first few mirrored copies left as the game computed them.
+fn log_copy_mismatch(which: &str, ours: &Place, (location, rotation): (Vector, Vector)) {
+    if MISMATCHES.fetch_add(1, Ordering::Relaxed) < LOGGED_MISMATCHES {
+        log!(
+            "{which} mirrored copy left as the game computed it: ours {:?} at {:?}, the game's \
+             {rotation:?} at {location:?}",
+            ours.rotation.to_rotator(),
+            ours.location
+        );
+    }
+}
+
 /// A place and rotation in `f64`.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
@@ -178,6 +327,14 @@ impl Place {
             location: math::widen(location),
             rotation: Quat::from_rotator(math::widen(rotation)),
         }
+    }
+
+    /// The location and rotator (pitch, yaw, roll) to store: the nearest `f32`s.
+    fn stored_as(&self) -> (Vector, Vector) {
+        (
+            math::narrow_settled(self.location),
+            math::narrow_settled(self.rotation.to_rotator()),
+        )
     }
 
     /// How far `self` is from `game`, as a share of how far it may be to replace it: at most 1 to
@@ -239,6 +396,30 @@ unsafe fn replace(
             place = unadjusted;
         }
     }
+    // A mirrored copy: the image of the place its source brick ends up stored at.
+    // SAFETY: per the contract; the source is a live editor object.
+    let copied = unsafe {
+        COPIES
+            .get()
+            .and_then(|copies| copies.source(mode, object))
+            .and_then(|(source, axis)| {
+                let (location, rotation) = found.spawn(source);
+                let moved = carried(
+                    &adjusted(&input, &current.adjustment),
+                    &reference,
+                    &Place::stored(location, rotation),
+                );
+                let (location, rotation) = kept_or_stored(
+                    &moved,
+                    [effective_location, Some(location)],
+                    [effective_rotation, Some(rotation)],
+                );
+                exact_copy(source, location, rotation, axis)
+            })
+    };
+    if let Some(copied) = copied {
+        place = copied;
+    }
     if place.apart(&game) > 1.0 {
         log_mismatch(
             "a move",
@@ -259,9 +440,14 @@ unsafe fn replace(
         out.location = math::narrow_settled(place.location);
     }
     if out.rotation != before.rotation || out.location != before.location {
-        LOG_EXACT.call_once(|| {
+        let (once, what) = if copied.is_some() {
+            (&LOG_COPY, "moved mirrored copy")
+        } else {
+            (&LOG_EXACT, "move")
+        };
+        once.call_once(|| {
             log!(
-                "first move computed in double precision: rotation {:?} instead of the game's \
+                "first {what} computed in double precision: rotation {:?} instead of the game's \
                  {:?}, location {:?} instead of {:?}",
                 out.rotation,
                 before.rotation,
@@ -270,6 +456,33 @@ unsafe fn replace(
             )
         });
     }
+}
+
+/// What's stored of a brick moved to `moved`, like `SanitizeObjectTransform` does: the first of
+/// `locations` and of `rotations` it's within [`KEPT`] of, else the nearest `f32`s.
+fn kept_or_stored(
+    moved: &Place,
+    locations: [Option<Vector>; 2],
+    rotations: [Option<Vector>; 2],
+) -> (Vector, Vector) {
+    let (location, rotation) = moved.stored_as();
+    let near = |kept: &Vector| {
+        (0..3).all(|axis| (f64::from(kept[axis]) - moved.location[axis]).abs() <= KEPT)
+    };
+    let same =
+        |kept: &Vector| Quat::from_rotator(math::widen(*kept)).distance(moved.rotation) <= KEPT;
+    (
+        locations
+            .into_iter()
+            .flatten()
+            .find(near)
+            .unwrap_or(location),
+        rotations
+            .into_iter()
+            .flatten()
+            .find(same)
+            .unwrap_or(rotation),
+    )
 }
 
 /// After the game folded the input of the move `before` into the move's own place and rotation:

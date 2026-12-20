@@ -24,6 +24,7 @@ use super::geometry::{self, Vec3};
 use super::parts;
 use super::scene::{Scene, View};
 use super::{Game, LOG_NO_INTERFACE};
+use crate::features::precise_moves;
 use crate::game::spinner::{Property, Values};
 use crate::game::weak_object::WeakObject;
 use crate::math::{self, Quat};
@@ -340,9 +341,8 @@ impl Editing {
                         ..kept
                     };
                     spinners.write(other, &mirrored, CHANGES, interactive);
-                    let (location, turned) =
-                        mirror.mirrored_place(object, location, rotation, axis);
-                    let rotation = math::narrow(Quat::widen(turned).to_rotator());
+                    let (location, rotation) =
+                        precise_moves::mirrored(mirror, object, location, rotation, axis);
                     game.spawn.set(other, location, rotation);
                 }
             }

@@ -226,25 +226,10 @@ impl MirrorMode {
         images
     }
 
-    /// Where the editor puts the counterpart of `object` if `object` is at `location` with
-    /// `rotation` (pitch, yaw, roll): its mirror image across the plane of `axis`.
-    ///
-    /// # Safety
-    /// `object` must be a live editor object, `axis` 1 to 3 (see [`Self::axis`]). Game thread only.
-    pub unsafe fn mirrored_location(
-        &self,
-        object: *mut UObjectBase,
-        location: Vector,
-        rotation: Vector,
-        axis: u8,
-    ) -> Vector {
-        // SAFETY: per the contract.
-        unsafe { self.mirrored_place(object, location, rotation, axis).0 }
-    }
-
     /// Where and how turned the editor puts the counterpart of `object` if `object` is at
-    /// `location` with `rotation` (pitch, yaw, roll): its location and rotation (an `FQuat`, x, y,
-    /// z, w), see [`Self::mirrored_location`].
+    /// `location` with `rotation` (pitch, yaw, roll), its mirror image across the plane of `axis`:
+    /// its location and rotation (an `FQuat`, x, y, z, w), in the game's `f32`
+    /// (`features::precise_moves::mirrored` is exact).
     ///
     /// # Safety
     /// `object` must be a live editor object, `axis` 1 to 3 (see [`Self::axis`]). Game thread only.

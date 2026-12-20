@@ -1,8 +1,8 @@
 //! The mod's settings in the game's options, as a sub-menu like the game's own (Gameplay, User
 //! interface, ...): an "Editor tweaks" button among the options' buttons opens the context
 //! `<root>/Options/EditorTweaks`, whose page lists every setting of [`crate::features::SETTINGS`]
-//! by section, saved to `EditorTweaks.ini` as they change (see `framework::settings`). Back returns
-//! to the options.
+//! by section, saved to `EditorTweaks.ini` as they change (see `framework::settings`), below the
+//! invite to the mod's Discord server (`discord_invite`). Back returns to the options.
 //!
 //! Features' dialogs ([`Dialog`]) are made the same way: [`open`] opens the in-game menu (as Escape
 //! does) and, once it opened its root context, the dialog's context `<root>/<context>`, whose page
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
-use super::{menu_buttons, settings_list};
+use super::{discord_invite, menu_buttons, settings_list};
 use crate::features::SETTINGS;
 use crate::framework::hook;
 use crate::framework::settings::Section;
@@ -513,6 +513,12 @@ fn rows(
 
 /// Makes our names, texts and rows, finds the menus and hooks them.
 fn start() -> Result<(), String> {
+    // First, so at the very top. The settings show without it too.
+    if let Err(reason) =
+        discord_invite::section().and_then(|section| settings_list::add(CATEGORY, vec![section]))
+    {
+        log!("no Discord invite: {reason}");
+    }
     settings_list::add(CATEGORY, rows(SETTINGS.iter().copied().flatten())?)?;
     let dialogs = DIALOGS
         .lock()

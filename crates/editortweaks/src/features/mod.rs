@@ -21,6 +21,7 @@ mod connector_markers;
 /// Coop building.
 mod coop;
 mod copy_properties;
+mod discord_invite;
 mod drag_select;
 mod editor_bounds;
 /// Shared hooks of the editor's mouse button actions (not a feature).
