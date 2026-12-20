@@ -1,13 +1,13 @@
 //! The editor's modes of the mod (`docs/editor-modes.md`): [`Mode::Select`], the game's editing as it
-//! is, and modes of ours in its place, e.g. [`Mode::References`], where clicks and the side panel are
-//! about references instead of bricks. One is on at a time, per editor; every editor opens in
-//! Select.
+//! is, and modes of ours in its place: [`Mode::FastEditing`], and [`Mode::Engineering`], which has
+//! nothing of its own yet. One is on at a time, per editor; every editor opens in Select.
 //!
 //! How: the mod answers for the game's default mode (`game::default_mode`), so the game itself asks
 //! which keys there are, what the side panel shows, whether bricks light up under the mouse and what
 //! a click does, and gets the current mode's answers: what [`Mode`] says, and for the clicks, the
-//! [`Tool`] of the feature the mode belongs to ([`offer`]). Moving bricks, placing one or picking
-//! one for a property stay the game's own modes: they interrupt ours, which is back after them.
+//! [`Tool`] of the feature the mode belongs to, if it has one ([`set_tool`]). Moving bricks, placing
+//! one or picking one for a property stay the game's own modes: they interrupt ours, which is back
+//! after them.
 //!
 //! A switch asked for ([`ask`]) happens at the editor's next tick outside of those
 //! (`::editor_modes::Switch`). A mode that isn't about bricks keeps none selected: whatever selected
@@ -28,6 +28,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 use editor_modes::{Event, Switch};
 
+use super::brick_resize;
 use super::editor_menu::{self, BarButton};
 use super::keybinds::{self, Keybind};
 use crate::game::brick_editor;
@@ -46,23 +47,26 @@ use crate::prelude::*;
 pub enum Mode {
     /// Selecting and editing bricks: the game's editor.
     Select,
-    /// Selecting and editing references (`references`).
-    References,
+    /// The same with fast editing on, without holding its key (`brick_resize`).
+    FastEditing,
+    /// How the vehicle works: its wiring and physics. Nothing of its own yet: the same as Select.
+    Engineering,
 }
 
 impl Mode {
+    const ALL: [Self; 3] = [Self::Select, Self::FastEditing, Self::Engineering];
+
     /// Whether it's about bricks: they can be selected, the side panel shows their properties, and
     /// tools acting on them work.
     fn is_about_bricks(self) -> bool {
         match self {
-            Mode::Select => true,
-            Mode::References => false,
+            Mode::Select | Mode::FastEditing | Mode::Engineering => true,
         }
     }
 }
 
-/// What a mode of ours does, given by the feature it belongs to ([`offer`]). Called on the game
-/// thread, with no lock of this module held.
+/// What clicks do in a mode of ours, given by the feature it belongs to ([`set_tool`]). Called on
+/// the game thread, with no lock of this module held.
 pub trait Tool: Sync {
     /// The left button went down in the view (`add`: with Shift). In the game's place: no brick is
     /// pressed, so none gets selected or dragged.
@@ -139,10 +143,11 @@ impl By {
     }
 }
 
-const ACTS: [(&Keybind, Act); 5] = [
+const ACTS: [(&Keybind, Act); 6] = [
+    (&keybinds::MODE_FAST_EDITING, Act::Go(Mode::FastEditing)),
     (&keybinds::MODE_SELECT, Act::Go(Mode::Select)),
     (&keybinds::MODE_MOVE, Act::Move),
-    (&keybinds::MODE_REFERENCES, Act::Go(Mode::References)),
+    (&keybinds::MODE_ENGINEERING, Act::Go(Mode::Engineering)),
     (&keybinds::MOVE_MOUSE, Act::MoveBy(By::Mouse)),
     (&keybinds::MOVE_GIZMO, Act::MoveBy(By::Gizmo)),
 ];
@@ -326,11 +331,11 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The mode that's on. During a move (or another operation of the game's), the one it interrupted.
 pub fn current() -> Mode {
-    if CURRENT.load(Ordering::Relaxed) == Mode::References as u8 {
-        Mode::References
-    } else {
-        Mode::Select
-    }
+    let current = CURRENT.load(Ordering::Relaxed);
+    Mode::ALL
+        .into_iter()
+        .find(|&mode| mode as u8 == current)
+        .unwrap_or(Mode::Select)
 }
 
 /// Whether the mode that's on is about bricks: tools selecting or editing them work only then.
@@ -339,21 +344,28 @@ pub fn is_about_bricks() -> bool {
 }
 
 /// Asks for `mode` from the editor's next tick, or the end of the move if bricks are being moved.
-/// Nothing happens if no feature [offers](offer) it.
+/// Nothing happens if it can't be on.
 pub fn ask(mode: Mode) {
     if is_offered(mode) {
         state().switch.ask(mode);
     }
 }
 
-/// Whether `mode` can be on.
+/// Whether `mode` can be on: the feature it's about works.
 fn is_offered(mode: Mode) -> bool {
-    mode == Mode::Select || tool_of(mode).is_some()
+    match mode {
+        Mode::Select | Mode::Engineering => true,
+        Mode::FastEditing => brick_resize::is_active(),
+    }
 }
 
-/// Makes `mode` one that can be on, with `tool` for what it does. In the feature's
-/// `on_engine_init`, once it has all it needs.
-pub fn offer(mode: Mode, tool: &'static dyn Tool) {
+/// Gives the clicks in `mode` to `tool` instead of the game. In the feature's `on_engine_init`, once
+/// it has all it needs.
+#[expect(
+    dead_code,
+    reason = "for Engineering, whose clicks won't be about selecting bricks"
+)]
+pub fn set_tool(mode: Mode, tool: &'static dyn Tool) {
     TOOLS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -365,7 +377,7 @@ fn tool_of(mode: Mode) -> Option<&'static dyn Tool> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .find(|(offered, _)| *offered == mode)
+        .find(|(its_mode, _)| *its_mode == mode)
         .map(|&(_, tool)| tool)
 }
 
@@ -377,8 +389,8 @@ impl Feature for EditorModes {
     fn on_load(&self) -> LoadResult {
         brick_editor::after_tick(after_tick)?;
         editor_menu::set_mode_row(
-            &[button::<0>(), button::<1>(), button::<2>()],
-            &[button::<3>(), button::<4>()],
+            &[button::<0>(), button::<1>(), button::<2>(), button::<3>()],
+            &[button::<4>(), button::<5>()],
         );
         Ok(())
     }

@@ -308,7 +308,7 @@ pub static MODE_SELECT: Keybind = Keybind::bar(
     "EditorTweaks_ModeSelect",
     "Select",
     "Select and edit bricks, as the game's editor does.",
-    "/Game/BrickRigs/UI/Textures/Icons/T_Select.T_Select",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Select.T_Select"),
 );
 
 /// Moves the selected bricks with the game's move mode, starting with its gizmo (`editor_modes`). No
@@ -317,7 +317,7 @@ pub static MODE_MOVE: Keybind = Keybind::bar(
     "EditorTweaks_ModeMove",
     "Move",
     "Move the selected bricks, starting with the gizmo.",
-    "/Game/BrickRigs/UI/Textures/Icons/T_MoveSelection.T_MoveSelection",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_MoveSelection.T_MoveSelection"),
 );
 
 /// While moving bricks: they follow the mouse. No key by default: G switches between both.
@@ -325,7 +325,7 @@ pub static MOVE_MOUSE: Keybind = Keybind::bar(
     "EditorTweaks_MoveMouse",
     "Mouse",
     "Move the bricks with the mouse.",
-    "/Game/BrickRigs/UI/Textures/Icons/T_MouseX.T_MouseX",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_MouseX.T_MouseX"),
 );
 
 /// While moving bricks: the gizmo moves them. No key by default, as for [`MOVE_MOUSE`].
@@ -333,16 +333,25 @@ pub static MOVE_GIZMO: Keybind = Keybind::bar(
     "EditorTweaks_MoveGizmo",
     "Gizmo",
     "Move or turn the bricks with the gizmo's handles.",
-    "/Game/BrickRigs/UI/Textures/Icons/T_WorldSpace.T_WorldSpace",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_WorldSpace.T_WorldSpace"),
 );
 
-/// Goes to the editor mode where references are selected instead of bricks (`references`). No key by
-/// default.
-pub static MODE_REFERENCES: Keybind = Keybind::bar(
-    "EditorTweaks_ModeReferences",
-    "References",
-    "Select and edit the reference images and models, also through bricks. Bricks can't be selected meanwhile.",
-    "/Game/BrickRigs/UI/Textures/Icons/T_NoImage.T_NoImage",
+/// Goes to the editor mode where fast editing is on without holding [`RESIZE_BRICKS`]
+/// (`brick_resize`). No key by default.
+pub static MODE_FAST_EDITING: Keybind = Keybind::bar(
+    "EditorTweaks_ModeFastEditing",
+    "Fast editing",
+    "Fast edit bricks without holding the fast editing key.",
+    Icon::Own,
+);
+
+/// Goes to the editor mode for how the vehicle works, which has nothing of its own yet
+/// (`editor_modes`). No key by default.
+pub static MODE_ENGINEERING: Keybind = Keybind::bar(
+    "EditorTweaks_ModeEngineering",
+    "Engineering",
+    "Coming later: works like Select for now.",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Gear.T_Gear"),
 );
 
 /// The Tools section's keybinds (with coop's).
@@ -361,9 +370,10 @@ static SECTIONS: [Section; 7] = [
         name: "IC_EditorTweaks_Modes",
         title: "Editor modes",
         keybinds: &[
+            &MODE_FAST_EDITING,
             &MODE_SELECT,
             &MODE_MOVE,
-            &MODE_REFERENCES,
+            &MODE_ENGINEERING,
             &MOVE_MOUSE,
             &MOVE_GIZMO,
         ],
@@ -479,6 +489,25 @@ enum Place {
     Bar,
 }
 
+/// A button's icon.
+#[derive(Clone, Copy)]
+enum Icon {
+    /// The texture at this path.
+    Game(&'static str),
+    /// The mod's (`game::own_icon`).
+    Own,
+}
+
+impl Icon {
+    /// Its texture's path. Game thread only, from the game's loading of its assets on.
+    fn path(self) -> Result<FName, String> {
+        match self {
+            Self::Game(path) => kismet::string_to_name(path),
+            Self::Own => own_icon::path(),
+        }
+    }
+}
+
 /// A key of the mod, which players can rebind in the game's input settings.
 pub struct Keybind {
     /// The action's name: its row's in the input tables, which the game saves bindings under
@@ -489,8 +518,8 @@ pub struct Keybind {
     description: &'static str,
     /// Its default keys: `FKey` names, after the modifier keys each needs (see [`DefaultKey`]).
     keys: &'static [&'static str],
-    /// For one that's also a button of the editor's: where, and its icon's path.
-    button: Option<(Place, &'static str)>,
+    /// For one that's also a button of the editor's: where, and its icon.
+    button: Option<(Place, Icon)>,
     /// The action's name, once in the game's input tables.
     action: OnceLock<FName>,
 }
@@ -526,7 +555,7 @@ impl Keybind {
             label,
             description,
             keys,
-            button: Some((Place::Menu, icon)),
+            button: Some((Place::Menu, Icon::Game(icon))),
             action: OnceLock::new(),
         }
     }
@@ -545,18 +574,18 @@ impl Keybind {
             label,
             description,
             keys,
-            button: Some((Place::FileMenu, icon)),
+            button: Some((Place::FileMenu, Icon::Game(icon))),
             action: OnceLock::new(),
         }
     }
 
     /// An action made for a button of the editor's bars (`editor_menu::set_mode_row`), shown there
-    /// with the texture at the path `icon`. No key by default.
+    /// with `icon`. No key by default.
     const fn bar(
         name: &'static str,
         label: &'static str,
         description: &'static str,
-        icon: &'static str,
+        icon: Icon,
     ) -> Self {
         Self {
             name,
@@ -1091,9 +1120,6 @@ fn prepare_action(keybind: &Keybind) -> Result<PreparedAction, String> {
             .iter()
             .map(|key| DefaultKey::parse(key).chord())
             .collect::<Result<_, String>>()?,
-        menu_icon: keybind
-            .button
-            .map(|(_, icon)| kismet::string_to_name(icon))
-            .transpose()?,
+        menu_icon: keybind.button.map(|(_, icon)| icon.path()).transpose()?,
     })
 }

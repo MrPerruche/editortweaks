@@ -1,6 +1,7 @@
 //! Whether fast editing is on: while the fast editing key ([`keybinds::RESIZE_BRICKS`]) is held,
 //! or, as the "Fast editing key" setting ([`KEY_MODE`]) can have it, also while a tap of the key
-//! has toggled it on.
+//! has toggled it on; and always in the editor mode for it (`editor_modes`), where the key does
+//! nothing.
 //!
 //! A tap: the key goes down and up again within [`TAP_MS`], with no mouse button pressed meanwhile
 //! and the game focused when it comes up. So Alt + Tab (which takes the focus away) and Alt + a
@@ -18,7 +19,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::features::{editor_modes, keybinds};
+use crate::features::editor_modes::{self, Mode};
+use crate::features::keybinds;
 use crate::framework::settings::{Alternative, Choice};
 use crate::platform::keyboard;
 
@@ -52,39 +54,48 @@ pub(super) static KEY_MODE: Choice = Choice::new(
 
 static TAP: Mutex<Tap> = Mutex::new(Tap::new());
 
-/// Whether fast editing is on now: the key is held, or (with the key a toggle) it was tapped on, in
-/// a mode of the editor that's about bricks (`editor_modes`).
+/// Whether fast editing is on now: the editor is in the mode for it, or in another one about bricks
+/// (`editor_modes`) with the key held, or (with the key a toggle) tapped on.
 /// Game thread only, like [`keybinds::Keybind::is_held`].
 pub fn is_on() -> bool {
     if !editor_modes::is_about_bricks() {
         return false;
     }
-    if keybinds::RESIZE_BRICKS.is_held() {
+    if in_its_mode() || keybinds::RESIZE_BRICKS.is_held() {
         return true;
     }
     KEY_MODE.get() == TOGGLE && TAP.lock().unwrap_or_else(PoisonError::into_inner).toggled
 }
 
-/// Whether the key was held at the last [`update`].
+/// Whether the editor is in the mode for fast editing.
+fn in_its_mode() -> bool {
+    editor_modes::current() == Mode::FastEditing
+}
+
+/// Whether the key was held at the last [`update`], and whether the editor was in the mode.
 static WAS_HELD: AtomicBool = AtomicBool::new(false);
+static WAS_IN_ITS_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Follows the key for one editor frame: flips the toggle on a tap, and clears it while the key is
-/// a hold. Called once per frame, before anything asks [`is_on`]. Whether the key went down since
-/// the last frame (held or tapped).
+/// a hold or the editor in the mode for fast editing (leaving the mode then turns it off). Called
+/// once per frame, before anything asks [`is_on`]. Whether the key went down (held or tapped) or
+/// the mode was entered since the last frame.
 pub(super) fn update() -> bool {
     let held = keybinds::RESIZE_BRICKS.is_held();
     let was_held = WAS_HELD.swap(held, Ordering::Relaxed);
-    let pressed = held && !was_held;
+    let in_mode = in_its_mode();
+    let was_in_mode = WAS_IN_ITS_MODE.swap(in_mode, Ordering::Relaxed);
+    let started = (held && !was_held) || (in_mode && !was_in_mode);
     let mut tap = TAP.lock().unwrap_or_else(PoisonError::into_inner);
-    if KEY_MODE.get() != TOGGLE {
+    if KEY_MODE.get() != TOGGLE || in_mode {
         *tap = Tap::new();
-        return pressed;
+        return started;
     }
     let interrupted = keyboard::is_mouse_button_down()
         || keyboard::is_middle_button_down()
         || !keyboard::is_game_focused();
     tap.step(Instant::now(), held, interrupted);
-    pressed
+    started
 }
 
 /// The key between frames.

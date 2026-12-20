@@ -22,9 +22,6 @@
 //! selected reference's values show; a change goes to every selected reference the row fits:
 //! positions move them together, the other values are set on each.
 //!
-//! In the References mode (`features/editor_modes`), the panel lists the References section alone
-//! while no reference is selected.
-//!
 //! In a coop session a member's references are the host's ([`super::received`]): the rows change
 //! their place and look (sent to the host, which makes the change for everyone), but not their file;
 //! nothing is added, and a row says how far they arrived.
@@ -43,7 +40,6 @@ use model_io::space::{Axis, Pivot, Units};
 
 use super::{CODE, State, edit, files, received, select, state};
 use crate::features::editor_bounds;
-use crate::features::editor_modes::{self, Mode};
 use crate::features::property_limits;
 use crate::features::settings_list;
 use crate::framework::settings::{Alternative, Choice, Count, Setting};
@@ -271,11 +267,7 @@ pub(super) fn add() -> Result<(), String> {
             (title, rows)
         })
         .collect();
-    settings_list::replace(EDITOR_SETTINGS, sections, is_selected)?;
-    // In the mode for references, the panel is about them too with none selected.
-    settings_list::only(EDITOR_SETTINGS, &[SECTION], || {
-        editor_modes::current() == Mode::References
-    })
+    settings_list::replace(EDITOR_SETTINGS, sections, is_selected)
 }
 
 /// The color row's key.

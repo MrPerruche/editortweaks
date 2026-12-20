@@ -79,11 +79,11 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Mode {
         Select,
-        References,
+        Engineering,
         Paint,
     }
     use Event::{Entered, Left, Resumed};
-    use Mode::{Paint, References, Select};
+    use Mode::{Engineering, Paint, Select};
 
     #[test]
     fn starts_in_the_first_mode_and_says_nothing() {
@@ -96,10 +96,10 @@ mod tests {
     #[test]
     fn switches_at_the_next_tick_once() {
         let mut switch = Switch::new(Select);
-        switch.ask(References);
+        switch.ask(Engineering);
         assert_eq!(switch.current(), Select, "not before the tick");
-        assert_eq!(switch.tick(true), [Left(Select), Entered(References)]);
-        assert_eq!(switch.current(), References);
+        assert_eq!(switch.tick(true), [Left(Select), Entered(Engineering)]);
+        assert_eq!(switch.current(), Engineering);
         assert_eq!(switch.tick(true), []);
     }
 
@@ -109,18 +109,18 @@ mod tests {
         switch.ask(Select);
         assert_eq!(switch.tick(true), []);
         // Nor is it remembered.
-        switch.ask(References);
-        assert_eq!(switch.tick(true), [Left(Select), Entered(References)]);
+        switch.ask(Engineering);
+        assert_eq!(switch.tick(true), [Left(Select), Entered(Engineering)]);
         assert_eq!(switch.tick(true), []);
     }
 
     #[test]
     fn the_last_mode_asked_for_counts() {
         let mut switch = Switch::new(Select);
-        switch.ask(References);
+        switch.ask(Engineering);
         switch.ask(Paint);
         assert_eq!(switch.tick(true), [Left(Select), Entered(Paint)]);
-        switch.ask(References);
+        switch.ask(Engineering);
         switch.ask(Paint);
         assert_eq!(switch.tick(true), [], "back to the one that's on");
     }
@@ -128,12 +128,12 @@ mod tests {
     #[test]
     fn a_move_interrupts_the_mode_and_brings_it_back() {
         let mut switch = Switch::new(Select);
-        switch.ask(References);
+        switch.ask(Engineering);
         switch.tick(true);
         assert_eq!(switch.tick(false), []);
         assert_eq!(switch.tick(false), []);
-        assert_eq!(switch.current(), References, "still on, interrupted");
-        assert_eq!(switch.tick(true), [Resumed(References)]);
+        assert_eq!(switch.current(), Engineering, "still on, interrupted");
+        assert_eq!(switch.tick(true), [Resumed(Engineering)]);
         assert_eq!(switch.tick(true), []);
     }
 
@@ -141,19 +141,19 @@ mod tests {
     fn a_switch_asked_for_during_a_move_waits_for_its_end() {
         let mut switch = Switch::new(Select);
         switch.tick(false);
-        switch.ask(References);
+        switch.ask(Engineering);
         assert_eq!(switch.tick(false), []);
         assert_eq!(switch.current(), Select);
         assert_eq!(
             switch.tick(true),
-            [Resumed(Select), Left(Select), Entered(References)]
+            [Resumed(Select), Left(Select), Entered(Engineering)]
         );
     }
 
     #[test]
     fn a_new_editor_starts_over() {
         let mut switch = Switch::new(Select);
-        switch.ask(References);
+        switch.ask(Engineering);
         switch.tick(true);
         switch.ask(Paint);
         switch.tick(false);

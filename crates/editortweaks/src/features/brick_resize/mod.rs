@@ -10,8 +10,9 @@
 //!   stays still meanwhile;
 //! - a setting makes the resize key a toggle: a quick tap turns all this on or off, holding it
 //!   still works meanwhile (see [`key_mode`], and [`is_fast_editing`] for the rest of the mod);
-//! - a press of the resize key (held or tapped) gives the keyboard back to the 3D view
-//!   (`game::game_focus`): a game button hovered on the way keeps it otherwise, and Enter would
+//! - in the editor mode for it (`editor_modes`), all this is on without the key;
+//! - a press of the resize key (held or tapped), or entering that mode, gives the keyboard back to
+//!   the 3D view (`game::game_focus`): a game button hovered on the way keeps it otherwise, and Enter would
 //!   press that button instead of typing a length;
 //! - hold Ctrl ([`keybinds::SNAP_RESIZE`]) while dragging: the part snaps to the point of another
 //!   brick nearest the mouse among its corners, the middles of its edges and faces, where bricks'
@@ -182,8 +183,14 @@ use spinner::{SpinnerBrick, SpinnerModels};
 use typed_length::Ready;
 
 /// Whether fast editing is on: the resize key ([`keybinds::RESIZE_BRICKS`]) is held, or, with the
-/// "Fast editing key" setting on "Tap to toggle", a tap of it has toggled it on (see [`key_mode`]).
+/// "Fast editing key" setting on "Tap to toggle", a tap of it has toggled it on, or the editor is
+/// in the mode for it (see [`key_mode`]).
 pub use key_mode::is_on as is_fast_editing;
+
+/// Whether the feature works in this game (known after engine init).
+pub fn is_active() -> bool {
+    GAME.get().is_some()
+}
 
 pub struct BrickResize;
 
@@ -833,7 +840,7 @@ impl State {
     /// # Safety
     /// `editor` must be the live editor ticking. Game thread only.
     unsafe fn tick(&mut self, game: &Game, editor: *mut UObjectBase) {
-        let key_pressed = key_mode::update();
+        let started = key_mode::update();
         let held = is_fast_editing();
         if !held
             && self.drag.is_none()
@@ -890,8 +897,9 @@ impl State {
             let show_line = game.modes.moving(editor) == Some(editor_mode::Moving::Precisely);
             self.line_shows = show_line;
             let controller = game.editor.player_controller(editor);
-            if key_pressed {
-                // A game button hovered before keeps the keyboard: Enter would press it.
+            if started {
+                // A game button hovered or clicked before (the mode's, say) keeps the keyboard:
+                // Enter would press it.
                 self.line_labels.give_keyboard_to_view(controller);
             }
             // Where the vehicle is: from its bricks, else from when the line was placed.

@@ -243,6 +243,7 @@ pub fn replace(tag: &str, sections: Vec<Section>, when: fn() -> bool) -> Result<
 /// Lists only our sections titled `titles` (added with [`add`]) wherever a panel asks the settings
 /// list for `tag` while `when` says so: not the game's rows, nor our other sections. Sections of
 /// [`replace`] still come before that. After engine init.
+#[expect(dead_code, reason = "for editor modes with a side panel of their own")]
 pub fn only(tag: &str, titles: &'static [&'static str], when: fn() -> bool) -> Result<(), String> {
     install()?;
     let only = Only {

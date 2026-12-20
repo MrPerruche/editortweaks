@@ -12,18 +12,12 @@
 //! Clicks only pick references while the setting [`SELECTABLE`] is on, and only in the editor's
 //! default mode (not while moving bricks); leaving that mode unselects them, as does the editor's
 //! Cancel key, which then does nothing else.
-//!
-//! In the mod's References mode (`features/editor_modes`), clicks are about references only
-//! ([`ReferencesMode`]): the game hands them over itself, bricks in front of a reference and the
-//! setting don't count, and a click on no reference unselects them without doing anything to the
-//! bricks.
 
 use brickrust::ue::coreuobject::UObjectBase;
 use model_io::pick::Ray;
 
 use super::{CODE, State, edit, state};
 use crate::features::editor_buttons::{self, Button, Click, Press};
-use crate::features::editor_modes::{self, Mode, Tool};
 use crate::framework::settings::Toggle;
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_mode::{self, EditorModes, Selector};
@@ -88,56 +82,7 @@ pub(super) fn find() -> Result<Input, String> {
 
 /// Takes the editor's clicks and keys from now on.
 pub(super) fn listen() -> Result<(), String> {
-    editor_buttons::listen(on_button)?;
-    editor_modes::offer(Mode::References, &ReferencesMode);
-    Ok(())
-}
-
-/// The clicks of the References mode.
-struct ReferencesMode;
-
-impl Tool for ReferencesMode {
-    unsafe fn press(&self, editor: *mut UObjectBase, add: bool) {
-        let Some(input) = CODE.get().and_then(|code| code.input.as_ref()) else {
-            return;
-        };
-        let Some(mut state) = state() else {
-            return;
-        };
-        // SAFETY: per the contract.
-        let picked = unsafe { picked(input, &state, editor, Reach::ThroughBricks) };
-        state.pressed = picked.map(|id| (id, add));
-        if state.pressed.is_none() && !add {
-            state.select(Vec::new());
-        }
-    }
-
-    unsafe fn release(&self, _editor: *mut UObjectBase, _add: bool) {
-        let Some(mut state) = state() else {
-            return;
-        };
-        match state.pressed.take() {
-            Some((id, true)) => state.toggle(id),
-            Some((id, false)) => state.select(vec![id]),
-            None => {}
-        }
-    }
-
-    unsafe fn left(&self, _editor: *mut UObjectBase) {
-        if let Some(mut state) = state() {
-            state.pressed = None;
-            state.select(Vec::new());
-        }
-    }
-}
-
-/// What stops a click on its way to a reference.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// Bricks in front of it, and the setting [`SELECTABLE`].
-    FirstHit,
-    /// Nothing.
-    ThroughBricks,
+    editor_buttons::listen(on_button)
 }
 
 /// A click or key of the editor: whether it's taken from the game.
@@ -148,12 +93,6 @@ fn on_button(press: &Press) -> bool {
     let Some(input) = code.input.as_ref() else {
         return false;
     };
-    if editor_modes::current() == Mode::References
-        && matches!(press.button, Button::Select | Button::AddToSelection)
-    {
-        // The game gives them to the mode.
-        return false;
-    }
     let Some(mut state) = state() else {
         return false;
     };
@@ -201,7 +140,7 @@ unsafe fn press_select(
 ) -> bool {
     state.pressed = None;
     // SAFETY: per the contract.
-    let picked = unsafe { picked(input, state, editor, Reach::FirstHit) };
+    let picked = unsafe { picked(input, state, editor) };
     match picked {
         Some(id) => {
             state.pressed = Some((id, add));
@@ -244,17 +183,12 @@ unsafe fn release_select(input: &Input, state: &mut State, editor: *mut UObjectB
     true
 }
 
-/// The reference under the mouse, if a click selects it: nothing stops it on its way (`reach`).
+/// The reference under the mouse, if clicks select references now and no brick is in front of it.
 ///
 /// # Safety
 /// As for [`press_select`].
-unsafe fn picked(
-    input: &Input,
-    state: &State,
-    editor: *mut UObjectBase,
-    reach: Reach,
-) -> Option<String> {
-    if reach == Reach::FirstHit && !SELECTABLE.get() {
+unsafe fn picked(input: &Input, state: &State, editor: *mut UObjectBase) -> Option<String> {
+    if !SELECTABLE.get() {
         return None;
     }
     // SAFETY: per the contract; the controller is live if not null.
@@ -268,9 +202,6 @@ unsafe fn picked(
         let ray = input.viewport.ray(controller, mouse)?;
         let local = root_ray(input, editor, ray.origin, ray.direction)?;
         let (id, along) = state.scene.pick(&local)?;
-        if reach == Reach::ThroughBricks {
-            return Some(id.to_owned());
-        }
         let end = math::narrow(math::add(
             math::widen(ray.origin),
             math::scale(math::widen(ray.direction), f64::from(REACH)),

@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
+use super::editor_modes::Mode;
 use super::keybinds::{self, Keybind};
 use super::{brick_resize, drag_select, editor_modes, gun_preview, ortho_view, slider_drag};
 use crate::game::editor_actions::ActionTest;
@@ -159,8 +160,8 @@ pub struct Condition {
 static CONDITIONS: &[Condition] = &[
     Condition {
         keybind: &keybinds::RESIZE_BRICKS,
-        when: "in the modes about bricks",
-        holds: |_| editor_modes::is_about_bricks(),
+        when: "in the modes about bricks, except Fast editing (always on there)",
+        holds: |_| editor_modes::is_about_bricks() && editor_modes::current() != Mode::FastEditing,
     },
     Condition {
         keybind: &keybinds::MODEL_EDITING,
