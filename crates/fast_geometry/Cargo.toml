@@ -1,0 +1,10 @@
+[package]
+name = "fast_geometry"
+description = "Fast Edit's geometry without game code: bridges between bricks' pieces, and the rotations they need"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: pure math, so `cargo test -p fast_geometry` runs anywhere.
+[dependencies]

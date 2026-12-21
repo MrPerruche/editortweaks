@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/coop", "crates/editor_modes", "crates/editortweaks", "crates/file_compat", "crates/key_combos", "crates/model_io", "crates/release_check", "crates/slider_math", "crates/typed_formula", "crates/vehicle_folders"]
+members = ["crates/coop", "crates/editor_modes", "crates/editortweaks", "crates/fast_geometry", "crates/file_compat", "crates/key_combos", "crates/model_io", "crates/release_check", "crates/slider_math", "crates/typed_formula", "crates/vehicle_folders"]
 # Vendored upstream code: used as path dependencies, but not formatted/linted as our own.
 exclude = ["third_party"]
 

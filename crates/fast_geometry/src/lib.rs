@@ -1,0 +1,12 @@
+//! Fast Edit's geometry, without game code so that it's tested (`docs/fast-edit-mode.md`):
+//!
+//! - [`bridge`]: where a new brick goes to span two pieces of bricks (corners, edges, faces).
+//! - [`rotation`]: the rotation giving a box its axes.
+//!
+//! Everything is in double precision, in one space (the vehicle's, in the mod), in centimeters.
+
+pub mod bridge;
+pub mod rotation;
+pub mod vector;
+
+pub use vector::Vec3;
