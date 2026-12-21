@@ -160,7 +160,7 @@ pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world(
 /// The part being pointed at or dragged.
 pub const PART: Pen = Pen::new(Ink::Accent, 2.5).dotted_behind().filling();
 /// The box a resized brick had when grabbed (dashed).
-pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0).without_halo();
+pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0);
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
 pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 2.0).dotted_behind();
@@ -286,7 +286,12 @@ pub struct ScreenStroke {
 }
 
 /// The width over the view of a line of the thinnest pen (the canvas's units).
-const THINNEST_UNITS: f32 = 1.0;
+const THINNEST_UNITS: f32 = 1.5;
+/// How much wider than its pen's pixels a line shows over the view: the pens were sized for the
+/// engine's lines, which look heavier than the same width over the view.
+const WIDTH_SCALE: f32 = 1.6;
+/// How much longer than its pen's pixels a dash and its gap show over the view.
+const DASH_SCALE: f32 = 2.0;
 
 /// The normal (length 1) of the face going round `corners`, on the side away from `inside`.
 pub fn face_normal(corners: &[Vec3], inside: Vec3) -> Option<Vec3> {
@@ -510,11 +515,7 @@ impl Drawing {
         Stroke {
             ends: [start, end],
             color: [red, green, blue, pen.opacity],
-            units: if pen.pixels > 0.0 {
-                pen.pixels
-            } else {
-                THINNEST_UNITS
-            },
+            units: pen.pixels.max(THINNEST_UNITS) * WIDTH_SCALE,
             rim: pen.halo,
             dash,
             behind: pen.behind(),
@@ -861,7 +862,7 @@ impl Drawing {
     /// A line from `start` to `end` in dashes `dash_pixels` long, `gap_pixels` apart (about).
     fn dashes(&mut self, start: Vec3, end: Vec3, pen: Pen, dash_pixels: f32, gap_pixels: f32) {
         if self.chips_show {
-            let dash = Some([dash_pixels, gap_pixels]);
+            let dash = Some([dash_pixels * DASH_SCALE, gap_pixels * DASH_SCALE]);
             self.strokes.push(self.screen_stroke(start, end, pen, dash));
             return;
         }
