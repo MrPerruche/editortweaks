@@ -23,9 +23,11 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::time::Instant;
 
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
+use editor_modes::tap::Tap;
 use editor_modes::{Event, Switch};
 
 use super::brick_resize;
@@ -39,6 +41,7 @@ use crate::game::editor_object::{self, Selection};
 use crate::game::editor_view::{self, Bricks};
 use crate::game::kismet;
 use crate::game::weak_object::WeakObject;
+use crate::platform::keyboard;
 use crate::prelude::*;
 
 /// What the editor is for now.
@@ -197,6 +200,10 @@ struct State {
     held: [bool; ACTS.len()],
     /// What the modes' row last showed.
     row: Option<Look>,
+    /// Taps of the Fast Edit mode's key ([`keybinds::FAST_EDIT_MODE`]).
+    fast_edit_key: Tap,
+    /// The mode a tap of that key went to Fast Edit from: the next tap goes back to it.
+    before_fast_edit: Mode,
 }
 
 /// What the buttons of the modes' row look like: the same as long as this is.
@@ -213,6 +220,8 @@ impl State {
             attached: Ok(false),
             held: [false; ACTS.len()],
             row: None,
+            fast_edit_key: Tap::new(),
+            before_fast_edit: Mode::Select,
         }
     }
 }
@@ -481,8 +490,15 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
         }
         state.held[index] = held;
     }
+    let tapped = fast_edit_key(&mut state);
     // What it does can have the bar list its buttons, which asks for the state.
     drop(state);
+    // Not during a move: going to another mode would apply it.
+    if let Some(act) = tapped
+        && Now::get().is_some_and(|now| now.moving.is_none())
+    {
+        pressed = Some(act);
+    }
     if let (Some(act), Some(now)) = (pressed, Now::get()) {
         // SAFETY: per the contract, no lock is held.
         unsafe { now.act(act) };
@@ -537,6 +553,34 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
     if look != core::mem::replace(&mut self::state().row, look) {
         editor_menu::refresh_bottom_bar();
     }
+}
+
+/// Follows the Fast Edit mode's key for a frame: a tap goes to Fast Edit, or back to the mode the
+/// last tap left (Select if that's not offered). Only a tap, so that Alt (its default) still works
+/// for Alt + Tab, Alt + a drag and the like.
+fn fast_edit_key(state: &mut State) -> Option<Act> {
+    let interrupted = keyboard::is_mouse_button_down()
+        || keyboard::is_middle_button_down()
+        || !keyboard::is_game_focused();
+    let tapped = state.fast_edit_key.step(
+        Instant::now(),
+        keybinds::FAST_EDIT_MODE.is_held(),
+        interrupted,
+    );
+    if !tapped {
+        return None;
+    }
+    let now = state.switch.current();
+    let to = if now == Mode::FastEditing {
+        Some(state.before_fast_edit)
+            .filter(|&mode| is_offered(mode) && mode != now)
+            .unwrap_or(Mode::Select)
+    } else {
+        state.before_fast_edit = now;
+        Mode::FastEditing
+    };
+    log!("Fast Edit mode key tapped: to {to:?}");
+    Some(Act::Go(to))
 }
 
 /// Whether any brick of `editor` is selected.

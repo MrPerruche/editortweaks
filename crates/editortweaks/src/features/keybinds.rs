@@ -61,31 +61,71 @@ pub static ADD_TO_DRAG_SELECTION: Keybind = Keybind::new(
     &["LeftShift", "RightShift"],
 );
 
-/// Shows the box of the brick under the mouse while held, or while toggled on by a tap of it (see
-/// `brick_resize::is_fast_editing`); clicking then resizes it, or moves it while moving bricks with
-/// the gizmo showing (`brick_resize`).
-pub static RESIZE_BRICKS: Keybind = Keybind::new(
-    "EditorTweaks_ResizeBricks",
-    "Fast editing",
-    "Hold to show the box of a brick under the mouse. Use this box to move or resize it. Can be a key to tap instead (a setting: Editor tweaks options, Fast editing).",
+/// Tapped in the editor, switches to the Fast Edit mode, or back to the mode it came from
+/// (`editor_modes`). Only a tap: Alt held for Alt + Tab or Alt + a drag doesn't switch. Replaces
+/// `EditorTweaks_ResizeBricks` (held for fast editing from the other modes, until 1.0).
+pub static FAST_EDIT_MODE: Keybind = Keybind::new(
+    "EditorTweaks_FastEditMode",
+    "Fast Edit mode",
+    "Tap to switch to the Fast Edit mode, and again to go back to the mode you were in.",
     &["LeftAlt", "RightAlt"],
 );
 
-/// While held with [`RESIZE_BRICKS`], bricks' models replace their boxes: what the mouse points at,
-/// drags and snaps to are the faces, edges and vertices of the models (`brick_resize`).
-pub static MODEL_EDITING: Keybind = Keybind::new(
-    "EditorTweaks_ModelEditing",
-    "Use models",
-    "Hold while fast editing to use the faces, edges and vertices of bricks' models instead of their boxes (for spinners, their model's facets instead of their own corners, lines and sides). On the middle mouse button, a quick click of it copies looks instead.",
-    &["MiddleMouseButton", "ThumbMouseButton", "ThumbMouseButton2"],
+/// In Fast Edit, tapped, turns snapping to other bricks on or off; held, flips it while held
+/// (`brick_resize`). The game doesn't get the key meanwhile (its own snapping, and the camera pivot on
+/// Space). Replaces `EditorTweaks_SnapResize` (Ctrl held, until 1.0).
+pub static SNAP: Keybind = Keybind::new(
+    "EditorTweaks_Snap",
+    "Snap",
+    "In Fast Edit, tap to turn snapping to other bricks on or off (corners, middles, intersections, edges and faces; moved bricks also turn to match faces and edges), or hold to snap only while held.",
+    &["SpaceBar"],
 );
 
-/// Snaps the dragged part to other bricks while held during a resize or move (`brick_resize`).
-pub static SNAP_RESIZE: Keybind = Keybind::new(
-    "EditorTweaks_SnapResize",
-    "Snap",
-    "Hold while fast editing to snap to other bricks: corners, middles, intersections, edges and faces. Moved bricks also turn to match faces and edges.",
-    &["LeftControl", "RightControl"],
+/// In Fast Edit, toggles the game's own snapping (its grid and angle steps when moving bricks), as
+/// its own key does in the other modes (`brick_resize`).
+pub static GAME_SNAPPING: Keybind = Keybind::new(
+    "EditorTweaks_GameSnapping",
+    "Game snapping",
+    "In Fast Edit, turn the game's own snapping (grid steps while moving bricks) on or off, as Space does in the other modes.",
+    &["Ctrl+SpaceBar"],
+);
+
+/// In Fast Edit, tapped, bricks' models replace their boxes (or not); held, flips that while held:
+/// what the mouse points at, drags and snaps to are the faces, edges and vertices of the models
+/// (`brick_resize`). Replaces `EditorTweaks_ModelEditing` (held, on the middle and thumb mouse
+/// buttons, until 1.0).
+pub static USE_MODELS: Keybind = Keybind::new(
+    "EditorTweaks_UseModels",
+    "Use models",
+    "In Fast Edit, tap to use the faces, edges and vertices of bricks' models instead of their boxes (for spinners, their model's facets instead of their own corners, lines and sides), or hold to use them only while held.",
+    &["Tab"],
+);
+
+/// In Fast Edit, over a piece of a brick, switches how dragging that kind of piece acts to the next
+/// way, e.g. a box's edge resizes or swings (`brick_resize`). On the mouse wheel, which the mod reads
+/// as it's turned.
+pub static NEXT_WAY: Keybind = Keybind::new(
+    "EditorTweaks_NextWay",
+    "Next way",
+    "In Fast Edit, over a piece of a brick: the next way dragging that kind of piece works (for a box's edge: resize, swing).",
+    &["Ctrl+MouseScrollUp"],
+);
+
+/// Like [`NEXT_WAY`], the other way round.
+pub static PREVIOUS_WAY: Keybind = Keybind::new(
+    "EditorTweaks_PreviousWay",
+    "Previous way",
+    "In Fast Edit, over a piece of a brick: the previous way dragging that kind of piece works.",
+    &["Ctrl+MouseScrollDown"],
+);
+
+/// Held while resizing in Fast Edit, the opposite side moves too, the other way: the brick keeps its
+/// middle (`brick_resize`).
+pub static BOTH_WAYS: Keybind = Keybind::new(
+    "EditorTweaks_BothWays",
+    "Both ways",
+    "Hold while resizing in Fast Edit to move the opposite side too: the brick keeps its middle.",
+    &["LeftShift", "RightShift"],
 );
 
 /// Each press while a moved brick snaps and turns to match the target turns it the next way that
@@ -97,7 +137,7 @@ pub static NEXT_ORIENTATION: Keybind = Keybind::new(
     &["R"],
 );
 
-/// Pressed while fast editing (the resize key held) over a spinner, switches its cross-section to
+/// Pressed in Fast Edit over a spinner, switches its cross-section to
 /// the next variant of its shape: inward, outward, upward (`brick_resize`). R also turns snapped
 /// moves ([`NEXT_ORIENTATION`]), which only exist while moving bricks.
 pub static NEXT_SPINNER_VARIANT: Keybind = Keybind::new(
@@ -117,14 +157,14 @@ pub static NEXT_SPINNER_SHAPE: Keybind = Keybind::new(
     &["Ctrl+R"],
 );
 
-/// Clicked while fast editing moved bricks (the resize key held), places a point of the line they
-/// turn about or slide along: two make it, one over no brick clears it. Dragged from one of them
-/// with a line placed, slides them along it. On the right mouse button, the camera moves with it
-/// once the resize key is let go (`brick_resize`).
+/// Clicked while fast editing moved bricks, places a point of the line they turn about or slide
+/// along: two make it, one over no brick clears it. Dragged from one of them with a line placed,
+/// slides them along it. On the right mouse button, a drag from elsewhere moves the camera
+/// (`brick_resize`).
 pub static LINE_POINT: Keybind = Keybind::new(
     "EditorTweaks_LinePoint",
     "Line point",
-    "Click while fast editing moved bricks to place a point of a line: two points make it. Dragging their box then turns them around the line, and dragging it with this key slides them along the line. Click over no brick to clear it. With the right mouse button, let go of the fast editing key to move the camera.",
+    "Click while fast editing moved bricks to place a point of a line: two points make it. Dragging their box then turns them around the line, and dragging it with this key slides them along the line. Click over no brick to clear it. On the right mouse button, a drag that doesn't start on a moved brick moves the camera.",
     &["RightMouseButton"],
 );
 
@@ -157,7 +197,7 @@ pub static TYPE_LENGTH: Keybind = Keybind::new(
     &["Enter"],
 );
 
-/// Clicked while fast editing (the resize key held) on a brick, gives its looks (color, material,
+/// Clicked in Fast Edit on a brick, gives its looks (color, material,
 /// pattern and the pattern's scale, rotation and offset) to the selected bricks and the bricks made
 /// next (`copy_properties`).
 pub static COPY_LOOKS: Keybind = Keybind::new(
@@ -336,13 +376,30 @@ pub static MOVE_GIZMO: Keybind = Keybind::bar(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_WorldSpace.T_WorldSpace"),
 );
 
-/// Goes to the editor mode where fast editing is on without holding [`RESIZE_BRICKS`]
-/// (`brick_resize`). No key by default.
+/// Goes to the Fast Edit mode (`brick_resize`). No key by default: [`FAST_EDIT_MODE`] toggles it.
 pub static MODE_FAST_EDITING: Keybind = Keybind::bar(
     "EditorTweaks_ModeFastEditing",
-    "Fast editing",
-    "Fast edit bricks without holding the fast editing key.",
+    "Fast Edit",
+    "Resize, move and shape bricks by dragging their faces, edges and corners.",
     Icon::Own,
+);
+
+/// In Fast Edit: dragging a brick's faces, edges and corners resizes it, a spinner's changes its
+/// shape (`brick_resize`). A button of the modes' row, no key by default, like the next ones.
+pub static SUBMODE_RESIZE: Keybind = Keybind::bar(
+    "EditorTweaks_SubmodeResize",
+    "Resize",
+    "Drag a brick's faces, edges and corners to resize it (a spinner's to shape it).",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Edit.T_Edit"),
+);
+
+/// In Fast Edit: dragging a brick moves it with the selection, snapping and turning to match
+/// (`brick_resize`).
+pub static SUBMODE_MOVE: Keybind = Keybind::bar(
+    "EditorTweaks_SubmodeMove",
+    "Move",
+    "Drag a brick to move it with the selected bricks: it snaps to other bricks and turns to match their faces and edges.",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_MoveSelection.T_MoveSelection"),
 );
 
 /// Goes to the editor mode for how the vehicle works, which has nothing of its own yet
@@ -376,15 +433,21 @@ static SECTIONS: [Section; 7] = [
             &MODE_ENGINEERING,
             &MOVE_MOUSE,
             &MOVE_GIZMO,
+            &SUBMODE_RESIZE,
+            &SUBMODE_MOVE,
         ],
     },
     Section {
         name: "IC_EditorTweaks_FastEditing",
         title: "Fast editing",
         keybinds: &[
-            &RESIZE_BRICKS,
-            &SNAP_RESIZE,
-            &MODEL_EDITING,
+            &FAST_EDIT_MODE,
+            &SNAP,
+            &GAME_SNAPPING,
+            &USE_MODELS,
+            &NEXT_WAY,
+            &PREVIOUS_WAY,
+            &BOTH_WAYS,
             &LINE_POINT,
             &NEXT_ORIENTATION,
             &NEXT_SPINNER_VARIANT,

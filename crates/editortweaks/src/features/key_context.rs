@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
-use super::editor_modes::Mode;
 use super::keybinds::{self, Keybind};
 use super::{brick_resize, drag_select, editor_modes, gun_preview, ortho_view, slider_drag};
 use crate::game::editor_actions::ActionTest;
@@ -159,19 +158,39 @@ pub struct Condition {
 /// game asks whether they do (`editor_menu`), so does this.
 static CONDITIONS: &[Condition] = &[
     Condition {
-        keybind: &keybinds::RESIZE_BRICKS,
-        when: "in the modes about bricks, except Fast editing (always on there)",
-        holds: |_| editor_modes::is_about_bricks() && editor_modes::current() != Mode::FastEditing,
+        keybind: &keybinds::FAST_EDIT_MODE,
+        when: "in the editor, not moving bricks (a tap)",
+        holds: |now| now.moving.is_none(),
     },
     Condition {
-        keybind: &keybinds::MODEL_EDITING,
-        when: "while fast editing",
+        keybind: &keybinds::SNAP,
+        when: "in Fast Edit",
         holds: |_| brick_resize::is_fast_editing(),
     },
     Condition {
-        keybind: &keybinds::SNAP_RESIZE,
-        when: "while fast editing",
+        keybind: &keybinds::GAME_SNAPPING,
+        when: "in Fast Edit",
         holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
+        keybind: &keybinds::USE_MODELS,
+        when: "in Fast Edit",
+        holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
+        keybind: &keybinds::NEXT_WAY,
+        when: "in Fast Edit",
+        holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
+        keybind: &keybinds::PREVIOUS_WAY,
+        when: "in Fast Edit",
+        holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
+        keybind: &keybinds::BOTH_WAYS,
+        when: "while resizing in Fast Edit",
+        holds: |_| brick_resize::is_fast_editing() && brick_resize::is_dragging(),
     },
     Condition {
         keybind: &keybinds::NEXT_ORIENTATION,

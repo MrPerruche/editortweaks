@@ -137,6 +137,7 @@ mod spinner_curve;
 mod spinner_shape;
 mod typed_length;
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
 use std::sync::{Mutex, Once, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -151,6 +152,7 @@ use super::precise_moves::{self, Place};
 use crate::framework::settings::{Section, Setting};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::brick_model::BrickModels;
+use crate::game::editor_actions::EditorAction;
 use crate::game::editor_mode::{self, EditorModes};
 use crate::game::editor_object::{
     self, LocalBounds, Selection, SpawnTransforms, Vector, WorldTransforms,
@@ -199,7 +201,6 @@ pub struct BrickResize;
 pub static SETTINGS: [Section; 1] = [Section {
     title: "Fast editing",
     settings: &[
-        Setting::Choice(&key_mode::KEY_MODE),
         Setting::Choice(&snap::POINTS),
         Setting::Choice(&snap::EDGE_FRACTIONS),
         Setting::Choice(&snap::CROSSINGS),
@@ -300,6 +301,9 @@ struct Game {
     moves: Option<&'static MoveMode>,
     /// Spinners' values and cross-sections; without both, spinners keep their box.
     spinners: Option<(Spinners, SpinnerProfiles)>,
+    /// The game's snapping toggle (`Action_ToggleSnapping`, Space in the other modes), for
+    /// [`keybinds::GAME_SNAPPING`]; without it that key does nothing.
+    game_snapping: Option<EditorAction>,
 }
 
 impl Feature for BrickResize {
@@ -355,6 +359,10 @@ fn engine_init() -> Result<(), String> {
             Spinners::find().and_then(|spinners| Ok((spinners, SpinnerProfiles::find()?))),
             "spinners keep their box",
         ),
+        game_snapping: optional(
+            EditorAction::find("Action_ToggleSnapping"),
+            "the game snapping key does nothing in Fast Edit",
+        ),
     };
     let _ = GAME.set(game);
     mouse_moves::listen(take_movement)?;
@@ -376,9 +384,35 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     let Some(game) = GAME.get() else {
         return;
     };
+    // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
+    unsafe { game_snapping_key(game, editor) };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: `editor` is the live editor ticking, on the game thread.
     unsafe { state.tick(game, editor) };
+}
+
+/// Whether the game snapping key was held at the last frame.
+static GAME_SNAPPING_HELD: AtomicBool = AtomicBool::new(false);
+
+/// In Fast Edit, a press of [`keybinds::GAME_SNAPPING`] (Ctrl + Space) runs the game's own snapping
+/// toggle, as Space does in the other modes (Fast Edit takes Space for its own snapping).
+///
+/// # Safety
+/// `editor` must be the live editor ticking. Game thread only, holding no lock of this module: the
+/// game's action may tell the editor things.
+unsafe fn game_snapping_key(game: &Game, editor: *mut UObjectBase) {
+    let held = is_fast_editing() && keybinds::GAME_SNAPPING.is_held();
+    if !held || GAME_SNAPPING_HELD.swap(held, Ordering::Relaxed) {
+        GAME_SNAPPING_HELD.store(held, Ordering::Relaxed);
+        return;
+    }
+    if let Some(toggle) = &game.game_snapping {
+        // SAFETY: per the contract.
+        match unsafe { toggle.run(editor) } {
+            Ok(ran) => log!("the game's snapping toggled from Fast Edit (ran: {ran})"),
+            Err(reason) => log!("the game's snapping couldn't be toggled: {reason}"),
+        }
+    }
 }
 
 /// The left button (`Select`) starts and ends resizing or moving; the right one (`MoveCamera`) looks
@@ -428,6 +462,22 @@ pub unsafe fn typed_key(key: &FName, event: i32) -> bool {
     // SAFETY: per the contract.
     let name = unsafe { crate::game::reflection::name_text(key) };
     typed_length::key(&name, event)
+}
+
+/// A key the player's input got (`key`, `EInputEvent` `event`), after typing a length had its say
+/// (called by `click_swap`'s hook): whether the game is kept from it, as one of the keys fast editing
+/// takes in its mode (see [`key_mode::keeps_from_game`]).
+///
+/// # Safety
+/// `key` must be a valid name (of the live name pool). Game thread only.
+pub unsafe fn keeps_from_game(key: &FName, event: i32) -> bool {
+    // Releases of keys kept come after the mode, too.
+    if !is_fast_editing() && !key_mode::keeps_any() {
+        return false;
+    }
+    // SAFETY: per the contract.
+    let name = unsafe { crate::game::reflection::name_text(key) };
+    key_mode::keeps_from_game(&name, event)
 }
 
 /// Whether the type key ([`keybinds::TYPE_LENGTH`]) does something now.
@@ -852,7 +902,7 @@ impl State {
         {
             return;
         }
-        self.on_models = keybinds::MODEL_EDITING.is_held();
+        self.on_models = key_mode::models();
         if let Some(drag) = &self.drag
             && !drag.editor.is(editor)
         {
@@ -1575,10 +1625,7 @@ impl State {
         }
         // With the snap key held over a moved brick: the snap point of its own a press would grab.
         let grab_snap = self.grab_snap.get_or_insert_with(Snapper::default);
-        match self
-            .hover
-            .filter(|_| moving && keybinds::SNAP_RESIZE.is_held())
-        {
+        match self.hover.filter(|_| moving && key_mode::snapping()) {
             Some(hover) => {
                 let hovered = scene.get(hover.index);
                 let others = |other: &Placed| !core::ptr::eq(other, hovered);
@@ -1881,8 +1928,16 @@ impl State {
             }
             return true;
         }
-        let line_key =
-            pressed && is_fast_editing() && self.line_shows && keybinds::LINE_POINT.is_held();
+        // Fast editing is always on in its mode: the camera keeps the button, unless a drag of it
+        // could slide the moved bricks along the line (from a moved brick). A click of it still
+        // places a point: the line tool counts how far the mouse went meanwhile.
+        let slides =
+            self.line_tool.line().is_some() && self.hover.is_some_and(|hover| hover.grabbable);
+        let line_key = pressed
+            && is_fast_editing()
+            && self.line_shows
+            && slides
+            && keybinds::LINE_POINT.is_held();
         self.line_tool.right_button(pressed, line_key)
     }
 
@@ -1931,9 +1986,7 @@ impl State {
             return;
         };
         let models = drag.model_key.snapping(self.on_models, view.mouse);
-        let snapping = drag
-            .snap_key
-            .snapping(keybinds::SNAP_RESIZE.is_held(), view.mouse);
+        let snapping = drag.snap_key.snapping(key_mode::snapping(), view.mouse);
         if !snapping {
             drag.snapper.stop();
         }
@@ -2832,7 +2885,7 @@ impl Moving {
 /// [`State::grab_preview`]) and its piece there; else the piece under the mouse, at its point there
 /// (see [`motion::grabbed_point`]).
 fn grabbed(scene: &Scene, hover: &Hover, own: Option<&snap::Snap>) -> (Piece, Vec3) {
-    if keybinds::SNAP_RESIZE.is_held()
+    if key_mode::snapping()
         && let Some(own) = own
         && let Some(piece) = own_snap(own, hover.index)
     {

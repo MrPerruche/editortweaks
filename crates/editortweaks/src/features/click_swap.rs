@@ -120,6 +120,9 @@ unsafe extern "C" fn input_key(
             return true;
         }
     }
+    // SAFETY: the function's own argument: the caller's live copy of the key, on the game thread.
+    // Keys fast editing takes from the game in its mode (Space, the wheel's ways).
+    let kept = kept || unsafe { super::brick_resize::keeps_from_game(&(*key).name, event) };
     // SAFETY: the function's own argument: the caller's live copy of the key. Before the swap
     // below, which only touches mouse buttons: the keybinds want the physical key.
     unsafe {
