@@ -71,6 +71,8 @@ pub enum NoBridge {
     Touching,
     /// Faces that don't face each other, or don't overlap.
     NotFacing,
+    /// Faces pointing the same way (side by side, or one above the other).
+    SameWay,
     /// At an angle a box can't fill flush (tilted faces, an edge not flat to a face): a wedge's.
     Tilted,
 }
@@ -313,7 +315,11 @@ fn edge_corner(
 }
 
 fn face_face(a: &Face, b: &Face) -> Result<Vec<Span>, NoBridge> {
-    if dot(a.normal, b.normal) > -(1.0 - PARALLEL * PARALLEL / 2.0) {
+    let cosine = dot(a.normal, b.normal);
+    if cosine > 1.0 - PARALLEL * PARALLEL / 2.0 {
+        return Err(NoBridge::SameWay);
+    }
+    if cosine > -(1.0 - PARALLEL * PARALLEL / 2.0) {
         return Err(NoBridge::Tilted);
     }
     let gap = dot(sub(b.center, a.center), a.normal);
@@ -728,6 +734,13 @@ mod tests {
         );
         let bridge = |b: Face| bridges(&Piece::Face(a), &Piece::Face(b), PROFILE, &[]);
         assert_eq!(bridge(tilted).unwrap_err(), NoBridge::Tilted);
+        let same = face(
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [5.0, 5.0],
+        );
+        assert_eq!(bridge(same).unwrap_err(), NoBridge::SameWay);
         assert_eq!(bridge(behind).unwrap_err(), NoBridge::NotFacing);
         assert_eq!(bridge(apart).unwrap_err(), NoBridge::NotFacing);
     }

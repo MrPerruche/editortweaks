@@ -84,6 +84,13 @@ pub fn is_escape_down() -> bool {
     is_game_focused() && is_down(VK_ESCAPE)
 }
 
+/// The longest time between two clicks of a double click, as set in Windows.
+pub fn double_click_time() -> core::time::Duration {
+    // SAFETY: no arguments; it only reads a system setting.
+    let millis = unsafe { GetDoubleClickTime() };
+    core::time::Duration::from_millis(u64::from(millis))
+}
+
 /// Whether the middle mouse button is held right now.
 pub fn is_middle_button_down() -> bool {
     is_down(VK_MBUTTON)

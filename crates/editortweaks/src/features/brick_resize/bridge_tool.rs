@@ -22,7 +22,7 @@
 //! the rectangle around it. Not yet: tilted faces and edges at an angle to a face (a wedge's).
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::bridge::{self, Face, NoBridge, Span};
@@ -37,6 +37,7 @@ use crate::features::precise_moves;
 use crate::game::brick_editor;
 use crate::game::weak_object::WeakObject;
 use crate::math::{self, Quat};
+use crate::platform::keyboard;
 use crate::prelude::*;
 
 /// A piece clicked or pointed at, as it was then.
@@ -198,9 +199,6 @@ pub struct Order {
     pub center: Vec3,
 }
 
-/// Within this of a click on the same piece, a second click is a double click (selecting).
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-
 /// What a click did.
 pub enum Clicked {
     Nothing,
@@ -330,7 +328,7 @@ impl BridgeTool {
         };
         if first.is_same(&second) {
             self.first = None;
-            if clicked_at.is_some_and(|at| now - at <= DOUBLE_CLICK) {
+            if clicked_at.is_some_and(|at| now - at <= keyboard::double_click_time()) {
                 return Clicked::Select(second.object);
             }
             return Clicked::Told("Bridge cancelled");
@@ -342,6 +340,7 @@ impl BridgeTool {
             return Clicked::Told(match self.refused {
                 Some(NoBridge::Touching) => "They touch: nothing to bridge",
                 Some(NoBridge::NotFacing) => "These faces don't face each other",
+                Some(NoBridge::SameWay) => "These faces point the same way: nothing between them",
                 Some(NoBridge::Tilted) => "At an angle: that needs a wedge (not yet)",
                 None => "No bridge here",
             });

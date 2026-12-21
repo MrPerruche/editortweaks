@@ -12,7 +12,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use model_io::spinner as shape;
 use std::sync::Once;
 
-use super::{CHANGED, Game, LOG_NO_INTERFACE};
+use super::{CHANGED, Game, LOG_NO_INTERFACE, own_operation};
 use crate::features::keybinds;
 use crate::game::spinner::{Property, Values};
 use crate::prelude::*;
@@ -99,7 +99,7 @@ pub unsafe fn cycle(
             (other != object && spinners.is_spinner(other)).then_some(other)
         });
         let mut changed = Vec::new();
-        game.editor.operation(editor, CHANGED, || {
+        own_operation(game, editor, CHANGED, || {
             for brick in [Some(object), counterpart].into_iter().flatten() {
                 let values = Values {
                     shape: next,

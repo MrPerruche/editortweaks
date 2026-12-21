@@ -45,7 +45,11 @@
 //!   face through it. Bricks without a model (see `game::brick_model`) keep their box.
 //!
 //! In the Move submode, dragging a brick moves it with the selection, as below, without starting a
-//! move first; a click selects (see [`move_press`]). In Fast Edit the game doesn't get Space (its
+//! move first (see [`move_press`]). In Resize and Move, a click is always the tool's (moving a hair
+//! makes a tiny change); a double click on a brick undoes what its first click changed and selects
+//! the brick (Shift: adds it), see [`DoubleClick`]; in Bridge, whose clicks pick pieces, a double
+//! click selects too. Bricks changed otherwise (a move applied, undo, the side panel) are gathered
+//! again (see [`CHANGES`]). In Fast Edit the game doesn't get Space (its
 //! snapping, and the camera pivot), nor the ways' keys on the wheel (see
 //! [`key_mode::keeps_from_game`]); Ctrl + Space ([`keybinds::GAME_SNAPPING`]) runs the game's own
 //! snapping toggle instead.
@@ -148,7 +152,7 @@ mod spinner_shape;
 mod typed_length;
 mod ways;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::HashSet;
 use std::sync::{Mutex, Once, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -323,6 +327,9 @@ struct Game {
     /// Saving and loading bricks, to make bridges' (see [`bridge_tool`]); without it, the Bridge
     /// submode makes nothing.
     archive: Option<VehicleArchive>,
+    /// The editor's undo (`Action_Undo`), for a double click undoing what its first click did;
+    /// without it, that stays.
+    undo: Option<EditorAction>,
 }
 
 impl Feature for BrickResize {
@@ -383,6 +390,10 @@ fn engine_init() -> Result<(), String> {
             "the game snapping key does nothing in Fast Edit",
         ),
         archive: optional(vehicle_archive::find(), "the Bridge submode makes nothing"),
+        undo: optional(
+            EditorAction::find("Action_Undo"),
+            "a double click keeps what its first click did",
+        ),
     };
     let _ = GAME.set(game);
     mouse_moves::listen(take_movement)?;
@@ -404,14 +415,24 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     let Some(game) = GAME.get() else {
         return;
     };
+    if !POST_MODIFY_TRIED.swap(true, Ordering::Relaxed) {
+        // SAFETY: `editor` is the live editor ticking, on the game thread.
+        if let Err(reason) = unsafe { game.editor.after_modify(editor, operation_ended) } {
+            log!("bricks changed otherwise than by fast editing keep their old boxes: {reason}");
+        }
+    }
     // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
     unsafe { game_snapping_key(game, editor) };
-    let order = {
+    let (order, double) = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `editor` is the live editor ticking, on the game thread.
         unsafe { state.tick(game, editor) };
-        state.bridge.order.take()
+        (state.bridge.order.take(), state.double.take())
     };
+    if let Some(double) = double {
+        // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
+        unsafe { double_click(game, editor, double) };
+    }
     if let Some(order) = order {
         // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
         unsafe { bridge_tool::make(game, editor, order) };
@@ -420,6 +441,73 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
         state.scene = None;
         state.hover = None;
     }
+}
+
+/// Editor operations ended that weren't this feature's own (moves applied, undo and redo, the side
+/// panel, other features...): when it changes, the scene is gathered again (the bricks may have
+/// moved, changed or been made again, as undo does). The feature's own operations update the scene
+/// themselves ([`own_operation`]).
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+static OWN_OPERATION: AtomicBool = AtomicBool::new(false);
+static POST_MODIFY_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// `BrickEditor::after_modify`'s callback: an operation ended.
+fn operation_ended(_flags: u32) {
+    if !OWN_OPERATION.load(Ordering::Relaxed) {
+        CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`BrickEditor::operation`] for a change this feature updates its scene for itself: it doesn't
+/// make the scene gathered again (see [`CHANGES`]).
+///
+/// # Safety
+/// As for [`BrickEditor::operation`].
+unsafe fn own_operation(game: &Game, editor: *mut UObjectBase, flags: u32, change: impl FnOnce()) {
+    let outer = OWN_OPERATION.swap(true, Ordering::Relaxed);
+    // SAFETY: per the contract.
+    unsafe { game.editor.operation(editor, flags, change) };
+    OWN_OPERATION.store(outer, Ordering::Relaxed);
+}
+
+/// A double click on a brick in Resize or Move: what the first click changed is undone, and the
+/// brick is selected (Shift: added).
+struct DoubleClick {
+    object: WeakObject,
+    add: bool,
+    undo: bool,
+}
+
+/// The press and release of a click, kept to tell a double click: when it was pressed, on which
+/// brick, and whether it changed anything (one undo step).
+struct LastClick {
+    pressed: Instant,
+    object: WeakObject,
+    changed: bool,
+}
+
+/// Does what a double click asks (see [`DoubleClick`]): the undo now, the selection at the editor
+/// modes' next tick, after it.
+///
+/// # Safety
+/// `editor` must be the live editor ticking. Game thread only, holding no lock of this module: the
+/// undo tells the editor and other features.
+unsafe fn double_click(game: &Game, editor: *mut UObjectBase, double: DoubleClick) {
+    if double.undo {
+        match &game.undo {
+            // SAFETY: per the contract.
+            Some(undo) => match unsafe { undo.run(editor) } {
+                Ok(_) => log!("double click: the first click's change undone"),
+                Err(reason) => log!("double click: the first click's change not undone: {reason}"),
+            },
+            None => log!("double click: the first click's change not undone (no undo action)"),
+        }
+    }
+    editor_modes::request(Request::Select {
+        objects: vec![double.object],
+        add: double.add,
+        then_move: false,
+    });
 }
 
 /// Whether the game snapping key was held at the last frame.
@@ -883,11 +971,20 @@ struct State {
     /// release).
     bridge: BridgeTool,
     bridge_pressed: bool,
-    /// Whether the last press of the left button was with Shift (the game's `AddToSelection`): a
-    /// click then adds the brick to the selection.
-    press_add: bool,
     /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
     select_held: bool,
+    /// [`CHANGES`] when the scene was gathered.
+    seen_changes: u32,
+    /// The last click (press and release) in Resize or Move, and the press going on (when, on
+    /// which brick), to tell a double click.
+    last_click: Option<LastClick>,
+    pressing: Option<(Instant, WeakObject)>,
+    /// A double click to do at the end of the tick, outside the lock, and whether its release is
+    /// taken too.
+    double: Option<DoubleClick>,
+    double_pressed: bool,
+    /// Whether a press on a brick that can't be resized was taken (then so is its release).
+    idle_pressed: bool,
 }
 
 /// A short text at a point of a brick (in the vehicle), since when: the way just chosen.
@@ -958,8 +1055,13 @@ impl State {
             notice: None,
             bridge: BridgeTool::new(),
             bridge_pressed: false,
-            press_add: false,
             select_held: false,
+            seen_changes: 0,
+            last_click: None,
+            pressing: None,
+            double: None,
+            double_pressed: false,
+            idle_pressed: false,
         }
     }
 
@@ -993,7 +1095,10 @@ impl State {
                 // Gathered again when the editor's mode changes, or the move does (moved bricks
                 // show elsewhere).
                 let wanted = if held { wanted(game, editor) } else { None };
-                if wanted != self.gathered {
+                let changes = CHANGES.load(Ordering::Relaxed);
+                let changed = changes != self.seen_changes;
+                self.seen_changes = changes;
+                if wanted != self.gathered || changed {
                     self.hover = None;
                     self.curve_hover = None;
                     self.slide_from = None;
@@ -1511,7 +1616,7 @@ impl State {
         let resizing = &mut face.resizing;
         // SAFETY: per the contract; the editor is live, the brick checked this frame.
         unsafe {
-            game.editor.operation(editor, CHANGED, || {
+            own_operation(game, editor, CHANGED, || {
                 apply(game, resizing, size, false);
             });
         }
@@ -1930,9 +2035,36 @@ impl State {
         if !is_fast_editing() {
             return false;
         }
-        self.press_add = add;
         let editing = matches!(self.gathered, Some(Gathered::Editing));
-        match editor_modes::submode() {
+        let submode = editor_modes::submode();
+        // Resize and Move: a click is always the tool's (even moving a hair: a tiny change); a
+        // second one soon after on the same brick undoes what the first changed and selects it.
+        self.pressing = None;
+        if editing && matches!(submode, Submode::Resize | Submode::Move) {
+            let hovered = match (&self.scene, self.hover) {
+                (Some(scene), Some(hover)) => Some(scene.get(hover.index).object),
+                _ => None,
+            };
+            if let (Some(object), Some(last)) = (hovered, &self.last_click)
+                && last.object == object
+                && last.pressed.elapsed() <= keyboard::double_click_time()
+            {
+                log!(
+                    "double click in {submode:?}: selecting the brick (undo: {})",
+                    last.changed
+                );
+                self.double = Some(DoubleClick {
+                    object,
+                    add,
+                    undo: last.changed,
+                });
+                self.last_click = None;
+                self.double_pressed = true;
+                return true;
+            }
+            self.pressing = hovered.map(|object| (Instant::now(), object));
+        }
+        match submode {
             Submode::Move if editing => return self.press_to_move(add),
             Submode::Bridge if editing => {
                 self.bridge_pressed = true;
@@ -1970,6 +2102,11 @@ impl State {
         if pressed {
             self.line_tool.cancel_press();
             self.face = None;
+        } else if self.pressing.is_some() {
+            // A brick that can't be resized: the click is still the mode's (a double click
+            // selects it), not the game's.
+            self.idle_pressed = true;
+            return true;
         }
         pressed
     }
@@ -2270,20 +2407,21 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
-        if core::mem::take(&mut self.bridge_pressed) {
+        if core::mem::take(&mut self.bridge_pressed) || core::mem::take(&mut self.double_pressed) {
+            return true;
+        }
+        if core::mem::take(&mut self.idle_pressed) {
+            self.clicked(false);
             return true;
         }
         if let Some(press) = self.move_press.take() {
             match press.phase {
-                // A click: selects the brick, as in Select.
-                Phase::Pressed => editor_modes::request(Request::Select {
-                    objects: vec![press.object],
-                    add: press.add,
-                    then_move: false,
-                }),
-                // Let go before the move showed: it ends where it is.
+                // A click: nothing (a double click selects).
+                Phase::Pressed => {}
+                // Let go before the move showed: it ends where it is (nothing moved).
                 Phase::Starting(_) => editor_modes::request(Request::Commit),
             }
+            self.clicked(false);
             return true;
         }
         match &self.drag {
@@ -2295,6 +2433,16 @@ impl State {
                 true
             }
         }
+    }
+
+    /// The press going on was let go: a click, which `changed` something (one undo step) or not,
+    /// kept to tell a double click.
+    fn clicked(&mut self, changed: bool) {
+        self.last_click = self.pressing.take().map(|(pressed, object)| LastClick {
+            pressed,
+            object,
+            changed,
+        });
     }
 
     /// Follows the mouse: resizes the brick, or moves the bricks.
@@ -2356,23 +2504,8 @@ impl State {
                 .is_some_and(|edit| edit != editing.dragging.unchanged()),
             Action::Curve(editing) => editing.changed(),
         };
+        self.clicked(changed);
         if !changed {
-            // A click (let go exactly where pressed): selects the brick, as in Select (Shift:
-            // adds it). There's no threshold: the drag starts on the press, any move is one.
-            let clicked = match &drag.action {
-                Action::Resize(resizing) => Some(resizing.brick.object),
-                Action::Spinner(editing) => Some(editing.brick.object),
-                Action::Move(_) | Action::Curve(_) => None,
-            };
-            if let Some(object) = clicked
-                && drag.pointer.at() == drag.pointer.start()
-            {
-                editor_modes::request(Request::Select {
-                    objects: vec![object],
-                    add: core::mem::take(&mut self.press_add),
-                    then_move: false,
-                });
-            }
             // A face clicked can have its size typed next.
             if let (Action::Resize(resizing), Some(editor), Some(scene)) =
                 (drag.action, drag.editor.get(), &self.scene)
@@ -2463,7 +2596,7 @@ impl State {
         };
         // SAFETY: per the contract; the editor and the spinner are live.
         unsafe {
-            game.editor.operation(editor, CHANGED, || {
+            own_operation(game, editor, CHANGED, || {
                 apply_spinner(game, &mut editing, false);
             });
             let counterpart = editing.counterpart.as_ref().map(|(other, _)| &other.object);
@@ -2491,7 +2624,7 @@ impl State {
         };
         // SAFETY: per the contract; the editor is live, the chain's spinners its own.
         unsafe {
-            game.editor.operation(editor, CHANGED, || {
+            own_operation(game, editor, CHANGED, || {
                 editing.write(game, false);
             });
             self.update_scene(game, &editing.objects());
@@ -2536,7 +2669,7 @@ impl State {
         // SAFETY: per the contract; the editor and the brick are live.
         unsafe {
             let size = game.sizes.size(object);
-            game.editor.operation(editor, CHANGED, || {
+            own_operation(game, editor, CHANGED, || {
                 apply(game, &mut resizing, size, false);
             });
             self.update_scene(game, &resizing.objects());

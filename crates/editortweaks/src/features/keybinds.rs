@@ -198,12 +198,12 @@ pub static TYPE_LENGTH: Keybind = Keybind::new(
 );
 
 /// Pressed in Fast Edit over a brick, selects it as Select's click does (Shift: adds it): for a
-/// key other than the left click, which also selects there with a click that doesn't move
-/// (`brick_resize`). No key by default.
+/// key other than the left click, which selects there with a double click (`brick_resize`). No key
+/// by default.
 pub static FAST_EDIT_SELECT: Keybind = Keybind::new(
     "EditorTweaks_FastEditSelect",
     "Select (Fast Edit)",
-    "Press in Fast Edit over a brick to select it (with Shift: add it to the selection). A left click that doesn't move the mouse selects too (a double click in Bridge).",
+    "Press in Fast Edit over a brick to select it (with Shift: add it to the selection). A double click selects too.",
     &[],
 );
 

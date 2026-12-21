@@ -2,7 +2,8 @@
 //! selection, as the moves of [`super::motion`] do, without starting a move first.
 //!
 //! A press on a brick waits ([`MovePress`]): let go without moving the mouse, it's a click, which
-//! selects the brick as in Select (Shift: adds it). Once the mouse moves at all, the brick
+//! does nothing (a double click selects, see `super::DoubleClick`). Once the mouse moves at all,
+//! the brick
 //! is selected if it isn't (alone, or added with Shift), the game's move of the selection starts
 //! with the gizmo (the mouse free), and once the move shows, the drag goes on as a move's, from
 //! where it was pressed: the mouse's way meanwhile is kept in the press's [`Pointer`]. Letting go
