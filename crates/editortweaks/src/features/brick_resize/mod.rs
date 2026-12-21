@@ -46,9 +46,8 @@
 //!
 //! In the Move submode, dragging a brick moves it with the selection, as below, without starting a
 //! move first (see [`move_press`]). In Resize and Move, a click is always the tool's (moving a hair
-//! makes a tiny change); a double click on a brick undoes what its first click changed and selects
-//! the brick (Shift: adds it), see [`DoubleClick`]; in Bridge, whose clicks pick pieces, a double
-//! click selects too. Bricks changed otherwise (a move applied, undo, the side panel) are gathered
+//! makes a tiny change), and doesn't select: selecting is Select's (a double click selecting is
+//! built but off, see [`DOUBLE_CLICK_SELECTS`]). Bricks changed otherwise (a move applied, undo, the side panel) are gathered
 //! again (see [`CHANGES`]). In Fast Edit the game doesn't get Space (its
 //! snapping, and the camera pivot), nor the ways' keys on the wheel (see
 //! [`key_mode::keeps_from_game`]); Ctrl + Space ([`keybinds::GAME_SNAPPING`]) runs the game's own
@@ -465,6 +464,13 @@ unsafe fn own_operation(game: &Game, editor: *mut UObjectBase, flags: u32, chang
     unsafe { game.editor.operation(editor, flags, change) };
     OWN_OPERATION.store(outer, Ordering::Relaxed);
 }
+
+/// Whether a double click on a brick selects it in Fast Edit (undoing what its first click
+/// changed), a still click beside a brick unselects, and [`keybinds::FAST_EDIT_SELECT`] works.
+/// Off for now (it felt odd in game, 2026-12-21): clicks only resize, move or bridge, and the key
+/// isn't listed. Turning it on again also means listing the key in `keybinds::SECTIONS` and its
+/// line in `key_context::CONDITIONS`.
+pub const DOUBLE_CLICK_SELECTS: bool = false;
 
 /// The press and release of a click, kept to tell a double click: when it was pressed, on which
 /// brick, and whether it changed anything (one undo step).
@@ -1160,7 +1166,9 @@ impl State {
                 self.follow_move_press(game, cursor);
                 self.switch_way();
                 self.point_bridge(game);
-                self.select_key();
+                if DOUBLE_CLICK_SELECTS {
+                    self.select_key();
+                }
             } else {
                 // The mouse is off the view.
                 self.hover = None;
@@ -2034,7 +2042,8 @@ impl State {
                 (Some(scene), Some(hover)) => Some(scene.get(hover.index).object),
                 _ => None,
             };
-            if let (Some(object), Some(last)) = (hovered, &self.last_click)
+            if DOUBLE_CLICK_SELECTS
+                && let (Some(object), Some(last)) = (hovered, &self.last_click)
                 && last.object == object
                 && last.pressed.elapsed() <= keyboard::double_click_time()
             {
@@ -2047,7 +2056,7 @@ impl State {
                 self.last_click = None;
                 return false;
             }
-            let on_nothing = self.under_mouse().is_none();
+            let on_nothing = DOUBLE_CLICK_SELECTS && self.under_mouse().is_none();
             self.pressing = hovered.map(|object| Pressing {
                 at: Instant::now(),
                 object,

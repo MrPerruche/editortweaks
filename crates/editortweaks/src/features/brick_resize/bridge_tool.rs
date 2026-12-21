@@ -328,7 +328,9 @@ impl BridgeTool {
         };
         if first.is_same(&second) {
             self.first = None;
-            if clicked_at.is_some_and(|at| now - at <= keyboard::double_click_time()) {
+            if super::DOUBLE_CLICK_SELECTS
+                && clicked_at.is_some_and(|at| now - at <= keyboard::double_click_time())
+            {
                 return Clicked::Select;
             }
             return Clicked::Told("Bridge cancelled");

@@ -475,7 +475,7 @@ static SECTIONS: [Section; 7] = [
             &SLIDE_ALONG_LINE,
             &CLEAR_LINE,
             &TYPE_LENGTH,
-            &FAST_EDIT_SELECT,
+            // `FAST_EDIT_SELECT` comes back with `brick_resize::DOUBLE_CLICK_SELECTS`.
             &COPY_LOOKS,
             &COPY_PROPERTIES,
         ],
