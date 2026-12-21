@@ -184,7 +184,7 @@ use crate::math;
 use crate::platform::keyboard;
 use crate::prelude::*;
 
-use bridge_tool::{Anchor, BridgeTool};
+use bridge_tool::{Anchor, BridgeTool, Clicked};
 use draw::{Drawing, PixelSize};
 use geometry::{Bounds, Frame, Ray, Vec3};
 use hinge::Hinge;
@@ -883,6 +883,11 @@ struct State {
     /// release).
     bridge: BridgeTool,
     bridge_pressed: bool,
+    /// Whether the last press of the left button was with Shift (the game's `AddToSelection`): a
+    /// click then adds the brick to the selection.
+    press_add: bool,
+    /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
+    select_held: bool,
 }
 
 /// A short text at a point of a brick (in the vehicle), since when: the way just chosen.
@@ -953,6 +958,8 @@ impl State {
             notice: None,
             bridge: BridgeTool::new(),
             bridge_pressed: false,
+            press_add: false,
+            select_held: false,
         }
     }
 
@@ -1058,6 +1065,7 @@ impl State {
                 self.follow_move_press(game, cursor);
                 self.switch_way();
                 self.point_bridge(game);
+                self.select_key();
             } else {
                 // The mouse is off the view.
                 self.hover = None;
@@ -1748,6 +1756,24 @@ impl State {
         own_snap(snapped, hover.index).map(|piece| (piece, snapped))
     }
 
+    /// A press of [`keybinds::FAST_EDIT_SELECT`] over a brick selects it (Shift: adds it).
+    fn select_key(&mut self) {
+        let held = keybinds::FAST_EDIT_SELECT.is_held();
+        let pressed = held && !self.select_held;
+        self.select_held = held;
+        if !pressed || !matches!(self.gathered, Some(Gathered::Editing)) {
+            return;
+        }
+        if let (Some(scene), Some(hover)) = (&self.scene, self.hover) {
+            let object = scene.get(hover.index).object;
+            editor_modes::request(Request::Select {
+                objects: vec![object],
+                add: keyboard::is_shift_down(),
+                then_move: false,
+            });
+        }
+    }
+
     /// In the Bridge submode, the piece of a box under the mouse is the bridge's second one (see
     /// [`bridge_tool`]); out of it, the pieces are forgotten.
     ///
@@ -1904,19 +1930,28 @@ impl State {
         if !is_fast_editing() {
             return false;
         }
+        self.press_add = add;
         let editing = matches!(self.gathered, Some(Gathered::Editing));
         match editor_modes::submode() {
             Submode::Move if editing => return self.press_to_move(add),
             Submode::Bridge if editing => {
                 self.bridge_pressed = true;
-                if let Some(text) = self.bridge.click() {
-                    log!("bridge: {text}");
-                    let at = self.hover.map_or([0.0; 3], |hover| hover.point);
-                    self.notice = Some(Notice {
-                        since: Instant::now(),
-                        at,
-                        text: text.into(),
-                    });
+                match self.bridge.click() {
+                    Clicked::Nothing => {}
+                    Clicked::Told(text) => {
+                        log!("bridge: {text}");
+                        let at = self.hover.map_or([0.0; 3], |hover| hover.point);
+                        self.notice = Some(Notice {
+                            since: Instant::now(),
+                            at,
+                            text: text.into(),
+                        });
+                    }
+                    Clicked::Select(object) => editor_modes::request(Request::Select {
+                        objects: vec![object],
+                        add,
+                        then_move: false,
+                    }),
                 }
                 return true;
             }
@@ -2322,7 +2357,23 @@ impl State {
             Action::Curve(editing) => editing.changed(),
         };
         if !changed {
-            // A click without a drag: a face clicked can have its size typed next.
+            // A click (let go exactly where pressed): selects the brick, as in Select (Shift:
+            // adds it). There's no threshold: the drag starts on the press, any move is one.
+            let clicked = match &drag.action {
+                Action::Resize(resizing) => Some(resizing.brick.object),
+                Action::Spinner(editing) => Some(editing.brick.object),
+                Action::Move(_) | Action::Curve(_) => None,
+            };
+            if let Some(object) = clicked
+                && drag.pointer.at() == drag.pointer.start()
+            {
+                editor_modes::request(Request::Select {
+                    objects: vec![object],
+                    add: core::mem::take(&mut self.press_add),
+                    then_move: false,
+                });
+            }
+            // A face clicked can have its size typed next.
             if let (Action::Resize(resizing), Some(editor), Some(scene)) =
                 (drag.action, drag.editor.get(), &self.scene)
             {

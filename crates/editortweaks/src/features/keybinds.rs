@@ -197,6 +197,16 @@ pub static TYPE_LENGTH: Keybind = Keybind::new(
     &["Enter"],
 );
 
+/// Pressed in Fast Edit over a brick, selects it as Select's click does (Shift: adds it): for a
+/// key other than the left click, which also selects there with a click that doesn't move
+/// (`brick_resize`). No key by default.
+pub static FAST_EDIT_SELECT: Keybind = Keybind::new(
+    "EditorTweaks_FastEditSelect",
+    "Select (Fast Edit)",
+    "Press in Fast Edit over a brick to select it (with Shift: add it to the selection). A left click that doesn't move the mouse selects too (a double click in Bridge).",
+    &[],
+);
+
 /// Clicked in Fast Edit on a brick, gives its looks (color, material,
 /// pattern and the pattern's scale, rotation and offset) to the selected bricks and the bricks made
 /// next (`copy_properties`).
@@ -465,6 +475,7 @@ static SECTIONS: [Section; 7] = [
             &SLIDE_ALONG_LINE,
             &CLEAR_LINE,
             &TYPE_LENGTH,
+            &FAST_EDIT_SELECT,
             &COPY_LOOKS,
             &COPY_PROPERTIES,
         ],

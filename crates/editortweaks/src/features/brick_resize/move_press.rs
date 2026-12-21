@@ -2,7 +2,7 @@
 //! selection, as the moves of [`super::motion`] do, without starting a move first.
 //!
 //! A press on a brick waits ([`MovePress`]): let go without moving the mouse, it's a click, which
-//! selects the brick as in Select (Shift: adds it). Once the mouse moves [`DRAG_PIXELS`], the brick
+//! selects the brick as in Select (Shift: adds it). Once the mouse moves at all, the brick
 //! is selected if it isn't (alone, or added with Shift), the game's move of the selection starts
 //! with the gizmo (the mouse free), and once the move shows, the drag goes on as a move's, from
 //! where it was pressed: the mouse's way meanwhile is kept in the press's [`Pointer`]. Letting go
@@ -15,9 +15,6 @@ use std::time::{Duration, Instant};
 
 use crate::features::mouse_moves::Pointer;
 use crate::game::weak_object::WeakObject;
-
-/// How far the mouse must move (pixels) for a press to be a drag, not a click.
-pub const DRAG_PIXELS: f32 = 4.0;
 
 /// How long the game's move may take to show after it's asked for, before the press is dropped.
 pub const START_WAIT: Duration = Duration::from_secs(1);
@@ -50,12 +47,13 @@ impl MovePress {
         }
     }
 
-    /// Follows the mouse for a frame (the cursor where it is, if known): whether it's gone far
-    /// enough to be a drag.
+    /// Follows the mouse for a frame (the cursor where it is, if known): whether it moved at all
+    /// (a drag).
     pub fn is_drag(&mut self, cursor: Option<[f32; 2]>) -> bool {
         let at = self.pointer.point(cursor);
         let start = self.pointer.start();
-        (at[0] - start[0]).hypot(at[1] - start[1]) >= DRAG_PIXELS
+        // Any move: tiny adjustments are drags too.
+        at != start
     }
 
     /// Whether the move was asked for too long ago to still be waited for.

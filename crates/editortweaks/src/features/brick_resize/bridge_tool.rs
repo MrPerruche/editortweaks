@@ -14,10 +14,15 @@
 //! bridge is its own mirror image, across the plane), which the game pairs with it. The new bricks
 //! end up the selection, as pasted bricks do.
 //!
+//! A click picks pieces, so selecting there takes a double click on a brick (Shift: adds it): the
+//! first click only marked a piece, which the second forgets. A slower second click on the first
+//! piece cancels it.
+//!
 //! With models on, the model's pieces count: a vertex as a corner, an edge as an edge, a face as
 //! the rectangle around it. Not yet: tilted faces and edges at an angle to a face (a wedge's).
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::bridge::{self, Face, NoBridge, Span};
@@ -193,6 +198,18 @@ pub struct Order {
     pub center: Vec3,
 }
 
+/// Within this of a click on the same piece, a second click is a double click (selecting).
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// What a click did.
+pub enum Clicked {
+    Nothing,
+    /// Something to tell the player.
+    Told(&'static str),
+    /// A double click on this brick: select it.
+    Select(WeakObject),
+}
+
 /// The submode's state: the first piece clicked, and the bridges to the piece pointed at.
 pub struct BridgeTool {
     pub first: Option<Anchor>,
@@ -206,6 +223,8 @@ pub struct BridgeTool {
     selected: Option<Anchor>,
     /// Whether R was held at the last frame.
     next_held: bool,
+    /// When the first piece was clicked last.
+    clicked_at: Option<Instant>,
     /// A brick to make at the end of the tick, outside the lock.
     pub order: Option<Order>,
 }
@@ -220,6 +239,7 @@ impl BridgeTool {
             refused: None,
             selected: None,
             next_held: false,
+            clicked_at: None,
             order: None,
         }
     }
@@ -294,26 +314,32 @@ impl BridgeTool {
         self.spans.get(self.choice)
     }
 
-    /// A click: on a piece, the first one, or the second (the brick is ordered); elsewhere, the
-    /// first one is forgotten. What to tell the player, if anything.
-    pub fn click(&mut self) -> Option<&'static str> {
+    /// A click: on a piece, the first one, or the second (the brick is ordered); on the first
+    /// again, a double click or a cancel; elsewhere, the first one is forgotten.
+    pub fn click(&mut self) -> Clicked {
+        let now = Instant::now();
+        let clicked_at = self.clicked_at.take();
         let Some(second) = self.second.clone() else {
             self.first = None;
-            return None;
+            return Clicked::Nothing;
         };
         let Some(first) = self.first.clone() else {
             self.first = Some(second);
-            return Some("Bridge from here: now click another piece");
+            self.clicked_at = Some(now);
+            return Clicked::Told("Bridge from here: now click another piece");
         };
         if first.is_same(&second) {
             self.first = None;
-            return Some("Bridge cancelled");
+            if clicked_at.is_some_and(|at| now - at <= DOUBLE_CLICK) {
+                return Clicked::Select(second.object);
+            }
+            return Clicked::Told("Bridge cancelled");
         }
         let Some(source) = source(&first, &second, self.selected.as_ref()) else {
-            return Some("Bridges copy a resizable brick: click one, or select one first");
+            return Clicked::Told("Bridges copy a resizable brick: click one, or select one first");
         };
         let Some(span) = self.shown() else {
-            return Some(match self.refused {
+            return Clicked::Told(match self.refused {
                 Some(NoBridge::Touching) => "They touch: nothing to bridge",
                 Some(NoBridge::NotFacing) => "These faces don't face each other",
                 Some(NoBridge::Tilted) => "At an angle: that needs a wedge (not yet)",
@@ -323,7 +349,7 @@ impl BridgeTool {
         self.order = Some(order(source, span));
         self.first = None;
         self.spans.clear();
-        None
+        Clicked::Nothing
     }
 
     /// The box of the brick that would be made: where it goes and its size.

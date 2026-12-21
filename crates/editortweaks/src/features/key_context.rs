@@ -232,6 +232,11 @@ static CONDITIONS: &[Condition] = &[
         holds: |_| brick_resize::takes_typed_keys(),
     },
     Condition {
+        keybind: &keybinds::FAST_EDIT_SELECT,
+        when: "in Fast Edit, over a brick",
+        holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
         keybind: &keybinds::COPY_LOOKS,
         when: "while fast editing, not moving bricks",
         holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
