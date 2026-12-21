@@ -1,5 +1,4 @@
-//! Typing an exact length, as in CAD: a press of [`keybinds::TYPE_LENGTH`] (Enter by default; Alt
-//! let go, Alt + Enter is the engine's full screen key) opens a text box on a length showing
+//! Typing an exact length, as in CAD: a press of [`keybinds::TYPE_LENGTH`] (Enter by default) opens a text box on a length showing
 //! (`super::line_label`, a real text box of the game's: cursor, selection, Ctrl + C / V / Z). It
 //! holds the length at full precision and its unit, all selected: typing replaces it, Left or
 //! Right moves into it. What's typed is read in the editor's unit (the unit may be left in or out),

@@ -1,5 +1,5 @@
 //! The line moved bricks turn about or slide along (see [`super::hinge`]), placed by two points
-//! while moving bricks with the mouse free (the gizmo showing): with the resize key held, a click
+//! while moving bricks with the mouse free (the gizmo showing): while fast editing, a click
 //! of the line key ([`crate::features::keybinds::LINE_POINT`], the right mouse button by default)
 //! places a point where snapping finds one under the mouse (on any brick, moved ones too: see
 //! [`super::snap`]); the second point makes the line, replacing the last one. A click on the first
@@ -8,10 +8,10 @@
 //!
 //! Only a click counts: a press that moves the mouse further than a few pixels places nothing
 //! (started on a moved brick with a line placed, it slides the bricks along the line: see
-//! [`LineTool::is_dragging`]). On the right mouse button (the game's camera button), a press is the
-//! line key's while a point can be placed, so the camera doesn't start moving (and capture the
-//! mouse) under it: it moves once the resize key is let go (to bring the second point into view,
-//! say). The line stays where it was placed in the vehicle, shows while moving with the mouse free,
+//! [`LineTool::is_dragging`]). On the right mouse button (the game's camera button), the camera
+//! still moves with a drag (to bring the second point into view, say): the press stays the game's,
+//! unless it may slide moved bricks along the line, and a release that hardly moved places the
+//! point. The line stays where it was placed in the vehicle, shows while moving with the mouse free,
 //! and lasts until cleared or replaced, or less long (a setting, see [`LINE_LASTS`]).
 //!
 //! Whenever the line shows it can be clicked away, even when no point can be placed: a move can
@@ -271,7 +271,7 @@ impl LineTool {
         vehicle: Option<Frame>,
     ) -> bool {
         // Only a press seen going down while a point could be placed the frame before counts: not
-        // a key already down when the resize key was pressed (a camera move going on).
+        // a key already down when fast editing started (a camera move going on).
         let started = held && !self.held && can_be_placed && self.ready;
         if started {
             let pick = self

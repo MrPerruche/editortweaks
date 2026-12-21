@@ -1,0 +1,76 @@
+//! Ways: how dragging a kind of piece acts in the Resize submode, switched over a piece of that kind
+//! with the ways' keys (`keybinds::NEXT_WAY`, `PREVIOUS_WAY`: Ctrl + the mouse wheel), kept while
+//! the game runs (`docs/fast-edit-mode.md`). A short notice at the piece tells the way chosen.
+//!
+//! So far only edges have two: resizing (across their length) or swinging (turning about the
+//! opposite edge, see `resize::Resize::swing_target`).
+
+/// The kinds of pieces that may have ways.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Face,
+    Edge,
+    Corner,
+    Spinner,
+}
+
+impl Kind {
+    fn plural(self) -> &'static str {
+        match self {
+            Kind::Face => "Faces",
+            Kind::Edge => "Edges",
+            Kind::Corner => "Corners",
+            Kind::Spinner => "Spinners",
+        }
+    }
+}
+
+/// How an edge drags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EdgeWay {
+    /// Across its length: the brick's two sizes there change.
+    #[default]
+    Resize,
+    /// About the opposite edge, the brick stretching to reach the mouse.
+    Swing,
+}
+
+impl EdgeWay {
+    const ALL: [Self; 2] = [Self::Resize, Self::Swing];
+
+    fn name(self) -> &'static str {
+        match self {
+            EdgeWay::Resize => "resize",
+            EdgeWay::Swing => "swing",
+        }
+    }
+}
+
+/// The way of each kind.
+#[derive(Default)]
+pub struct Ways {
+    pub edge: EdgeWay,
+}
+
+impl Ways {
+    /// Goes `steps` ways on for `kind` (back if negative): what the notice says then.
+    pub fn step(&mut self, kind: Kind, steps: i32) -> String {
+        let way = match kind {
+            Kind::Edge => {
+                self.edge = cycled(&EdgeWay::ALL, self.edge, steps);
+                self.edge.name()
+            }
+            Kind::Face | Kind::Corner | Kind::Spinner => {
+                return format!("{}: resize (no other way yet)", kind.plural());
+            }
+        };
+        format!("{}: {way}", kind.plural())
+    }
+}
+
+/// `steps` on from `now` in `all`, round.
+fn cycled<T: Copy + PartialEq>(all: &[T], now: T, steps: i32) -> T {
+    let count = all.len() as i32;
+    let index = all.iter().position(|&each| each == now).unwrap_or(0) as i32;
+    all[(index + steps).rem_euclid(count) as usize]
+}

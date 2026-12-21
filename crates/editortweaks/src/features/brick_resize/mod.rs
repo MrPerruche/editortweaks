@@ -1,45 +1,54 @@
-//! Resizing scalable bricks (bricks with a `BrickSize`) by dragging the faces, edges and corners of
-//! their box (or of their model), in the editor (not while moving bricks):
+//! Fast editing, the Fast Edit mode's tools (`editor_modes`, `docs/fast-edit-mode.md`): on only in
+//! that mode (see [`key_mode`], and [`is_fast_editing`] for the rest of the mod), whose submodes say
+//! what dragging a brick does. In the Resize submode, scalable bricks (bricks with a `BrickSize`)
+//! are resized by dragging the faces, edges and corners of their box (or of their model), in the
+//! editor (not while moving bricks):
 //!
-//! - hold Alt ([`keybinds::RESIZE_BRICKS`], rebindable like the keys below): the box of the brick
-//!   under the mouse shows, and the part of it the mouse is on lights up: a corner, an edge or a
-//!   face (see [`parts`]), also just outside the box. Selected bricks come first, then the one in
-//!   front (see [`scene::Scene::pick`]); bricks that can't be resized show a dark box;
-//! - Alt + drag: that part follows the mouse, the opposite one stays in place, and the brick's size
+//! - the box of the brick under the mouse shows, and the part of it the mouse is on lights up: a
+//!   corner, an edge or a face (see [`parts`]), also just outside the box. Selected bricks come
+//!   first, then the one in front (see [`scene::Scene::pick`]); bricks that can't be resized show a
+//!   dark box;
+//! - a drag: that part follows the mouse, the opposite one stays in place, and the brick's size
 //!   follows. A face changes one size, an edge two, a corner all three in proportion. The camera
-//!   stays still meanwhile;
-//! - a setting makes the resize key a toggle: a quick tap turns all this on or off, holding it
-//!   still works meanwhile (see [`key_mode`], and [`is_fast_editing`] for the rest of the mod);
-//! - in the editor mode for it (`editor_modes`), all this is on without the key;
-//! - a press of the resize key (held or tapped), or entering that mode, gives the keyboard back to
-//!   the 3D view (`game::game_focus`): a game button hovered on the way keeps it otherwise, and Enter would
-//!   press that button instead of typing a length;
-//! - hold Ctrl ([`keybinds::SNAP_RESIZE`]) while dragging: the part snaps to the point of another
-//!   brick nearest the mouse among its corners, the middles of its edges and faces, where bricks'
-//!   edges cross each other or faces, and halfway between those crossings; else along the edge
-//!   the mouse is near, or onto the face under it (see [`snap`], where each kind can be turned
-//!   off, and [`resize::Resize::snap`]). A mark shows the kind of point, a dashed line what the
-//!   part lines up with. Each right click meanwhile sets aside one more of the bricks the mouse
-//!   goes through, to snap to bricks behind them (back to the front one after the last). Let go of
-//!   Ctrl and it keeps snapping until the mouse moves away (see [`SnapKey`]), so letting go of it
-//!   a moment before the button doesn't unsnap;
+//!   stays still meanwhile. With [`keybinds::BOTH_WAYS`] held (Shift), the opposite part moves
+//!   too, the other way: the brick keeps its middle (see [`resize::Resize::both_ways`]);
+//! - the ways' keys (Ctrl + the mouse wheel) over a piece switch how that kind of piece drags (see
+//!   [`ways`]): an edge resizes, or swings about the opposite edge, the brick stretching to reach
+//!   the mouse (see [`resize::Resize::swing_target`]; the edge it turns about shows meanwhile);
+//! - entering the mode gives the keyboard back to the 3D view (`game::game_focus`): a game button
+//!   hovered on the way keeps it otherwise, and Enter would press that button instead of typing a
+//!   length;
+//! - while snapping is on ([`keybinds::SNAP`], Space: tapped it toggles, held it flips, see
+//!   [`key_mode`]), a drag snaps the part to the point of another brick nearest the mouse among
+//!   its corners, the middles of its edges and faces, where bricks' edges cross each other or
+//!   faces, and halfway between those crossings; else along the edge the mouse is near, or onto
+//!   the face under it (see [`snap`], where each kind can be turned off, and
+//!   [`resize::Resize::snap`]). A mark shows the kind of point, a dashed line what the part lines
+//!   up with. Each right click meanwhile sets aside one more of the bricks the mouse goes through,
+//!   to snap to bricks behind them (back to the front one after the last). Let go of a held Space
+//!   and it keeps snapping until the mouse moves away (see [`SnapKey`]), so letting go of it a
+//!   moment before the button doesn't unsnap;
 //! - releasing the button makes it one step to undo. With mirror mode on, the brick's counterpart
 //!   changes along;
 //! - a face dragged shows its size just past it, in light blue and the editor's unit (see
-//!   [`line_label`]). Right after, [`keybinds::TYPE_LENGTH`] (Enter, Alt let go) opens a text box
-//!   on it to type the size it should have, as in CAD (see [`typed_length`]): the same resize
-//!   again, to that size (one more step to undo). With fast
-//!   editing toggled on, the face under the mouse comes first. A face stays ready for
+//!   [`line_label`]). Right after, [`keybinds::TYPE_LENGTH`] (Enter) opens a text box on it to type
+//!   the size it should have, as in CAD (see [`typed_length`]): the same resize again, to that size
+//!   (one more step to undo). The face under the mouse comes first. A face stays ready for
 //!   [`FACE_LASTS`] after a drag or a typed size, unless its brick changes otherwise (an undo, a
 //!   move), is deselected or the box is cancelled (see [`SizedFace`]); edges and corners have no
 //!   size to type;
-//! - hold the model key too ([`keybinds::MODEL_EDITING`], the middle or either thumb mouse button
-//!   by default): the bricks' models replace their boxes, for what the mouse points at, drags and
-//!   snaps to: their faces, edges and vertices (see [`model`]). Dragging one resizes the box like
-//!   the box's part it lies on: a face moves along its normal keeping its slope (its sizes in proportion), an edge
-//!   across its length, a vertex away from the opposite corner; snapped, a vertex goes onto the
-//!   target, an edge and a face through it. Bricks without a model (see `game::brick_model`) keep
-//!   their box.
+//! - with models on ([`keybinds::USE_MODELS`], Tab, a switch like snapping's): the bricks' models
+//!   replace their boxes, for what the mouse points at, drags and snaps to: their faces, edges and
+//!   vertices (see [`model`]). Dragging one resizes the box like the box's part it lies on: a face
+//!   moves along its normal keeping its slope (its sizes in proportion), an edge across its length,
+//!   a vertex away from the opposite corner; snapped, a vertex goes onto the target, an edge and a
+//!   face through it. Bricks without a model (see `game::brick_model`) keep their box.
+//!
+//! In the Move submode, dragging a brick moves it with the selection, as below, without starting a
+//! move first; a click selects (see [`move_press`]). In Fast Edit the game doesn't get Space (its
+//! snapping, and the camera pivot), nor the ways' keys on the wheel (see
+//! [`key_mode::keeps_from_game`]); Ctrl + Space ([`keybinds::GAME_SNAPPING`]) runs the game's own
+//! snapping toggle instead.
 //!
 //! Spinners show their real shape instead of their box, models or not, and dragging it changes
 //! their own values (see [`spinner`]): the inner or outer side the thickness, the top or bottom the
@@ -56,41 +65,40 @@
 //! its nodes and handles show, come before what's under them, and drag like Bezier curves' (see
 //! [`spinner_curve`]), reshaping only the spinners next to them, never making or deleting one.
 //!
-//! While moving bricks with the mouse free (the move mode's gizmo showing: G pressed twice), the
-//! same keys move them instead (a prototype, see [`motion`]):
+//! While moving bricks with the mouse free (the move mode's gizmo showing: G pressed twice) from
+//! Fast Edit, a drag moves them instead (see [`motion`]):
 //!
-//! - hold Alt: the box of the moved brick under the mouse shows, and the part the mouse is on;
-//! - Alt + drag: the grabbed point follows the mouse, in the plane across the vehicle's axis the
-//!   camera looks along the most, by the game's grid steps while its snapping is on. A click with
-//!   the mouse exactly where it was pressed moves nothing (see [`Moving::pressed_at`]). With Ctrl held
-//!   when pressing, the grabbed point is the brick's own snap point nearest the mouse (a corner, an
-//!   edge's middle, a face's center...), marked (blue) on its piece before the press;
-//! - hold Ctrl while dragging: the grabbed point snaps like a resize does, to bricks not moved;
-//!   onto a face from a face, or onto an edge from an edge, the bricks also turn to match it, then
-//!   square up with the target brick (see [`motion::matching`]): the smallest such turn, and each
-//!   press of R ([`keybinds::NEXT_ORIENTATION`]) the next one (facing the target or level with it,
-//!   along an edge either way, squared up each way), kept while the snap stays on the same piece.
-//!   Unsnapped again, they keep that turn and slide on from where the snap put them. With mirror
-//!   mode on, snapping onto a moved brick's counterpart (it moves along, mirrored) meets it halfway
-//!   across the mirror plane;
-//! - with Alt held, a click of the line key ([`keybinds::LINE_POINT`], the right mouse button)
-//!   places a point where snapping finds one, on any brick; two make a line, which shows while
-//!   moving with the mouse free (see [`line_tool`]; the right button moves the camera again once
-//!   Alt is let go), its length written beside it in the editor's unit (see [`line_label`]; so is
-//!   the dashed line's from a first point to the mouse, to measure). With one of the line's points on
-//!   the moved bricks, [`keybinds::TYPE_LENGTH`] (Enter) types the length it should have, and
-//!   they slide along it to make it so (see [`typed_length`]). While there's a line, Alt + drag
-//!   turns the moved bricks about it instead, the grabbed point going round it as near the mouse
-//!   as it can, and Alt + a drag of the line key slides them along it (so does a drag with
-//!   [`keybinds::SLIDE_ALONG_LINE`] held, no key by default: Alt + Shift switches Windows'
-//!   keyboard layout); Ctrl turns them to where the grabbed face or edge matches the target best
-//!   (R: the next way), or slides the grabbed point level with it (see [`hinge`]). A turn's angle
-//!   shows past the grabbed point, in light purple; right after, [`keybinds::TYPE_LENGTH`] types
-//!   the angle it should have instead of the line's length, for [`TURN_LASTS`] or until the move
-//!   changes otherwise (see [`TurnedHinge`]): the same turn again from where the drag started, to
-//!   that angle, the way it was dragged;
-//! - releasing the button leaves the move going: a click ends it as usual (one undo step), the
-//!   gizmo still works meanwhile. The game's own brick snapping (to connectors) stays off for
+//! - the box of the moved brick under the mouse shows, and the part the mouse is on;
+//! - a drag: the grabbed point follows the mouse, in the plane across the vehicle's axis the camera
+//!   looks along the most, by the game's grid steps while its snapping is on. A click with the
+//!   mouse exactly where it was pressed moves nothing (see [`Moving::pressed_at`]). With snapping
+//!   on when pressing, the grabbed point is the brick's own snap point nearest the mouse (a corner,
+//!   an edge's middle, a face's center...), marked (blue) on its piece before the press;
+//! - while snapping, the grabbed point snaps like a resize does, to bricks not moved; onto a face
+//!   from a face, or onto an edge from an edge, the bricks also turn to match it, then square up
+//!   with the target brick (see [`motion::matching`]): the smallest such turn, and each press of R
+//!   ([`keybinds::NEXT_ORIENTATION`]) the next one (facing the target or level with it, along an
+//!   edge either way, squared up each way), kept while the snap stays on the same piece. Unsnapped
+//!   again, they keep that turn and slide on from where the snap put them. With mirror mode on,
+//!   snapping onto a moved brick's counterpart (it moves along, mirrored) meets it halfway across
+//!   the mirror plane;
+//! - a click of the line key ([`keybinds::LINE_POINT`], the right mouse button) places a point
+//!   where snapping finds one, on any brick; two make a line, which shows while moving with the
+//!   mouse free (see [`line_tool`]; a drag of the right button moves the camera, unless it starts
+//!   on a moved brick with a line placed), its length written beside it in the editor's unit (see
+//!   [`line_label`]; so is the dashed line's from a first point to the mouse, to measure). With one
+//!   of the line's points on the moved bricks, [`keybinds::TYPE_LENGTH`] (Enter) types the length
+//!   it should have, and they slide along it to make it so (see [`typed_length`]). While there's a
+//!   line, a drag turns the moved bricks about it instead, the grabbed point going round it as near
+//!   the mouse as it can, and a drag of the line key slides them along it (so does a drag with
+//!   [`keybinds::SLIDE_ALONG_LINE`] held, no key by default); snapping turns them to where the
+//!   grabbed face or edge matches the target best (R: the next way), or slides the grabbed point
+//!   level with it (see [`hinge`]). A turn's angle shows past the grabbed point, in light purple;
+//!   right after, [`keybinds::TYPE_LENGTH`] types the angle it should have instead of the line's
+//!   length, for [`TURN_LASTS`] or until the move changes otherwise (see [`TurnedHinge`]): the same
+//!   turn again from where the drag started, to that angle, the way it was dragged;
+//! - releasing the button leaves the move going (in the Move submode it's applied): a click ends it
+//!   as usual (one undo step), the gizmo still works meanwhile. The game's own brick snapping (to connectors) stays off for
 //!   these moves (`MoveMode::keep_snapping_off`), the gizmo's drags still have it.
 //!
 //! Every brick is resized through its box as it reports it, so a rounded brick through the box
@@ -103,14 +111,14 @@
 //! How: the editor's tick (`ABrickEditor::Tick`, hooked) finds what the mouse points at among the
 //! bricks' boxes or models ([`scene`]) and draws lines through the engine's line batcher
 //! (`game::line_batcher`). The editor's left click (`Action_Select`, taken through
-//! [`super::editor_buttons`]) starts and ends a resize instead of selecting while the resize key is
-//! held over a scalable brick; the right button's (`Action_MoveCamera`) counts right clicks instead
+//! [`super::editor_buttons`]) starts and ends a resize instead of selecting while fast editing
+//! over a scalable brick (or a press of the Move submode); the right button's (`Action_MoveCamera`) counts right clicks instead
 //! of moving the camera meanwhile, and is the line key's (when bound to it) while a line point can
 //! be placed.
 //! While a button is held the engine reports the mouse's movement to the editor, which would turn
 //! the camera with it: the resize takes it instead ([`super::mouse_moves`]), and follows it when
 //! the engine holds the cursor still ([`Drag::point`]). The middle button's camera pivot
-//! (`Action_PivotCamera`) is taken while fast editing is on (the resize key held, or toggled on) or
+//! (`Action_PivotCamera`) is taken while fast editing is on or
 //! a drag goes on: it would hide the
 //! cursor and hold it still, and the button may be one of the keys above (e.g. the model key, or
 //! `copy_properties`' keys, which copy the brick [`nearest_hovered_brick`] tells). Each change writes
@@ -137,6 +145,7 @@ mod spinner;
 mod spinner_curve;
 mod spinner_shape;
 mod typed_length;
+mod ways;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
@@ -181,15 +190,14 @@ use line_tool::LineTool;
 use model::{BrickModel, Element, Models};
 use motion::{Aim, Grab, Motion, Orientation};
 use move_press::{MovePress, Phase};
-use resize::{Grip, Resize};
+use resize::{Grip, Resize, Turn};
 use scene::{Piece, Placed, Scene, View};
 use snap::Snapper;
 use spinner::{SpinnerBrick, SpinnerModels};
 use typed_length::Ready;
+use ways::{EdgeWay, Ways};
 
-/// Whether fast editing is on: the resize key ([`keybinds::RESIZE_BRICKS`]) is held, or, with the
-/// "Fast editing key" setting on "Tap to toggle", a tap of it has toggled it on, or the editor is
-/// in the mode for it (see [`key_mode`]).
+/// Whether fast editing is on: the editor is in the Fast Edit mode (see [`key_mode`]).
 pub use key_mode::is_on as is_fast_editing;
 
 /// Whether the feature works in this game (known after engine init).
@@ -263,6 +271,7 @@ static LOG_SPINNER_BOX: Once = Once::new();
 static LOG_CURVE: Once = Once::new();
 static LOG_CURVE_DRAG: Once = Once::new();
 static LOG_MOVE_SUBMODE: Once = Once::new();
+static LOG_SWUNG: Once = Once::new();
 
 /// What a finished resize or spinner change tells the editor changed: places (the brick's location
 /// moves with its size) and a property, as the panel's final edits say. Without the property flag,
@@ -323,9 +332,9 @@ impl Feature for BrickResize {
         match engine_init() {
             Ok(()) => {
                 log!(
-                    "active: resize key (Alt by default) + drag a scalable brick's face, edge or \
-                     corner (or a moved brick's, while moving with the gizmo showing), snap key \
-                     (Ctrl) to snap, model key (middle or thumb mouse buttons) for models"
+                    "active: in the Fast Edit mode (Alt tapped by default), drag a scalable \
+                     brick's face, edge or corner (or a moved brick's, while moving with the gizmo \
+                     showing), Space to snap, Tab for models, Ctrl + wheel for ways"
                 )
             }
             Err(reason) => log!("inactive: {reason}"),
@@ -528,7 +537,7 @@ fn take_movement(movement: &Movement) -> Handling {
     Handling::Take
 }
 
-/// A brick's piece under the mouse while the resize key is held.
+/// A brick's piece under the mouse while fast editing.
 #[derive(Clone, Copy)]
 struct Hover {
     /// The brick (see [`Scene::get`]).
@@ -551,7 +560,7 @@ struct Hover {
     view: View,
 }
 
-/// A drag with the resize key: resizing a brick, or moving the bricks being moved.
+/// A drag while fast editing: resizing a brick, or moving the bricks being moved.
 struct Drag {
     editor: WeakObject,
     /// Where it points.
@@ -641,6 +650,10 @@ struct Resizing {
     kept: Vec3,
     /// Its box now, in its frame as grabbed.
     bounds: Bounds,
+    /// While swinging an edge (see [`Resize::swing_target`]): where the edge goes (in the frame as
+    /// grabbed), and how the brick turned for it last.
+    swing_to: Option<Vec3>,
+    turn: Option<Turn>,
 }
 
 /// The bricks of a move being moved by a grabbed point (see [`motion`]).
@@ -790,7 +803,7 @@ enum Gathered {
 }
 
 struct State {
-    /// The bricks' boxes while the resize key is held or a brick is resized or moved.
+    /// The bricks' boxes while fast editing or a brick is resized or moved.
     scene: Option<Scene>,
     /// What for.
     gathered: Option<Gathered>,
@@ -845,7 +858,20 @@ struct State {
     move_press: Option<MovePress>,
     /// Whether the move's drag going on was started by the Move submode: its end applies the move.
     commit_after_drag: bool,
+    /// How each kind of piece drags (see [`ways`]), and the notice telling the way just chosen.
+    ways: Ways,
+    notice: Option<Notice>,
 }
+
+/// A short text at a point of a brick (in the vehicle), since when: the way just chosen.
+struct Notice {
+    since: Instant,
+    at: Vec3,
+    text: String,
+}
+
+/// How long a [`Notice`] shows.
+const NOTICE_SHOWS: Duration = Duration::from_millis(1500);
 
 // SAFETY: object pointers are only used on the game thread (the mutex just satisfies statics).
 unsafe impl Send for State {}
@@ -899,6 +925,10 @@ impl State {
             grab_snap: None,
             move_press: None,
             commit_after_drag: false,
+            ways: Ways {
+                edge: EdgeWay::Resize,
+            },
+            notice: None,
         }
     }
 
@@ -1002,6 +1032,7 @@ impl State {
             } else if let Some(view) = &view {
                 self.point(game, editor, view);
                 self.follow_move_press(game, cursor);
+                self.switch_way();
             } else {
                 // The mouse is off the view.
                 self.hover = None;
@@ -1071,7 +1102,7 @@ impl State {
         self.chain_of = Some(selected);
     }
 
-    /// The line key (see [`line_tool`]): while a point can be placed (the resize key `held` in a
+    /// The line key (see [`line_tool`]): while a point can be placed (fast editing `held` on in a
     /// move with the mouse free, nothing dragged), what a click would place shows, and a click
     /// places it; a drag from a moved brick with a line placed slides the bricks along it. The
     /// clear key clears it.
@@ -1116,8 +1147,7 @@ impl State {
 
     /// Typing an exact length (see [`typed_length`]): what the type key does in the editor's mode
     /// now, and applying a length committed. From the editor rather than from the gathered bricks:
-    /// the resize key is let go meanwhile (Alt + Enter is the engine's full screen key), and with
-    /// it held only is anything gathered.
+    /// those are only gathered while fast editing.
     ///
     /// # Safety
     /// `editor` must be the live editor. Game thread only.
@@ -1547,6 +1577,16 @@ impl State {
             refusal.spot = line_label::Spot::Beside;
             measured.push(refusal);
         }
+        if let Some(notice) = &self.notice {
+            if notice.since.elapsed() < NOTICE_SHOWS {
+                let mut shown = Segment::face([notice.at, notice.at], None);
+                shown.text = Some(notice.text.clone());
+                shown.spot = line_label::Spot::Beside;
+                measured.push(shown);
+            } else {
+                self.notice = None;
+            }
+        }
         let escape = typed_length::take_escaped() || keyboard::is_escape_down();
         // SAFETY: per the contract.
         let closed = unsafe {
@@ -1677,6 +1717,34 @@ impl State {
         own_snap(snapped, hover.index).map(|piece| (piece, snapped))
     }
 
+    /// The ways' keys turned over a piece (see [`ways`]): the next way for its kind, told by a notice
+    /// there. Over nothing, they do nothing.
+    fn switch_way(&mut self) {
+        let steps = key_mode::take_way_steps();
+        if steps == 0 {
+            return;
+        }
+        let Some(hover) = self.hover else {
+            return;
+        };
+        let kind = match (hover.spinner, hover.grip) {
+            (Some(_), _) => ways::Kind::Spinner,
+            (None, Some(grip)) => match grip.part.dimensions_fixed() {
+                1 => ways::Kind::Face,
+                2 => ways::Kind::Edge,
+                _ => ways::Kind::Corner,
+            },
+            (None, None) => return,
+        };
+        let text = self.ways.step(kind, steps);
+        log!("way: {text}");
+        self.notice = Some(Notice {
+            since: Instant::now(),
+            at: hover.point,
+            text,
+        });
+    }
+
     /// In the Move submode, a press on the hovered brick (`add`: with Shift): a click or a move's drag,
     /// told by what the mouse does next (see [`move_press`]). Whether there's a brick to press.
     fn press_to_move(&mut self, add: bool) -> bool {
@@ -1752,7 +1820,7 @@ impl State {
         }
     }
 
-    /// Starts a drag on a click with the resize key held over a brick's piece that can be dragged:
+    /// Starts a drag on a click while fast editing over a brick's piece that can be dragged:
     /// resizing a scalable brick, or moving the bricks being moved; whether it did.
     ///
     /// # Safety
@@ -1807,6 +1875,9 @@ impl State {
         let Some((editor, resizing)) = (unsafe { resizing_of(game, scene, hover) }) else {
             return false;
         };
+        let mut resizing = resizing;
+        resizing.resize.swing =
+            self.ways.edge == EdgeWay::Swing && resizing.resize.grip.part.dimensions_fixed() == 2;
         LOG_RESIZED.call_once(|| {
             log!(
                 "resizing a brick by {} (size {:?}, box {:?})",
@@ -2055,7 +2126,7 @@ impl State {
         self.line_tool.right_button(pressed, line_key)
     }
 
-    /// Takes the camera pivot's press by the middle button (not Space) while the resize key is held
+    /// Takes the camera pivot's press by the middle button (not Space) while fast editing
     /// or a drag goes on, and then its release: the camera would hide the cursor and hold it still,
     /// while the button may be one of fast editing's keys. Whether it took it.
     fn pivot_click(&mut self, click: Click) -> bool {
@@ -2153,7 +2224,10 @@ impl State {
             editor_modes::request(Request::Commit);
         }
         let changed = match &drag.action {
-            Action::Resize(resizing) => resizing.asked != math::narrow(resizing.resize.size),
+            Action::Resize(resizing) => {
+                resizing.asked != math::narrow(resizing.resize.size)
+                    || resizing.turn.is_some_and(|turn| turn.degrees != 0.0)
+            }
             Action::Move(moving) => moving.motion != Motion::NONE,
             Action::Spinner(editing) => editing
                 .edit
@@ -2459,6 +2533,16 @@ impl State {
             };
             drawing.outline(&placed.frame, &placed.bounds, outline);
             let frame = &placed.frame;
+            // Swinging, the edge it would turn about.
+            if let Some(grip) = hover.grip
+                && self.ways.edge == EdgeWay::Swing
+                && grip.part.dimensions_fixed() == 2
+            {
+                let pivot = parts::Part {
+                    sides: grip.part.sides.map(|side| -side),
+                };
+                drawing.part(frame, &placed.bounds, pivot, draw::FIXED_PART);
+            }
             match (hover.grabbable, hovered_piece(hover)) {
                 (true, piece) => draw_piece(&mut drawing, frame, placed, piece, draw::PART),
                 // A model's piece that can't drag still shows what the mouse is on.
@@ -2655,12 +2739,16 @@ unsafe fn resizing_of(
                 bounds: placed.bounds,
                 size: math::widen(size),
                 grab: placed.frame.local(hover.point),
+                both_ways: false,
+                swing: false,
             },
             piece: hover.piece,
             model: placed.model.clone(),
             asked: size,
             kept: math::widen(size),
             bounds: placed.bounds,
+            swing_to: None,
+            turn: None,
         };
         Some((editor, resizing))
     }
@@ -2682,9 +2770,15 @@ unsafe fn follow_resize(
     models: bool,
     still: bool,
 ) -> bool {
+    resizing.resize.both_ways = keybinds::BOTH_WAYS.is_held() && !resizing.resize.swing;
+    if resizing.resize.swing && !still {
+        // SAFETY: per the contract.
+        return unsafe { follow_swing(game, scene, resizing, snapper, view, models) };
+    }
     if still {
         let grabbed = math::narrow(resizing.resize.size);
-        if grabbed == resizing.asked {
+        let swung = resizing.swing_to.take().is_some();
+        if grabbed == resizing.asked && !swung {
             return true;
         }
         resizing.asked = grabbed;
@@ -2723,6 +2817,44 @@ unsafe fn follow_resize(
     resizing.asked = size;
     // SAFETY: per the contract.
     unsafe { apply(game, resizing, size, true) }
+}
+
+/// Swings the brick's edge for the mouse, snapped with a `snapper` (while snapping): the edge goes
+/// to the snapped point, else where the mouse is in the plane across it (see
+/// [`Resize::swing_target`]). False once it can't be.
+///
+/// # Safety
+/// Game thread only.
+unsafe fn follow_swing(
+    game: &Game,
+    scene: &Scene,
+    resizing: &mut Resizing,
+    snapper: Option<&mut Snapper>,
+    view: &View,
+    models: bool,
+) -> bool {
+    let snapped = snapper.and_then(|snapper| {
+        let resized = resizing.objects();
+        let is_resized = |placed: &Placed| resized.iter().any(|&object| placed.object.is(object));
+        let started = Instant::now();
+        let snapped = snapper.snap(&snap::snapping(), scene, view, models, is_resized);
+        log_snap(snapped.map(|snapped| snapped.kind), started);
+        snapped.map(|snapped| resizing.resize.frame.local(snapped.target.point))
+    });
+    let Some(target) = snapped.or_else(|| resizing.resize.swing_target(&view.ray)) else {
+        return true;
+    };
+    let Some(size) = resizing.resize.swing_size(target) else {
+        return true;
+    };
+    if resizing.swing_to == Some(target) {
+        return true;
+    }
+    resizing.swing_to = Some(target);
+    resizing.asked = math::narrow(size);
+    LOG_SWUNG.call_once(|| log!("swinging a brick's edge"));
+    // SAFETY: per the contract.
+    unsafe { apply(game, resizing, resizing.asked, true) }
 }
 
 /// Whether a drag pressed at `start` points at `now` (screen pixels) still: within the pixel it was
@@ -3058,7 +3190,8 @@ fn aim(scene: &Scene, snapped: &snap::Snap) -> Aim {
 
 /// A brick being resized: its box, and the piece dragged.
 fn draw_resizing(drawing: &mut Drawing, resizing: &Resizing) {
-    let frame = &resizing.resize.frame;
+    let swung = resizing.turn.map(|turn| resizing.resize.swung_frame(turn));
+    let frame = swung.as_ref().unwrap_or(&resizing.resize.frame);
     drawing.outline(frame, &resizing.bounds, draw::BOX);
     match resizing.piece {
         Piece::Box(part) => drawing.part(frame, &resizing.bounds, part, draw::PART),
@@ -3752,8 +3885,22 @@ unsafe fn apply(game: &Game, resizing: &mut Resizing, size: Vector, interactive:
         resizing.kept = math::widen(kept);
         let (bounds, shift) = resizing.resize.placed(resizing.kept);
         let spawn = Frame::of_place(resizing.brick.location, resizing.brick.rotation);
-        let location = math::narrow(spawn.point(shift));
-        game.spawn.set(object, location, resizing.brick.rotation);
+        // A swing turns the brick too, for the size it kept.
+        resizing.turn = resizing
+            .swing_to
+            .and_then(|target| resizing.resize.swing_turn(resizing.kept, target));
+        let (location, rotation) = match resizing.turn {
+            Some(turn) => {
+                let (origin, rotation) = resizing.resize.swung_place(&spawn, resizing.kept, turn);
+                let near = math::widen(resizing.brick.rotation);
+                (
+                    math::narrow(origin),
+                    math::narrow(rotation.to_rotator_near(near)),
+                )
+            }
+            None => (math::narrow(spawn.point(shift)), resizing.brick.rotation),
+        };
+        game.spawn.set(object, location, rotation);
         resizing.bounds = bounds;
         if let (Some((other, axis)), Some(mirror)) = (&resizing.counterpart, &game.mirror)
             && let Some(counterpart) = other.object.get()
@@ -3766,9 +3913,14 @@ unsafe fn apply(game: &Game, resizing: &mut Resizing, size: Vector, interactive:
                 .and_then(|sizes| sizes.of_counterpart(counterpart, kept))
                 .unwrap_or(kept);
             game.sizes.resize(counterpart, size, interactive);
-            let (mirrored, _) =
-                precise_moves::mirrored(mirror, object, location, resizing.brick.rotation, *axis);
-            game.spawn.set(counterpart, mirrored, other.rotation);
+            let (mirrored, mirrored_rotation) =
+                precise_moves::mirrored(mirror, object, location, rotation, *axis);
+            let turned = if resizing.turn.is_some() {
+                mirrored_rotation
+            } else {
+                other.rotation
+            };
+            game.spawn.set(counterpart, mirrored, turned);
         }
     }
     true

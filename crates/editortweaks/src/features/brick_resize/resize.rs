@@ -11,6 +11,7 @@ use super::geometry::{self, Bounds, Frame, Ray, Vec3};
 use super::model::{BrickModel, Element};
 use super::parts::Part;
 use super::scene::Piece;
+use crate::math::Quat;
 
 /// How close a dragged side may come to the opposite one (cm): boxes don't turn inside out. The
 /// brick's own minimum size usually stops it earlier.
@@ -135,6 +136,19 @@ pub struct Resize {
     pub size: Vec3,
     /// Where it was grabbed, in its frame.
     pub grab: Vec3,
+    /// Whether the opposite sides move too, the other way ("both ways", Shift): the box keeps its
+    /// middle instead of the opposite sides.
+    pub both_ways: bool,
+    /// Whether an edge swings instead (a way of edges, see [`Self::swing_target`]).
+    pub swing: bool,
+}
+
+/// How a swung brick turns (see [`Resize::swing_turn`]): about its own axis `axis` (0 to 2), through
+/// the anchored edge, by `degrees`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Turn {
+    pub axis: usize,
+    pub degrees: f64,
 }
 
 /// What the dragged part snaps to: a point of another brick (see `super::snap`), and for a point on
@@ -244,7 +258,12 @@ impl Resize {
     pub fn resized(&self, sides: Vec3) -> Bounds {
         let mut bounds = self.bounds;
         for axis in self.grip.part.axes() {
-            if self.grip.part.sides[axis] > 0 {
+            if self.both_ways {
+                let middle = self.bounds.side(axis, 0);
+                let half = (sides[axis] - middle).abs().max(MIN_EXTENT / 2.0);
+                bounds.min[axis] = middle - half;
+                bounds.max[axis] = middle + half;
+            } else if self.grip.part.sides[axis] > 0 {
                 bounds.max[axis] = sides[axis].max(bounds.min[axis] + MIN_EXTENT);
             } else {
                 bounds.min[axis] = sides[axis].min(bounds.max[axis] - MIN_EXTENT);
@@ -264,11 +283,12 @@ impl Resize {
     }
 
     /// The size giving the box `extent` (cm) from the dragged side to the opposite one along the
-    /// one axis dragged (see [`Self::axis`]), the opposite side staying.
+    /// one axis dragged (see [`Self::axis`]), the opposite side staying (both ways: the middle).
     pub fn size_with_extent(&self, extent: f64) -> Option<Vec3> {
         let axis = self.axis()?;
+        let reach = if self.both_ways { extent / 2.0 } else { extent };
         let mut sides = self.bounds.point(self.grip.part.sides);
-        sides[axis] = self.anchor()[axis] + f64::from(self.grip.part.sides[axis]) * extent;
+        sides[axis] = self.anchor()[axis] + f64::from(self.grip.part.sides[axis]) * reach;
         Some(self.size_for(&self.resized(sides)))
     }
 
@@ -287,10 +307,10 @@ impl Resize {
 
     /// The box the brick gets with `size`, in its frame as grabbed, and how far its origin moves
     /// (along its axes) to keep the sides not dragged in place: the opposite side along each
-    /// dragged axis, the middle along the others.
+    /// dragged axis (both ways: the middle), the middle along the others.
     pub fn placed(&self, size: Vec3) -> (Bounds, Vec3) {
         let shift: Vec3 = core::array::from_fn(|axis| {
-            let kept = self.bounds.side(axis, -self.grip.part.sides[axis]);
+            let kept = self.bounds.side(axis, self.anchor_side(axis));
             kept - kept * self.ratio(size, axis)
         });
         let bounds = Bounds {
@@ -373,9 +393,132 @@ impl Resize {
         })
     }
 
-    /// The opposite sides: what stays in place (the middle along axes not dragged).
+    /// The opposite sides: what stays in place (the middle along axes not dragged, and along all
+    /// of them both ways).
     fn anchor(&self) -> Vec3 {
-        self.bounds.point(self.grip.part.sides.map(|side| -side))
+        self.bounds
+            .point(core::array::from_fn(|axis| self.anchor_side(axis)))
+    }
+
+    /// The anchor's side along `axis` (see [`Bounds::side`]).
+    fn anchor_side(&self, axis: usize) -> i8 {
+        if self.both_ways {
+            0
+        } else {
+            -self.grip.part.sides[axis]
+        }
+    }
+}
+
+/// Swinging: a dragged edge turns about the opposite edge (the anchor, which stays), and the brick
+/// stretches along its longer side across the edge to reach the mouse, its other side kept: a plank
+/// lying on the floor, grabbed by its far top edge, becomes a ramp up to where the mouse is.
+impl Resize {
+    /// The two axes the edge drags, the one it swings across (stretched), then the one kept.
+    fn swing_axes(&self) -> Option<(usize, usize)> {
+        let mut axes = self.grip.part.axes();
+        let (Some(first), Some(second), None) = (axes.next(), axes.next(), axes.next()) else {
+            return None;
+        };
+        Some(if self.bounds.extent(first) >= self.bounds.extent(second) {
+            (first, second)
+        } else {
+            (second, first)
+        })
+    }
+
+    /// The axis a swing turns about: along the edge.
+    fn swing_axis(&self) -> Option<usize> {
+        let (stretched, kept) = self.swing_axes()?;
+        Some(3 - stretched - kept)
+    }
+
+    /// Where the grabbed edge should go for the mouse `ray` (in the brick's frame as grabbed): in
+    /// the plane across the edge through the grabbed point. `None` without an edge grabbed, or
+    /// looking edge-on at that plane.
+    pub fn swing_target(&self, ray: &Ray) -> Option<Vec3> {
+        let axis = self.swing_axis()?;
+        let grab = self.frame.point(self.grab);
+        let distance = geometry::ray_plane(ray, grab, self.frame.axes[axis], MIN_PLANE_COSINE)?;
+        Some(self.frame.local(geometry::along(ray, distance)))
+    }
+
+    /// The size a swing to `target` (in the brick's frame as grabbed) asks for: stretched along the
+    /// swung axis so that the grabbed edge is as far from the anchor as the target.
+    pub fn swing_size(&self, target: Vec3) -> Option<Vec3> {
+        let (stretched, kept) = self.swing_axes()?;
+        let anchor = self.anchor();
+        let reach = (target[stretched] - anchor[stretched]).hypot(target[kept] - anchor[kept]);
+        let kept_extent = self.bounds.extent(kept);
+        let extent = (reach * reach - kept_extent * kept_extent)
+            .max(MIN_EXTENT * MIN_EXTENT)
+            .sqrt();
+        let before = self.bounds.extent(stretched);
+        let mut size = self.size;
+        if before > 0.0 {
+            size[stretched] = self.size[stretched] * extent / before;
+        }
+        Some(size)
+    }
+
+    /// How the brick turns, with `size` (what it kept), for the grabbed edge to point at `target`
+    /// from the anchor (both in its frame as grabbed).
+    pub fn swing_turn(&self, size: Vec3, target: Vec3) -> Option<Turn> {
+        let (stretched, kept) = self.swing_axes()?;
+        let axis = 3 - stretched - kept;
+        let anchor = self.anchor();
+        let (bounds, _) = self.placed(size);
+        let edge = bounds.point(self.grip.part.sides);
+        // In the plane across the edge: from the anchor to the edge, and to the target.
+        let flat = |point: Vec3| {
+            let mut offset = geometry::sub(point, anchor);
+            offset[axis] = 0.0;
+            offset
+        };
+        let (from, to) = (flat(edge), flat(target));
+        if geometry::length(from) < MIN_EXTENT || geometry::length(to) < MIN_EXTENT {
+            return None;
+        }
+        let mut unit = [0.0; 3];
+        unit[axis] = 1.0;
+        let sine = geometry::dot(geometry::cross(from, to), unit);
+        let degrees = sine.atan2(geometry::dot(from, to)).to_degrees();
+        // Whichever way the rotation's sign goes: the one taking `from` towards `to`.
+        let turn = |degrees: f64| Quat::from_axis_angle(unit, degrees).rotate(from);
+        let closer = |degrees| geometry::length(geometry::sub(turn(degrees), to));
+        let degrees = if closer(degrees) <= closer(-degrees) {
+            degrees
+        } else {
+            -degrees
+        };
+        Some(Turn { axis, degrees })
+    }
+
+    /// The brick's place once turned by `turn` with `size` (in the frame `spawn`, where the editor
+    /// places it): its origin, and its rotation.
+    pub fn swung_place(&self, spawn: &Frame, size: Vec3, turn: Turn) -> (Vec3, Quat) {
+        let (_, shift) = self.placed(size);
+        let rotation = turn.rotation();
+        let anchor = self.anchor();
+        let origin = geometry::add(anchor, rotation.rotate(geometry::sub(shift, anchor)));
+        (spawn.point(origin), spawn.rotation * rotation)
+    }
+
+    /// The frame showing the box as grabbed (see [`Self::placed`]) once turned by `turn`.
+    pub fn swung_frame(&self, turn: Turn) -> Frame {
+        let rotation = turn.rotation();
+        let anchor = self.anchor();
+        let origin = geometry::sub(anchor, rotation.rotate(anchor));
+        Frame::new(self.frame.point(origin), self.frame.rotation * rotation)
+    }
+}
+
+impl Turn {
+    /// The turn as a rotation in the brick's own axes.
+    fn rotation(self) -> Quat {
+        let mut unit = [0.0; 3];
+        unit[self.axis] = 1.0;
+        Quat::from_axis_angle(unit, self.degrees)
     }
 }
 

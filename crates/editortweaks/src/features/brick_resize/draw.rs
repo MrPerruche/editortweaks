@@ -114,7 +114,7 @@ pub const CURVE_HELD: Pen = Pen {
     on_top: true,
     halo: true,
 };
-/// A spinner's hub, while it's under the mouse with the resize key held.
+/// A spinner's hub, while it's under the mouse while fast editing.
 pub const HUB: Pen = Pen {
     color: [0.55, 0.85, 1.0],
     pixels: 1.5,
