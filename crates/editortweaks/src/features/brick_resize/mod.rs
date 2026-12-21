@@ -23,14 +23,14 @@
 //!   its corners, the middles of its edges and faces, where bricks' edges cross each other or
 //!   faces, and halfway between those crossings; else along the edge the mouse is near, or onto
 //!   the face under it (see [`snap`], where each kind can be turned off, and
-//!   [`resize::Resize::snap`]). A mark shows the kind of point, a dashed line what the part lines
-//!   up with. Each right click meanwhile sets aside one more of the bricks the mouse goes through,
+//!   [`resize::Resize::snap`]). A chip over the view shows the kind of point (see [`snap_chip`]),
+//!   a dashed line what the part lines up with. Each right click meanwhile sets aside one more of the bricks the mouse goes through,
 //!   to snap to bricks behind them (back to the front one after the last). Let go of a held Space
 //!   and it keeps snapping until the mouse moves away (see [`SnapKey`]), so letting go of it a
 //!   moment before the button doesn't unsnap;
 //! - releasing the button makes it one step to undo. With mirror mode on, the brick's counterpart
 //!   changes along;
-//! - a face dragged shows its size just past it, in light blue and the editor's unit (see
+//! - a face dragged shows its size just past it, and how much it changed, in the editor's unit (see
 //!   [`line_label`]). Right after, [`keybinds::TYPE_LENGTH`] (Enter) opens a text box on it to type
 //!   the size it should have, as in CAD (see [`typed_length`]): the same resize again, to that size
 //!   (one more step to undo). The face under the mouse comes first. A face stays ready for
@@ -52,6 +52,11 @@
 //! snapping, and the camera pivot), nor the ways' keys on the wheel (see
 //! [`key_mode::keeps_from_game`]); Ctrl + Space ([`keybinds::GAME_SNAPPING`]) runs the game's own
 //! snapping toggle instead.
+//!
+//! What shows takes its colors from the player's UI style (see [`draw::Ink`]): the brick under the
+//! mouse or resized and what a drag snaps to are outlined by the editor's own outline, in its
+//! `Highlight` and `Positive` colors (see [`Outlined`]; their boxes show as lines where it can't),
+//! the part dragged as lines in `Highlight`, solid where nothing hides it and dotted behind bricks.
 //!
 //! Spinners show their real shape instead of their box, models or not, and dragging it changes
 //! their own values (see [`spinner`]): the inner or outer side the thickness, the top or bottom the
@@ -145,6 +150,7 @@ mod parts;
 mod resize;
 mod scene;
 mod snap;
+mod snap_chip;
 mod spinner;
 mod spinner_curve;
 mod spinner_shape;
@@ -177,9 +183,11 @@ use crate::game::line_batcher::{self, LineBatcher};
 use crate::game::mirror_mode::{self, MirrorMode};
 use crate::game::mirrored_size::MirroredSizes;
 use crate::game::move_mode::{self, Move, MoveMode};
+use crate::game::outline_cases::{self, Highlights, OutlineCases};
 use crate::game::scalable_brick::BrickSizes;
 use crate::game::spinner::{Spinners, Values};
 use crate::game::spinner_profiles::SpinnerProfiles;
+use crate::game::ui_style::{self, ColorStyleValues, ThemeColors};
 use crate::game::vehicle_archive::{self, VehicleArchive};
 use crate::game::viewport::{self, Viewport};
 use crate::game::weak_object::WeakObject;
@@ -188,7 +196,7 @@ use crate::platform::keyboard;
 use crate::prelude::*;
 
 use bridge_tool::{Anchor, BridgeTool, Clicked};
-use draw::{Drawing, PixelSize};
+use draw::{Drawing, Palette, PixelSize};
 use geometry::{Bounds, Frame, Ray, Vec3};
 use hinge::Hinge;
 use line_label::{LineLabels, Segment};
@@ -199,6 +207,7 @@ use move_press::{MovePress, Phase};
 use resize::{Grip, Resize, Turn};
 use scene::{Piece, Placed, Scene, View};
 use snap::Snapper;
+use snap_chip::SnapChips;
 use spinner::{SpinnerBrick, SpinnerModels};
 use typed_length::Ready;
 use ways::{EdgeWay, Ways};
@@ -329,6 +338,12 @@ struct Game {
     /// The editor's undo (`Action_Undo`), for a double click undoing what its first click did;
     /// without it, that stays.
     undo: Option<EditorAction>,
+    /// The player's UI style, for the colors of what shows (see [`draw::Ink`]); without it, the
+    /// default style's.
+    theme: Option<(ThemeColors, ColorStyleValues)>,
+    /// The editor's outline in our colors, for the brick under the mouse or resized and what it
+    /// snaps to (see [`Outlined`]); without it, their boxes show as lines.
+    outline: Option<OutlineCases>,
 }
 
 impl Feature for BrickResize {
@@ -392,6 +407,15 @@ fn engine_init() -> Result<(), String> {
         undo: optional(
             EditorAction::find("Action_Undo"),
             "a double click keeps what its first click did",
+        ),
+        theme: optional(
+            ui_style::theme_colors()
+                .and_then(|colors| Ok((colors, ui_style::color_style_values()?))),
+            "Fast Edit shows in the default UI style's colors",
+        ),
+        outline: optional(
+            outline_cases::find(),
+            "bricks under the mouse or snapped to show their boxes instead of an outline",
         ),
     };
     let _ = GAME.set(game);
@@ -914,6 +938,12 @@ struct State {
     drag: Option<Drag>,
     /// Whether our lines are showing.
     drawn: bool,
+    /// Snap points' chips over the view (see [`snap_chip`]).
+    snap_chips: SnapChips,
+    /// The bricks outlined in our colors (see [`Outlined`]), and whether the outline shows them
+    /// this frame (else their boxes show as lines).
+    highlights: Option<Highlights>,
+    outlined: bool,
     /// Whether the model key is held (this frame).
     on_models: bool,
     /// Bricks' models made so far, kept across scenes, and spinners'.
@@ -1025,6 +1055,9 @@ impl State {
             hover: None,
             drag: None,
             drawn: false,
+            snap_chips: SnapChips::new(),
+            highlights: None,
+            outlined: false,
             on_models: false,
             models: None,
             spinner_models: None,
@@ -1072,6 +1105,7 @@ impl State {
             && self.drag.is_none()
             && self.scene.is_none()
             && !self.drawn
+            && !self.outlined
             && self.line_tool.is_idle()
             && self.face.is_none()
             && self.turn.is_none()
@@ -1192,7 +1226,7 @@ impl State {
                 vehicle.as_ref(),
                 show_line && view.is_some(),
             );
-            self.draw(game, view.as_ref(), show_line);
+            self.draw(game, editor, controller, view.as_ref(), show_line);
         }
     }
 
@@ -1692,11 +1726,13 @@ impl State {
             Some(Drag {
                 action: Action::Resize(resizing),
                 ..
-            }) => size_line(resizing),
+            }) => size_line(resizing).map(|ends| (ends, grabbed_size(resizing))),
             _ => None,
         };
-        if let Some(ends) = dragged {
-            measured.push(Segment::face(ends, None));
+        if let Some((ends, from)) = dragged {
+            let mut face = Segment::face(ends, None);
+            face.from = from;
+            measured.push(face);
         } else if let Some(ends) = self
             .face
             .as_ref()
@@ -1708,10 +1744,7 @@ impl State {
             at: Some(at), text, ..
         }) = self.refused
         {
-            let mut refusal = Segment::face([at, at], None);
-            refusal.text = Some(text.to_owned());
-            refusal.spot = line_label::Spot::Beside;
-            measured.push(refusal);
+            measured.push(Segment::refusal(at, text.to_owned()));
         }
         if let Some(notice) = &self.notice {
             if notice.since.elapsed() < NOTICE_SHOWS {
@@ -2704,15 +2737,30 @@ impl State {
         }
     }
 
-    /// Shows what's going on, or nothing.
+    /// Shows what's going on, or nothing: the outline of the bricks it's on (see [`Outlined`]),
+    /// lines, and snap points' chips over the view of `controller` (a player controller, or null).
     ///
     /// # Safety
+    /// `editor` must be the live editor ticking, `controller` a live player controller or null.
     /// Game thread only.
-    unsafe fn draw(&mut self, game: &Game, view: Option<&View>, show_line: bool) {
-        let lines = match view {
-            Some(view) => self.lines(view, show_line),
-            None => Vec::new(),
+    unsafe fn draw(
+        &mut self,
+        game: &Game,
+        editor: *mut UObjectBase,
+        controller: *mut UObjectBase,
+        view: Option<&View>,
+        show_line: bool,
+    ) {
+        // SAFETY: per the contract.
+        let palette = unsafe { palette(game) };
+        // SAFETY: per the contract.
+        unsafe { self.outline(game, editor, &palette, view.is_some()) };
+        let (lines, chips) = match view.and_then(|view| self.lines(view, show_line, palette)) {
+            Some(drawing) => drawing.into_parts(),
+            None => (Vec::new(), Vec::new()),
         };
+        // SAFETY: per the contract.
+        unsafe { self.snap_chips.show(&game.viewport, controller, &chips) };
         if lines.is_empty() && !self.drawn {
             return;
         }
@@ -2729,16 +2777,99 @@ impl State {
         self.drawn = !lines.is_empty();
     }
 
+    /// Outlines the bricks [`Outlined`] says (if the mouse is on the view: `pointing`) with the
+    /// editor's outline in `palette`'s colors, and gives the game its looks back when there are
+    /// none. Sets [`State::outlined`]: whether they show so (else their boxes show as lines).
+    ///
+    /// # Safety
+    /// `editor` must be the live editor ticking. Game thread only.
+    unsafe fn outline(
+        &mut self,
+        game: &Game,
+        editor: *mut UObjectBase,
+        palette: &Palette,
+        pointing: bool,
+    ) {
+        let Some(kit) = &game.outline else {
+            return;
+        };
+        let outlined = match (&self.scene, pointing) {
+            // Only in the editor's default mode: moving bricks, the game outlines in those colors.
+            (Some(scene), true) if matches!(self.gathered, Some(Gathered::Editing)) => {
+                self.outlined_bricks(scene)
+            }
+            _ => Outlined::default(),
+        };
+        let mut wanted = Vec::new();
+        for (objects, case) in [
+            (&outlined.edited, EDITED_CASE),
+            (&outlined.targets, TARGET_CASE),
+        ] {
+            for &object in objects {
+                // SAFETY: per the contract; the objects are live bricks.
+                if let Some(component) = unsafe { kit.outlines().component_of(object) } {
+                    wanted.push((component, case));
+                }
+            }
+        }
+        let mut colors = [None; outline_cases::CASES];
+        colors[EDITED_CASE] = Some(draw::to_srgb(palette.accent));
+        colors[TARGET_CASE] = Some(draw::to_srgb(palette.positive));
+        if wanted.is_empty() && self.highlights.is_none() {
+            return;
+        }
+        let highlights = self
+            .highlights
+            .get_or_insert_with(|| Highlights::new(OUTLINE_OWNER, OUTLINE_RANK));
+        // SAFETY: per the contract; the components are live.
+        self.outlined = unsafe { highlights.show(kit, editor, &wanted, colors) };
+    }
+
+    /// The bricks to outline in our colors this frame (the scene's).
+    fn outlined_bricks(&self, scene: &Scene) -> Outlined {
+        let mut outlined = Outlined::default();
+        match &self.drag {
+            Some(drag) => {
+                if let Action::Resize(resizing) = &drag.action {
+                    outlined.edited = resizing.objects();
+                }
+                if let Some(snapped) = drag.snapper.snapped() {
+                    outlined.targets = outlined_targets(scene, snapped)
+                        .filter_map(|index| scene.get(index).object.get())
+                        .collect();
+                }
+            }
+            None => {
+                let hovered = self
+                    .hover
+                    .as_ref()
+                    .filter(|_| self.curve_hover.is_none())
+                    .filter(|hover| scene.get(hover.index).spinner.is_none());
+                if let Some(object) = hovered.and_then(|hover| scene.get(hover.index).object.get())
+                {
+                    outlined.edited.push(object);
+                }
+            }
+        }
+        outlined
+    }
+
     /// What shows with the mouse at `view`: the line (if `show_line`), and what's pointed at or
     /// dragged.
-    fn lines(&self, view: &View, show_line: bool) -> Vec<line_batcher::Line> {
+    fn lines(&self, view: &View, show_line: bool, palette: Palette) -> Option<Drawing> {
         let face_vehicle = self.face.as_ref().map(|face| face.vehicle);
         let vehicle = match (&self.scene, self.line_tool.vehicle().or(face_vehicle)) {
             (Some(scene), _) => scene.vehicle,
             (None, Some(vehicle)) => vehicle,
-            (None, None) => return Vec::new(),
+            (None, None) => return None,
         };
-        let mut drawing = Drawing::new(view.pixels, vehicle);
+        let mut drawing = Drawing::new(view.pixels, vehicle, palette, snap_chip::available());
+        // The box beside the editor's outline, else alone.
+        let box_pen = if self.outlined {
+            draw::FAINT_BOX
+        } else {
+            draw::BOX
+        };
         if show_line {
             self.line_tool.draw(&mut drawing);
         }
@@ -2746,17 +2877,17 @@ impl State {
         if let Some(face) = &self.face
             && typed_length::is_open()
         {
-            draw_resizing(&mut drawing, &face.resizing);
+            draw_resizing(&mut drawing, &face.resizing, draw::BOX);
         }
         let Some(scene) = &self.scene else {
-            return drawing.into_lines();
+            return Some(drawing);
         };
         // A press with the snap key would grab the hovered brick's piece its snap point is on.
         let grab_preview = self.grab_preview();
         let hovered_piece = |hover: &Hover| grab_preview.map_or(hover.piece, |(piece, _)| piece);
         if let Some(drag) = &self.drag {
             match &drag.action {
-                Action::Resize(resizing) => draw_resizing(&mut drawing, resizing),
+                Action::Resize(resizing) => draw_resizing(&mut drawing, resizing, box_pen),
                 Action::Move(moving) => draw_moving(&mut drawing, moving),
                 Action::Spinner(editing) => draw_spinner_editing(&mut drawing, editing),
                 Action::Curve(editing) => editing.draw(&mut drawing),
@@ -2783,6 +2914,7 @@ impl State {
                     snapped,
                     lined,
                     mirrored,
+                    outlined: self.outlined,
                 };
                 draw_snap(&mut drawing, scene, &snap);
             }
@@ -2823,7 +2955,7 @@ impl State {
         } else if let Some(hover) = &self.hover {
             let placed = scene.get(hover.index);
             let outline = if placed.scalable || hover.grabbable {
-                draw::BOX
+                box_pen
             } else {
                 draw::FIXED_BOX
             };
@@ -2865,21 +2997,17 @@ impl State {
         if self.drag.is_none()
             && let (Some((_, snapped)), Some(snapper)) = (grab_preview, &self.grab_snap)
         {
-            // Pops up and pulses like a drag's snap point, in the grabbed piece's color.
+            // Pops up like a drag's snap point, in the grabbed piece's color.
             let seconds = snapper.snapped_for().as_secs_f64();
-            let pen = draw::pulsed(draw::PART, seconds);
-            let size = draw::popped(draw::MARK_PIXELS, seconds);
-            let point = snapped.target.point;
-            draw_snap_mark(
-                &mut drawing,
-                snapped,
-                point,
+            drawing.snap_mark(
+                snapped.kind.mark(),
+                snapped.target.point,
                 snapped.target.normal,
-                size,
-                pen,
+                seconds,
+                draw::PART,
             );
         }
-        drawing.into_lines()
+        Some(drawing)
     }
 }
 
@@ -2985,6 +3113,19 @@ unsafe fn left(game: &Game, object: *mut UObjectBase) -> Option<Left> {
         let place = game.spawn.of(object)?;
         Some((place.location, place.rotation, game.sizes.size(object)))
     }
+}
+
+/// The size of the face `resizing` drags as grabbed, from the opposite side to it (cm). `None` if
+/// it's not a face (see [`Resize::axis`]).
+fn grabbed_size(resizing: &Resizing) -> Option<f64> {
+    let resize = &resizing.resize;
+    let axis = resize.axis()?;
+    let [start, end] = [-1, 1].map(|side| {
+        let mut sides = [0; 3];
+        sides[axis] = side;
+        resize.bounds.point(sides)
+    });
+    Some(geometry::length(geometry::sub(end, start)))
 }
 
 /// The line showing a resized face's size (in the vehicle): through the box's middle, from the
@@ -3491,11 +3632,11 @@ fn aim(scene: &Scene, snapped: &snap::Snap) -> Aim {
     }
 }
 
-/// A brick being resized: its box, and the piece dragged.
-fn draw_resizing(drawing: &mut Drawing, resizing: &Resizing) {
+/// A brick being resized: its box (in `box_pen`), and the piece dragged.
+fn draw_resizing(drawing: &mut Drawing, resizing: &Resizing, box_pen: draw::Pen) {
     let swung = resizing.turn.map(|turn| resizing.resize.swung_frame(turn));
     let frame = swung.as_ref().unwrap_or(&resizing.resize.frame);
-    drawing.outline(frame, &resizing.bounds, draw::BOX);
+    drawing.outline(frame, &resizing.bounds, box_pen);
     match resizing.piece {
         Piece::Box(part) => drawing.part(frame, &resizing.bounds, part, draw::PART),
         Piece::Model(element) => {
@@ -3993,6 +4134,8 @@ struct Snapped<'a> {
     /// How the counterparts of moved bricks move (while moving with mirror mode on): snapped onto
     /// one, the snap point moves along.
     mirrored: Option<Motion>,
+    /// Whether the editor's outline shows the bricks snapped to (see [`outlined_targets`]).
+    outlined: bool,
 }
 
 /// What a drag snaps to: the pieces of bricks it's on with their boxes, the stretch of an edge
@@ -4010,7 +4153,10 @@ fn draw_snap(drawing: &mut Drawing, scene: &Scene, snap: &Snapped) {
             }
             _ => placed.frame,
         };
-        drawing.outline(&frame, &placed.bounds, draw::TARGET_BOX);
+        let in_outline = snap.outlined && is_outlined_target(placed);
+        if !in_outline {
+            drawing.outline(&frame, &placed.bounds, draw::TARGET_BOX);
+        }
         draw_piece(drawing, &frame, placed, piece, draw::TARGET);
     }
     let now = |point| carried.map_or(point, |motion: Motion| motion.point(point));
@@ -4024,32 +4170,78 @@ fn draw_snap(drawing: &mut Drawing, scene: &Scene, snap: &Snapped) {
     if drawing.pixels_between(snap.lined, point) >= GUIDE_MIN_PIXELS {
         drawing.dashed(snap.lined, point, draw::GUIDE);
     }
-    // A new point pops up white, then pulses.
+    // A new point pops up, then holds still.
     let seconds = snap.snapper.snapped_for().as_secs_f64();
-    let pen = draw::pulsed(draw::SNAP_POINT, seconds);
-    let size = draw::popped(draw::MARK_PIXELS, seconds);
     let normal = snapped
         .target
         .normal
         .map(|normal| carried.map_or(normal, |motion| motion.rotation.rotate(normal)));
-    draw_snap_mark(drawing, snapped, point, normal, size, pen);
+    drawing.snap_mark(
+        snapped.kind.mark(),
+        point,
+        normal,
+        seconds,
+        draw::SNAP_POINT,
+    );
 }
 
-/// The mark of `snapped`'s kind at `point`, `size` pixels wide: lying on the face across `normal`
-/// for a point on a face.
-fn draw_snap_mark(
-    drawing: &mut Drawing,
-    snapped: &snap::Snap,
-    point: Vec3,
-    normal: Option<Vec3>,
-    size: f32,
-    pen: draw::Pen,
-) {
-    match (snapped.kind.mark(), normal) {
-        (Some(mark), _) => drawing.mark(mark, point, size, pen),
-        (None, Some(normal)) => drawing.flat_mark(point, normal, size, pen),
-        (None, None) => drawing.mark(draw::Mark::Square, point, size, pen),
+/// The bricks the editor's outline shows while fast editing: the one under the mouse (not a
+/// spinner, whose own outline shows) or the resized ones, and what a drag snaps to.
+#[derive(Default)]
+struct Outlined {
+    edited: Vec<*mut UObjectBase>,
+    targets: Vec<*mut UObjectBase>,
+}
+
+/// Who outlines bricks in our colors, and its rank among the features doing so
+/// (`game::outline_cases`): over the shot preview and coop's other players, as it's what the player
+/// is doing.
+const OUTLINE_OWNER: &str = "brick_resize";
+const OUTLINE_RANK: u8 = 2;
+/// The outline's free cases (`game::outline_cases`) for [`Outlined`]: the thick one for what's
+/// snapped to, the thin one for the brick under the mouse or resized.
+const TARGET_CASE: usize = 0;
+const EDITED_CASE: usize = 2;
+
+/// Whether the editor's outline can show `placed` as snapped to: where it is (not shown moved
+/// along with a move).
+fn is_outlined_target(placed: &Placed) -> bool {
+    !placed.moving && !placed.mirroring
+}
+
+/// The bricks (by index in `scene`) `snapped` is on that the editor's outline shows.
+fn outlined_targets<'a>(
+    scene: &'a Scene,
+    snapped: &'a snap::Snap,
+) -> impl Iterator<Item = usize> + 'a {
+    snapped
+        .on
+        .iter()
+        .map(|&(index, _)| index)
+        .filter(|&index| is_outlined_target(scene.get(index)))
+}
+
+/// The player's UI style's colors (the default style's for those it doesn't give).
+///
+/// # Safety
+/// Game thread only.
+unsafe fn palette(game: &Game) -> Palette {
+    let mut palette = Palette::DEFAULT;
+    let Some((colors, styles)) = &game.theme else {
+        return palette;
+    };
+    for (role, style) in [
+        (&mut palette.accent, styles.highlight),
+        (&mut palette.positive, styles.positive),
+        (&mut palette.negative, styles.negative),
+        (&mut palette.foreground, styles.foreground),
+    ] {
+        // SAFETY: per the contract.
+        if let Some([red, green, blue, _]) = unsafe { colors.color(style) } {
+            *role = [red, green, blue];
+        }
     }
+    palette
 }
 
 /// How far apart (pixels) the dragged part and its snap point must look for a guide between them.

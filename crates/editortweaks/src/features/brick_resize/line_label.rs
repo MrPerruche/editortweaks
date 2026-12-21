@@ -1,15 +1,19 @@
 //! Lengths written over the 3D view: the length of the line tool's purple lines (see
 //! [`super::line_tool`]), beside the middle of each (the line placed, and the dashed one from a
-//! first point to what a click would place), in light purple, and so is the angle of a turn about
-//! the line, past the grabbed point (see `super::hinge`); and a brick's face size while it's
-//! dragged or can be typed (see `brick_resize`), in light blue, past the face. In the editor's unit
+//! first point to what a click would place), and so is the angle of a turn about the line, past
+//! the grabbed point (see `super::hinge`); and a brick's face size while it's dragged or can be
+//! typed (see `brick_resize`), past the face. In the editor's unit
 //! for sizes, as its panel shows them: brick units, or metric or imperial
 //! (`ENumericValueType::DistanceAutoOrBrickUnits`, which the panel's units button switches),
 //! written by the game's own `NumberToText` (`game::ui_library`).
 //!
 //! Each length is a text over the 3D view (`game::view_text`), drawn by the game's UI on the
 //! editor's widget, where its line shows on the screen (`ProjectWorldLocationToScreen`): so it
-//! draws over the bricks like the line, and stays readable and steady while the camera turns.
+//! draws over the bricks like the line, and stays readable and steady while the camera turns. It's
+//! in a box like the game's panels, in the game's font and a color of the player's UI style
+//! ([`Tint::color_style`]): a face's size in its `Highlight` (with how much it changed while
+//! dragged, [`Segment::from`]), a line's in its text color, why something can't be done in its
+//! `Negative`. Without those boxes, it's colored text with a dark outline.
 //! A line's stands [`GAP`] off its middle, on its upper side (its right if the line is upright),
 //! so it doesn't cover it ([`Spot::Beside`]). A face's stands [`GAP`] past the face's middle, on
 //! the side it's dragged to, so it follows the face and only turns round it as the camera does
@@ -36,9 +40,11 @@ use brickrust::ue::coreuobject::UObjectBase;
 
 use super::geometry::{self, Frame, Vec3};
 use super::typed_length::Closed;
+use crate::game::brick_border::{self, BrickBorders};
 use crate::game::game_focus;
 use crate::game::slider_text::ExactText;
 use crate::game::ui_library::{self, NumberText, UnitConversion};
+use crate::game::ui_style::{self, ColorStyleValues};
 use crate::game::view_canvas::{self, PanelSpace, ViewCanvas};
 use crate::game::view_edit::{self, ViewEdit, ViewEdits};
 use crate::game::view_text::{self, Style, ViewText, ViewTexts};
@@ -60,6 +66,13 @@ const FACE_STYLE: Style = Style {
     color: [0.45, 0.75, 1.0, 1.0],
     ..LINE_STYLE
 };
+/// How refusals look: light red letters, a dark outline.
+const REFUSAL_STYLE: Style = Style {
+    color: [1.0, 0.45, 0.4, 1.0],
+    ..LINE_STYLE
+};
+/// The room round a length in its box (left, top, right, bottom; the canvas's units).
+const BOX_PADDING: [f32; 4] = [7.0, 2.0, 7.0, 2.0];
 /// How far a length stands off its anchor (the canvas's units).
 const GAP: f32 = 8.0;
 /// At most how many decimals a length has (trailing zeros are left out: 1.5 m stays "1.5 m").
@@ -87,6 +100,9 @@ struct Kit {
     units: UnitConversion,
     /// `ENumericValueType::DistanceAutoOrBrickUnits`: what the size panel's rows show.
     unit: u8,
+    /// The game's boxes and the UI style's colors, for lengths in boxes; without them, lengths are
+    /// colored text.
+    boxes: Option<(BrickBorders, ColorStyleValues)>,
 }
 
 // SAFETY: reflection records living as long as the game; only used on the game thread.
@@ -108,6 +124,10 @@ fn kit() -> Option<&'static Kit> {
                 numbers: ui_library::number_text()?,
                 units: ui_library::unit_conversion()?,
                 unit: ui_library::value_type("DistanceAutoOrBrickUnits")?,
+                boxes: brick_border::find()
+                    .and_then(|borders| Ok((borders, ui_style::color_style_values()?)))
+                    .map_err(|reason| log!("lengths show without boxes: {reason}"))
+                    .ok(),
             })
         })();
         found
@@ -120,24 +140,41 @@ fn kit() -> Option<&'static Kit> {
 /// What a length is of, which sets its color.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tint {
-    /// A line of the line tool's: purple.
+    /// A line of the line tool's.
     Line,
-    /// A brick's face: blue.
+    /// A brick's face.
     Face,
+    /// Why something can't be done.
+    Refusal,
 }
+
+/// How many [`Tint`]s there are.
+const TINTS: usize = 3;
 
 impl Tint {
     fn index(self) -> usize {
         match self {
             Tint::Line => 0,
             Tint::Face => 1,
+            Tint::Refusal => 2,
         }
     }
 
+    /// Its look as colored text (without boxes).
     fn style(self) -> &'static Style {
         match self {
             Tint::Line => &LINE_STYLE,
             Tint::Face => &FACE_STYLE,
+            Tint::Refusal => &REFUSAL_STYLE,
+        }
+    }
+
+    /// Its color in a box: one of the UI style's (an `EBrickUIColorStyle`).
+    fn color_style(self, styles: &ColorStyleValues) -> u8 {
+        match self {
+            Tint::Line => styles.foreground,
+            Tint::Face => styles.highlight,
+            Tint::Refusal => styles.negative,
         }
     }
 }
@@ -161,6 +198,8 @@ pub struct Segment {
     pub spot: Spot,
     /// While its length is typed: what the text box opens with (see [`edit_text`]).
     pub edit: Option<String>,
+    /// The length it had before a drag (cm): how much it changed shows too.
+    pub from: Option<f64>,
 }
 
 impl Segment {
@@ -172,6 +211,7 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Beside,
             edit: None,
+            from: None,
         }
     }
 
@@ -184,6 +224,7 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Past,
             edit,
+            from: None,
         }
     }
 
@@ -195,6 +236,19 @@ impl Segment {
             tint: Tint::Face,
             spot: Spot::Past,
             edit,
+            from: None,
+        }
+    }
+
+    /// Why something can't be done (`text`), beside `at`.
+    pub fn refusal(at: Vec3, text: String) -> Self {
+        Self {
+            ends: [at, at],
+            text: Some(text),
+            tint: Tint::Refusal,
+            spot: Spot::Beside,
+            edit: None,
+            from: None,
         }
     }
 }
@@ -313,9 +367,9 @@ type EditAsked<'a> = (Tint, &'a str, Option<([f32; 2], [f32; 2])>);
 pub struct LineLabels {
     /// The canvas they're on, and our texts there (for each [`Tint`], one per length, in order).
     panel: Option<WeakObject>,
-    labels: [Vec<ViewText>; 2],
+    labels: [Vec<ViewText>; TINTS],
     /// Our text boxes there (for each [`Tint`]), and the one being typed into.
-    edits: [Option<ViewEdit>; 2],
+    edits: [Option<ViewEdit>; TINTS],
     editing: Option<Editing>,
     /// When the canvas was last looked for in vain.
     missed: Option<Instant>,
@@ -330,8 +384,8 @@ impl LineLabels {
     pub const fn new() -> Self {
         Self {
             panel: None,
-            labels: [Vec::new(), Vec::new()],
-            edits: [None, None],
+            labels: [const { Vec::new() }; TINTS],
+            edits: [const { None }; TINTS],
             editing: None,
             missed: None,
             failed: false,
@@ -395,7 +449,7 @@ impl LineLabels {
                 labels.retain(|label| kit.texts.is_alive(label));
             }
             // For each tint, one label per length shown (in order), each made when first needed.
-            let mut used = [0; 2];
+            let mut used = [0; TINTS];
             let mut edit_asked: Option<EditAsked> = None;
             for &(segment, length) in &wanted {
                 let place = spot(viewport, controller, vehicle, &space, segment);
@@ -418,7 +472,7 @@ impl LineLabels {
                 used[tint] += 1;
                 let text = match &segment.text {
                     Some(text) => text.clone(),
-                    None => kit.numbers.text(length as f32, kit.unit, DECIMALS, true),
+                    None => length_text(kit, length, segment.from),
                 };
                 kit.texts.write(label, &text);
                 kit.texts.show(&kit.canvas, label, position, alignment);
@@ -640,12 +694,41 @@ impl LineLabels {
             return None;
         }
         // SAFETY: per the contract.
-        let label = unsafe { kit.texts.add(&kit.canvas, panel, tint.style()) };
+        let label = unsafe {
+            match &kit.boxes {
+                Some((borders, styles)) => kit.texts.add_in_box(
+                    &kit.canvas,
+                    borders,
+                    panel,
+                    tint.color_style(styles),
+                    BOX_PADDING,
+                ),
+                None => kit.texts.add(&kit.canvas, panel, tint.style()),
+            }
+        };
         if label.is_none() {
             log!("line lengths won't show: no text widget could be made");
             self.failed = true;
         }
         label
+    }
+}
+
+/// The text of the length `length` (cm), with how much it changed if it was `from` before:
+/// "3.5 m (+1.5 m)".
+///
+/// # Safety
+/// Game thread only.
+unsafe fn length_text(kit: &Kit, length: f64, from: Option<f64>) -> String {
+    // SAFETY: per the contract.
+    let text = |length: f64| unsafe { kit.numbers.text(length as f32, kit.unit, DECIMALS, true) };
+    let now = text(length);
+    match from {
+        Some(from) if (length - from).abs() >= SHORTEST => {
+            let sign = if length > from { '+' } else { '-' };
+            format!("{now} ({sign}{})", text((length - from).abs()))
+        }
+        _ => now,
     }
 }
 

@@ -1,7 +1,9 @@
 //! Plain text of ours over the editor's 3D view: UMG `UTextBlock`s on the canvas the editor's widget
 //! keeps over the view (`game::view_canvas`). Placed in the screen's space (the canvas's units), so
 //! a text stays exactly where it's put while the camera or the mouse moves, and draws over the 3D
-//! view. Used by fast editing for the length of its line (`features/brick_resize/line_label.rs`).
+//! view, alone or in a box like the game's panels (`game::brick_border`, the text then in the game's
+//! font and a color of the UI style). Used by fast editing for its lengths
+//! (`features/brick_resize/line_label.rs`).
 //! All through reflection.
 //!
 //! A text block's look is its fields, which its Slate widget copies when it's made, and adding it
@@ -15,6 +17,7 @@ use brickrust::ue::coreuobject::{EObjectFlags, UObjectBase};
 use brickrust::ue::fname::FName;
 use brickrust::ue::uclass::{UClass, UStruct};
 
+use crate::game::brick_border::BrickBorders;
 use crate::game::kismet::{self, Texts};
 use crate::game::reflection::{self, Function, Parameters, SingleCall, put, take};
 use crate::game::text::Text;
@@ -61,7 +64,10 @@ unsafe impl Sync for ViewTexts {}
 
 /// A text of ours on the view's canvas, and what it was last given.
 pub struct ViewText {
+    /// What's on the canvas: the text block, or the box holding it.
     widget: WeakObject,
+    /// The text block.
+    text: WeakObject,
     slot: WeakObject,
     shown: Option<String>,
     alignment: Option<[f32; 2]>,
@@ -171,10 +177,50 @@ impl ViewTexts {
             base.add(self.outline_color)
                 .cast::<[f32; 4]>()
                 .write_unaligned(style.outline_color);
+            self.add_made(canvas, panel, widget, widget)
+        }
+    }
+
+    /// A new, empty text on `panel` in a box like the game's panels, in the game's font and the UI
+    /// style's color `color_style` (an `EBrickUIColorStyle`, see
+    /// [`BrickBorders::make_label`]), `padding` around it, hidden until shown.
+    ///
+    /// # Safety
+    /// As for [`Self::add`].
+    pub unsafe fn add_in_box(
+        &self,
+        canvas: &ViewCanvas,
+        borders: &BrickBorders,
+        panel: *mut UObjectBase,
+        color_style: u8,
+        padding: [f32; 4],
+    ) -> Option<ViewText> {
+        // SAFETY: per the contract.
+        unsafe {
+            let (border, block) = borders.make_label(canvas, panel, color_style, padding)?;
+            self.add_made(canvas, panel, border, block)
+        }
+    }
+
+    /// Adds `widget` (made in `panel`'s tree, holding the text block `text` or being it) to
+    /// `panel`, sized to fit.
+    ///
+    /// # Safety
+    /// As for [`Self::add`]; `widget` and `text` live, `widget` on no panel.
+    unsafe fn add_made(
+        &self,
+        canvas: &ViewCanvas,
+        panel: *mut UObjectBase,
+        widget: *mut UObjectBase,
+        text: *mut UObjectBase,
+    ) -> Option<ViewText> {
+        // SAFETY: per the contract.
+        unsafe {
             let slot = canvas.add_widget(panel, widget, Z_ORDER)?;
             self.set_auto_size.call(slot, true);
             Some(ViewText {
                 widget: WeakObject::new(widget),
+                text: WeakObject::new(text),
                 slot: WeakObject::new(slot),
                 shown: None,
                 alignment: None,
@@ -185,7 +231,7 @@ impl ViewTexts {
 
     /// Whether `text` is still there.
     pub fn is_alive(&self, text: &ViewText) -> bool {
-        text.widget.get().is_some() && text.slot.get().is_some()
+        text.widget.get().is_some() && text.text.get().is_some() && text.slot.get().is_some()
     }
 
     /// Makes `text` read `string`, if it doesn't already.
@@ -196,7 +242,7 @@ impl ViewTexts {
         if text.shown.as_deref() == Some(string) {
             return;
         }
-        let Some(widget) = text.widget.get() else {
+        let Some(widget) = text.text.get() else {
             return;
         };
         // SAFETY: per the contract; the widget is a live text block (`WeakObject::get`). The text

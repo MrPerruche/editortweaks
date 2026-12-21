@@ -1,10 +1,12 @@
-//! What the resize tool shows, as lines: boxes, the part the mouse is on, what it snaps to (marked
-//! by its kind, see [`Mark`]). Drawn in the vehicle, shown in the world. Line widths are given in
-//! pixels and turned into centimeters at the distance of each line's middle, so a line looks wider
-//! where it's nearer; on a line long enough to go too far (the edge of a giant brick next to the
-//! camera), the stretches past [`WIDTHS`]'s limits get a width of their own. What's drawn on top has
-//! a dark halo so it stands out on light and dark bricks alike, and the snap point's mark pops up and
-//! pulses.
+//! What Fast Edit shows, as lines: boxes, the part the mouse is on, what it snaps to. Drawn in the
+//! vehicle, shown in the world. Line widths are given in pixels and turned into centimeters at the
+//! distance of each line's middle, so a line looks wider where it's nearer; on a line long enough
+//! to go too far (the edge of a giant brick next to the camera), the stretches past [`WIDTHS`]'s
+//! limits get a width of their own. Colors come from the UI style the player picked ([`Ink`],
+//! [`Palette`]). What's drawn on top has a dark halo so it stands out on light and dark bricks
+//! alike; the parts dragged show solid where nothing hides them and thin and dotted where bricks
+//! are in front ([`Pen::dotted_behind`]). Snap points show as chips over the view ([`Chip`], drawn
+//! by `snap_chip`), which pop up once.
 
 use core::f64::consts::TAU;
 
@@ -14,143 +16,141 @@ use super::parts::Part;
 use crate::game::line_batcher::Line;
 use crate::math;
 
-/// How a line looks: its color (linear red, green, blue), its width in pixels (0: the thinnest),
-/// whether it shows through what's in front of it, and whether it has a dark halo around it.
+/// A color by what it means: a role from the UI style the player picked (Options > Interface, see
+/// [`Palette`]), or a color of its own (linear red, green, blue) where the meaning is the tool's.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ink {
+    /// The style's `Highlight`: what the mouse is on or drags.
+    Accent,
+    /// `Positive`: what a drag snaps to.
+    Positive,
+    /// `Negative`: what can't be dragged.
+    Negative,
+    /// `Foreground`, the text's color: boxes.
+    Foreground,
+    Own([f32; 3]),
+}
+
+/// The UI style's colors for the [`Ink`] roles (linear red, green, blue), read each frame so the
+/// tool follows a change of style.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Palette {
+    pub accent: [f32; 3],
+    pub positive: [f32; 3],
+    pub negative: [f32; 3],
+    pub foreground: [f32; 3],
+}
+
+impl Palette {
+    /// The default style's (BRMK content; `Positive` and `Negative` about), for a role the style
+    /// doesn't give.
+    pub const DEFAULT: Self = Self {
+        accent: [0.791, 0.258, 0.03],
+        positive: [0.05, 0.52, 0.1],
+        negative: [0.75, 0.06, 0.05],
+        foreground: [0.847, 0.847, 0.847],
+    };
+
+    pub fn ink(&self, ink: Ink) -> [f32; 3] {
+        match ink {
+            Ink::Accent => self.accent,
+            Ink::Positive => self.positive,
+            Ink::Negative => self.negative,
+            Ink::Foreground => self.foreground,
+            Ink::Own(color) => color,
+        }
+    }
+}
+
+/// How a line looks: its color, its width in pixels (0: the thinnest), whether it shows through
+/// what's in front of it, whether it has a dark halo around it, and whether it shows solid only
+/// where nothing hides it (see [`Drawing::segment`]): thin and dotted where bricks are in front.
 #[derive(Clone, Copy)]
 pub struct Pen {
-    pub color: [f32; 3],
+    pub color: Ink,
     pub pixels: f32,
     pub on_top: bool,
     pub halo: bool,
+    pub dotted_behind: bool,
 }
 
-/// The box of a brick that can be resized, under the mouse or being resized.
-pub const BOX: Pen = Pen {
-    color: [0.8, 0.8, 0.8],
-    pixels: 0.0,
-    on_top: false,
-    halo: false,
-};
+impl Pen {
+    const fn new(color: Ink, pixels: f32) -> Self {
+        Self {
+            color,
+            pixels,
+            on_top: true,
+            halo: true,
+            dotted_behind: false,
+        }
+    }
+
+    /// Hidden by bricks in front of it, without a halo.
+    const fn in_world(self) -> Self {
+        Self {
+            on_top: false,
+            halo: false,
+            ..self
+        }
+    }
+
+    const fn without_halo(self) -> Self {
+        Self {
+            halo: false,
+            ..self
+        }
+    }
+
+    /// Solid where nothing hides it, thin and dotted where bricks are in front.
+    const fn dotted_behind(self) -> Self {
+        Self {
+            dotted_behind: true,
+            ..self
+        }
+    }
+}
+
+/// The box of a brick that can be resized, under the mouse or being resized, where the editor's
+/// outline can't show it (see `brick_resize`'s outline).
+pub const BOX: Pen = Pen::new(Ink::Foreground, 0.0).in_world();
+/// The box beside the editor's outline: faint, as the outline shows the brick.
+pub const FAINT_BOX: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 0.0).in_world();
 /// The box of a brick that can't be resized (no `BrickSize`).
-pub const FIXED_BOX: Pen = Pen {
-    color: [0.15, 0.15, 0.15],
-    pixels: 0.0,
-    on_top: false,
-    halo: false,
-};
+pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world();
 /// The part being pointed at or dragged.
-pub const PART: Pen = Pen {
-    color: [0.0, 0.55, 1.0],
-    pixels: 3.0,
-    on_top: true,
-    halo: true,
-};
+pub const PART: Pen = Pen::new(Ink::Accent, 3.0).dotted_behind();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
-pub const FIXED_PART: Pen = Pen {
-    color: [0.15, 0.15, 0.15],
-    pixels: 3.0,
-    on_top: true,
-    halo: false,
-};
-/// The box and part snapped to, and the point.
-pub const TARGET_BOX: Pen = Pen {
-    color: [1.0, 0.3, 0.0],
-    pixels: 1.0,
-    on_top: true,
-    halo: true,
-};
-pub const TARGET: Pen = Pen {
-    color: [1.0, 0.3, 0.0],
-    pixels: 3.0,
-    on_top: true,
-    halo: true,
-};
-pub const SNAP_POINT: Pen = Pen {
-    color: [1.0, 0.85, 0.0],
-    pixels: 3.0,
-    on_top: true,
-    halo: true,
-};
+pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 2.0).dotted_behind();
+/// The box and part snapped to, and the point (where it can't show as a chip, see
+/// [`Drawing::snap_mark`]).
+pub const TARGET_BOX: Pen = Pen::new(Ink::Positive, 1.0);
+pub const TARGET: Pen = Pen::new(Ink::Positive, 3.0).dotted_behind();
+pub const SNAP_POINT: Pen = Pen::new(Ink::Positive, 3.0);
 /// The stretch of an edge a snap point is halfway along, between two crossings.
-pub const SPAN: Pen = Pen {
-    color: [1.0, 0.85, 0.0],
-    pixels: 2.0,
-    on_top: true,
-    halo: true,
-};
+pub const SPAN: Pen = Pen::new(Ink::Accent, 1.5);
 /// From the dragged part to the point it snapped to, where they're apart (dashed): what it lines
 /// up with.
-pub const GUIDE: Pen = Pen {
-    color: [1.0, 0.85, 0.0],
-    pixels: 1.5,
-    on_top: true,
-    halo: true,
-};
+pub const GUIDE: Pen = Pen::new(Ink::Accent, 1.5);
 /// The selected spinners' curve (`spinner_curve`): its centre line, its nodes and handles' tips,
 /// and its handles.
-pub const CURVE: Pen = Pen {
-    color: [0.0, 0.8, 0.55],
-    pixels: 1.5,
-    on_top: true,
-    halo: true,
-};
-pub const CURVE_CONTROL: Pen = Pen {
-    color: [0.0, 0.8, 0.55],
-    pixels: 2.5,
-    on_top: true,
-    halo: true,
-};
-pub const CURVE_HANDLE: Pen = Pen {
-    color: [0.0, 0.8, 0.55],
-    pixels: 1.0,
-    on_top: true,
-    halo: false,
-};
+pub const CURVE: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 1.5);
+pub const CURVE_CONTROL: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 2.5);
+pub const CURVE_HANDLE: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 1.0).without_halo();
 /// From a curve's control the spinners hold back to where the mouse asks for it (dashed).
-pub const CURVE_HELD: Pen = Pen {
-    color: [1.0, 0.35, 0.2],
-    pixels: 1.5,
-    on_top: true,
-    halo: true,
-};
+pub const CURVE_HELD: Pen = Pen::new(Ink::Own([1.0, 0.35, 0.2]), 1.5);
 /// A spinner's hub, while it's under the mouse while fast editing.
-pub const HUB: Pen = Pen {
-    color: [0.55, 0.85, 1.0],
-    pixels: 1.5,
-    on_top: false,
-    halo: false,
-};
+pub const HUB: Pen = Pen::new(Ink::Own([0.55, 0.85, 1.0]), 1.5).in_world();
 /// Where the mouse points while resizing, when the engine hides the cursor.
-pub const POINTER: Pen = Pen {
-    color: [1.0, 1.0, 1.0],
-    pixels: 2.0,
-    on_top: true,
-    halo: true,
-};
+pub const POINTER: Pen = Pen::new(Ink::Own([1.0, 1.0, 1.0]), 2.0);
 
 /// A line moved bricks turn about or slide along (see `hinge`), its points, and what a click would
-/// place.
-pub const LINE: Pen = Pen {
-    color: [0.6, 0.1, 1.0],
-    pixels: 2.5,
-    on_top: true,
-    halo: true,
-};
+/// place: purple, the line tool's own.
+pub const LINE: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 2.5);
 /// The line past its points: the thinnest, hidden by bricks in front of it.
-pub const LINE_PAST: Pen = Pen {
-    color: [0.6, 0.1, 1.0],
-    pixels: 0.0,
-    on_top: false,
-    halo: false,
-};
+pub const LINE_PAST: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 0.0).in_world();
 /// The circle a grabbed point goes round the line on.
-pub const CIRCLE: Pen = Pen {
-    color: [0.6, 0.1, 1.0],
-    pixels: 1.5,
-    on_top: true,
-    halo: true,
-};
+pub const CIRCLE: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.5);
 
 /// How long a corner's marks along its edges are (pixels), and the pointer's cross.
 const CORNER_MARK_PIXELS: f32 = 22.0;
@@ -164,15 +164,21 @@ const HALO_COLOR: [f32; 3] = [0.01, 0.01, 0.01];
 const HALO_PIXELS: f32 = 1.5;
 const HALO_BEHIND: f64 = 0.002;
 /// A new snap point's mark: how much bigger it starts (share of its size) and how long it takes to
-/// shrink back (seconds); how often it pulses after (per second), and how close to white it gets.
+/// shrink back (seconds). It then holds still.
 const POP_GROWTH: f32 = 0.8;
 const POP_SECONDS: f64 = 0.2;
-const PULSE_HZ: f64 = 1.5;
-const PULSE_WHITE: f64 = 0.65;
 /// A dashed line's dashes and the gaps between them (pixels, about), and the most dashes it has.
 const DASH_PIXELS: f32 = 6.0;
 const GAP_PIXELS: f32 = 4.0;
 const MAX_DASHES: f64 = 200.0;
+/// A line where bricks hide it (see [`Pen::dotted_behind`]): its width, its dots and the gaps
+/// between them (pixels).
+const HIDDEN_PIXELS: f32 = 1.5;
+const DOT_PIXELS: f32 = 2.5;
+const DOT_GAP_PIXELS: f32 = 3.5;
+/// How much nearer the camera than it is a line tested against the bricks' depth is drawn (share
+/// of its distance), so that the faces of its own brick, which it lies on, don't hide it.
+const DEPTH_BIAS: f64 = 0.01;
 /// How much wider or thinner than its pen a line may look along it, and so where it's cut when it
 /// would go past that: into stretches between which the distance to the camera changes by 1.25
 /// times (so about how much wider one is than the next), counting 1 cm as the nearest (a line right
@@ -203,6 +209,17 @@ pub enum Mark {
     Plus,
 }
 
+/// `color` (linear) in sRGB, as the editor's outline takes it (it's drawn after tone mapping).
+pub fn to_srgb(color: [f32; 3]) -> [f32; 3] {
+    color.map(|linear| {
+        if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        }
+    })
+}
+
 /// The size of a pixel at a distance from the camera, and the screen's directions, in the vehicle.
 #[derive(Clone, Copy)]
 pub struct PixelSize {
@@ -226,20 +243,6 @@ impl PixelSize {
     }
 }
 
-/// `pen` as it pulses, `seconds` after it started: white while its mark pops up, then back and
-/// forth between nearly white and its color.
-pub fn pulsed(pen: Pen, seconds: f64) -> Pen {
-    let white = if seconds < POP_SECONDS {
-        1.0
-    } else {
-        (0.5 + 0.5 * (TAU * PULSE_HZ * (seconds - POP_SECONDS)).cos()) * PULSE_WHITE
-    } as f32;
-    Pen {
-        color: pen.color.map(|color| color + (1.0 - color) * white),
-        ..pen
-    }
-}
-
 /// How big a mark of `pixels` is `seconds` after it showed up: bigger at first, quickly shrinking
 /// to its size.
 pub fn popped(pixels: f32, seconds: f64) -> f32 {
@@ -247,36 +250,88 @@ pub fn popped(pixels: f32, seconds: f64) -> f32 {
     pixels * (1.0 + POP_GROWTH * left * left)
 }
 
-/// The lines to show this frame.
+/// A snap point's mark over the 3D view, drawn by the game's UI (`snap_chip`): a box of the
+/// game's buttons in the color of what it snaps to, its kind's shape inside.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Chip {
+    /// Where the point is in the world.
+    pub at: [f32; 3],
+    /// Its kind's shape; `None` for a point on a face.
+    pub mark: Option<Mark>,
+    /// The box's color (linear red, green, blue).
+    pub fill: [f32; 3],
+    /// How much bigger than its size it shows (see [`popped`]): 1 once it settled.
+    pub scale: f32,
+}
+
+/// What to show this frame: lines in the world, and snap points' chips over the view.
 pub struct Drawing {
     lines: Vec<Line>,
     /// Drawn first, under all the lines.
     halos: Vec<Line>,
+    chips: Vec<Chip>,
     pixels: PixelSize,
     /// Where the vehicle is in the world.
     vehicle: Frame,
+    palette: Palette,
+    /// Whether snap points show as chips (the game's UI could be used), or as lines.
+    chips_show: bool,
 }
 
 impl Drawing {
-    pub fn new(pixels: PixelSize, vehicle: Frame) -> Self {
+    pub fn new(pixels: PixelSize, vehicle: Frame, palette: Palette, chips_show: bool) -> Self {
         Self {
             lines: Vec::new(),
             halos: Vec::new(),
+            chips: Vec::new(),
             pixels,
             vehicle,
+            palette,
+            chips_show,
         }
     }
 
-    /// The lines drawn, halos first.
-    pub fn into_lines(self) -> Vec<Line> {
+    /// The lines drawn, halos first, and the chips.
+    pub fn into_parts(self) -> (Vec<Line>, Vec<Chip>) {
         let mut lines = self.halos;
         lines.extend(self.lines);
-        lines
+        (lines, self.chips)
     }
 
-    /// A line from `start` to `end`: one, unless it's long enough to go past [`WIDTHS`]'s limits.
-    /// The thinnest pen has no width to limit.
+    /// A line from `start` to `end`. With a pen [dotted behind](Pen::dotted_behind) bricks, twice:
+    /// solid and tested against the bricks' depth (a bit nearer the camera, so its own brick's
+    /// faces don't hide it), and on top thin and dotted in the same color, which only shows where
+    /// the solid one is hidden (it's inside it elsewhere).
     pub fn segment(&mut self, start: Vec3, end: Vec3, pen: Pen) {
+        if pen.on_top && pen.dotted_behind {
+            let camera = self.pixels.camera;
+            let nearer = |point: Vec3| {
+                geometry::add(
+                    point,
+                    geometry::scale(geometry::sub(camera, point), DEPTH_BIAS),
+                )
+            };
+            let solid = Pen {
+                on_top: false,
+                dotted_behind: false,
+                ..pen
+            };
+            self.solid(nearer(start), nearer(end), solid);
+            let dotted = Pen {
+                pixels: HIDDEN_PIXELS.min(pen.pixels),
+                halo: false,
+                dotted_behind: false,
+                ..pen
+            };
+            self.dashes(start, end, dotted, DOT_PIXELS, DOT_GAP_PIXELS);
+            return;
+        }
+        self.solid(start, end, pen);
+    }
+
+    /// One line from `start` to `end`, unless it's long enough to go past [`WIDTHS`]'s limits.
+    /// The thinnest pen has no width to limit.
+    fn solid(&mut self, start: Vec3, end: Vec3, pen: Pen) {
         if pen.pixels <= 0.0 {
             self.stroke(start, end, pen, 0.0);
             return;
@@ -307,7 +362,7 @@ impl Drawing {
         Line {
             start: math::narrow(self.vehicle.point(start)),
             end: math::narrow(self.vehicle.point(end)),
-            color: pen.color,
+            color: self.palette.ink(pen.color),
             thickness: (f64::from(pen.pixels) * width_distance * self.pixels.per_distance) as f32,
             on_top: pen.on_top,
         }
@@ -328,7 +383,7 @@ impl Drawing {
             geometry::add(point, behind)
         };
         let halo = Pen {
-            color: HALO_COLOR,
+            color: Ink::Own(HALO_COLOR),
             pixels: pen.pixels + 2.0 * HALO_PIXELS,
             ..pen
         };
@@ -522,6 +577,34 @@ impl Drawing {
         );
     }
 
+    /// The mark of a snap point of the kind `mark` (`None`: on a face, across `normal` if known)
+    /// at `point`, `seconds` after it was found, in `pen`'s color: a chip over the view (see
+    /// [`Chip`]), or where chips can't show, lines (a face's lying on it), popping up from bigger.
+    pub fn snap_mark(
+        &mut self,
+        mark: Option<Mark>,
+        point: Vec3,
+        normal: Option<Vec3>,
+        seconds: f64,
+        pen: Pen,
+    ) {
+        if self.chips_show {
+            self.chips.push(Chip {
+                at: math::narrow(self.vehicle.point(point)),
+                mark,
+                fill: self.palette.ink(pen.color),
+                scale: popped(1.0, seconds),
+            });
+            return;
+        }
+        let size = popped(MARK_PIXELS, seconds);
+        match (mark, normal) {
+            (Some(mark), _) => self.mark(mark, point, size, pen),
+            (None, Some(normal)) => self.flat_mark(point, normal, size, pen),
+            (None, None) => self.mark(Mark::Square, point, size, pen),
+        }
+    }
+
     /// The size of a pixel at `point`, in centimeters.
     pub fn pixel_at(&self, point: Vec3) -> f64 {
         self.pixels.at(point)
@@ -535,10 +618,15 @@ impl Drawing {
 
     /// A dashed line from `start` to `end`.
     pub fn dashed(&mut self, start: Vec3, end: Vec3, pen: Pen) {
+        self.dashes(start, end, pen, DASH_PIXELS, GAP_PIXELS);
+    }
+
+    /// A line from `start` to `end` in dashes `dash_pixels` long, `gap_pixels` apart (about).
+    fn dashes(&mut self, start: Vec3, end: Vec3, pen: Pen, dash_pixels: f32, gap_pixels: f32) {
         let pixels = self.pixels_between(start, end);
-        let period = f64::from(DASH_PIXELS + GAP_PIXELS);
+        let period = f64::from(dash_pixels + gap_pixels);
         let count = (pixels / period).ceil().clamp(1.0, MAX_DASHES) as usize;
-        let dash = f64::from(DASH_PIXELS) / period;
+        let dash = f64::from(dash_pixels) / period;
         let along = geometry::sub(end, start);
         let at = |share: f64| geometry::add(start, geometry::scale(along, share / count as f64));
         for index in 0..count {

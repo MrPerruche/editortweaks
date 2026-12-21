@@ -34,6 +34,7 @@ pub struct ColorStyleValues {
     #[cfg_attr(not(feature = "vehicle-menu"), allow(dead_code))]
     pub positive: u8,
     pub negative: u8,
+    pub foreground: u8,
 }
 
 pub fn color_style_values() -> Result<ColorStyleValues, String> {
@@ -46,6 +47,7 @@ pub fn color_style_values() -> Result<ColorStyleValues, String> {
         highlight: value("EBrickUIColorStyle::Highlight")?,
         positive: value("EBrickUIColorStyle::Positive")?,
         negative: value("EBrickUIColorStyle::Negative")?,
+        foreground: value("EBrickUIColorStyle::Foreground")?,
     })
 }
 
