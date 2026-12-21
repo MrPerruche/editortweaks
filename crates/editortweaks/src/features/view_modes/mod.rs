@@ -34,7 +34,7 @@ mod connections;
 mod duplicates;
 mod fit;
 mod mirror;
-mod physics;
+pub(crate) mod physics;
 mod strength;
 mod tooltip;
 

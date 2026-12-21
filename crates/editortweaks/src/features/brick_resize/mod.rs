@@ -57,6 +57,9 @@
 //! mouse or resized and what a drag snaps to are outlined by the editor's own outline, in its
 //! `Highlight` and `Positive` colors (see [`Outlined`]; their boxes show as lines where it can't),
 //! the part dragged as lines in `Highlight`, solid where nothing hides it and dotted behind bricks.
+//! A face is filled see-through and, where it resizes, shows a push/pull arrow (see [`face_mesh`]);
+//! a corner shows a handle, a snap point a chip (see [`snap_chip`]); while resizing, the box as
+//! grabbed shows dashed.
 //!
 //! Spinners show their real shape instead of their box, models or not, and dragging it changes
 //! their own values (see [`spinner`]): the inner or outer side the thickness, the top or bottom the
@@ -137,7 +140,9 @@
 //! its mirror mode counterparts and the gizmo, and commits the move itself.
 
 mod bridge_tool;
+mod chip_image;
 mod draw;
+mod face_mesh;
 mod geometry;
 mod hinge;
 mod key_mode;
@@ -197,6 +202,7 @@ use crate::prelude::*;
 
 use bridge_tool::{Anchor, BridgeTool, Clicked};
 use draw::{Drawing, Palette, PixelSize};
+use face_mesh::FaceMeshes;
 use geometry::{Bounds, Frame, Ray, Vec3};
 use hinge::Hinge;
 use line_label::{LineLabels, Segment};
@@ -938,8 +944,10 @@ struct State {
     drag: Option<Drag>,
     /// Whether our lines are showing.
     drawn: bool,
-    /// Snap points' chips over the view (see [`snap_chip`]).
+    /// Snap points' chips over the view (see [`snap_chip`]), and faces' fills and arrows (see
+    /// [`face_mesh`]).
     snap_chips: SnapChips,
+    face_meshes: FaceMeshes,
     /// The bricks outlined in our colors (see [`Outlined`]), and whether the outline shows them
     /// this frame (else their boxes show as lines).
     highlights: Option<Highlights>,
@@ -1056,6 +1064,7 @@ impl State {
             drag: None,
             drawn: false,
             snap_chips: SnapChips::new(),
+            face_meshes: FaceMeshes::new(),
             highlights: None,
             outlined: false,
             on_models: false,
@@ -2755,12 +2764,26 @@ impl State {
         let palette = unsafe { palette(game) };
         // SAFETY: per the contract.
         unsafe { self.outline(game, editor, &palette, view.is_some()) };
-        let (lines, chips) = match view.and_then(|view| self.lines(view, show_line, palette)) {
-            Some(drawing) => drawing.into_parts(),
-            None => (Vec::new(), Vec::new()),
+        let shown = view
+            .and_then(|view| self.lines(view, show_line, palette))
+            .map(Drawing::into_shown)
+            .unwrap_or_default();
+        let draw::Shown {
+            lines,
+            chips,
+            fills,
+            arrows,
+        } = shown;
+        // SAFETY: per the contract.
+        unsafe {
+            self.face_meshes
+                .show(editor, palette.accent, &fills, &arrows)
         };
         // SAFETY: per the contract.
-        unsafe { self.snap_chips.show(&game.viewport, controller, &chips) };
+        unsafe {
+            self.snap_chips
+                .show(&game.viewport, editor, controller, &chips)
+        };
         if lines.is_empty() && !self.drawn {
             return;
         }
@@ -2970,6 +2993,20 @@ impl State {
                     sides: grip.part.sides.map(|side| -side),
                 };
                 drawing.part(frame, &placed.bounds, pivot, draw::FIXED_PART);
+            }
+            // A face that resizes: which way.
+            if let Some(grip) = hover.grip
+                && editor_modes::submode() == Submode::Resize
+                && let Some((from, direction)) = push_pull(
+                    frame,
+                    &placed.bounds,
+                    grip.part,
+                    placed.shown_model(self.on_models),
+                    hovered_piece(hover),
+                    |point| point,
+                )
+            {
+                drawing.arrow(from, direction);
             }
             match (hover.grabbable, hovered_piece(hover)) {
                 (true, piece) => draw_piece(&mut drawing, frame, placed, piece, draw::PART),
@@ -3637,6 +3674,24 @@ fn draw_resizing(drawing: &mut Drawing, resizing: &Resizing, box_pen: draw::Pen)
     let swung = resizing.turn.map(|turn| resizing.resize.swung_frame(turn));
     let frame = swung.as_ref().unwrap_or(&resizing.resize.frame);
     drawing.outline(frame, &resizing.bounds, box_pen);
+    // The box as grabbed, where it differs.
+    let resize = &resizing.resize;
+    if resizing.bounds != resize.bounds || swung.is_some() {
+        draw_ghost(drawing, &resize.frame, &resize.bounds);
+    }
+    if swung.is_none() {
+        let moved = |point| resize.moved(resizing.kept, point);
+        if let Some((from, direction)) = push_pull(
+            frame,
+            &resizing.bounds,
+            resize.grip.part,
+            resizing.model.as_ref(),
+            resizing.piece,
+            moved,
+        ) {
+            drawing.arrow(from, direction);
+        }
+    }
     match resizing.piece {
         Piece::Box(part) => drawing.part(frame, &resizing.bounds, part, draw::PART),
         Piece::Model(element) => {
@@ -3648,6 +3703,66 @@ fn draw_resizing(drawing: &mut Drawing, resizing: &Resizing, box_pen: draw::Pen)
         // Spinners change by their own values instead (`draw_spinner_editing`).
         Piece::Spinner(_) => {}
     }
+}
+
+/// A box as it was (`bounds` at `frame`): dashed and faint.
+fn draw_ghost(drawing: &mut Drawing, frame: &Frame, bounds: &Bounds) {
+    for along in 0..3 {
+        let (a, b) = ((along + 1) % 3, (along + 2) % 3);
+        for (side_a, side_b) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+            let mut sides = [0; 3];
+            sides[a] = side_a;
+            sides[b] = side_b;
+            sides[along] = -1;
+            let start = frame.point(bounds.point(sides));
+            sides[along] = 1;
+            let end = frame.point(bounds.point(sides));
+            drawing.dashed(start, end, draw::GHOST);
+        }
+    }
+}
+
+/// Where the push/pull arrow of a face starts (in the vehicle) and which way it points, for a
+/// brick at `frame` with the box `bounds` whose `part` resizes it: from the face's middle (the
+/// model's face if `piece` is one, its points moved by `moved`) along the face's axis, out of the
+/// box. `None` unless `part` is a face.
+fn push_pull(
+    frame: &Frame,
+    bounds: &Bounds,
+    part: parts::Part,
+    model: Option<&BrickModel>,
+    piece: Piece,
+    moved: impl Fn(Vec3) -> Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let mut axes = part.axes();
+    let (Some(axis), None) = (axes.next(), axes.next()) else {
+        return None;
+    };
+    let side = part.sides[axis];
+    let mut toward = [0.0; 3];
+    toward[axis] = f64::from(side);
+    let direction =
+        geometry::normalized(geometry::sub(frame.point(toward), frame.point([0.0; 3])))?;
+    let middle = match (piece, model) {
+        (Piece::Model(Element::Face(face)), Some(model)) => {
+            let points: Vec<Vec3> = model
+                .face_edges(face)
+                .map(|[start, _]| moved(start))
+                .collect();
+            geometry::scale(
+                points
+                    .iter()
+                    .fold([0.0; 3], |sum, &point| geometry::add(sum, point)),
+                1.0 / points.len().max(1) as f64,
+            )
+        }
+        _ => {
+            let mut sides = [0; 3];
+            sides[axis] = side;
+            bounds.point(sides)
+        }
+    };
+    Some((frame.point(middle), direction))
 }
 
 /// A spinner being changed: its outline as asked last, and what's dragged.
@@ -4235,6 +4350,7 @@ unsafe fn palette(game: &Game) -> Palette {
         (&mut palette.positive, styles.positive),
         (&mut palette.negative, styles.negative),
         (&mut palette.foreground, styles.foreground),
+        (&mut palette.panel, styles.default),
     ] {
         // SAFETY: per the contract.
         if let Some([red, green, blue, _]) = unsafe { colors.color(style) } {

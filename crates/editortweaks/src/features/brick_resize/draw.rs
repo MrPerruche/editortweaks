@@ -10,9 +10,11 @@
 
 use core::f64::consts::TAU;
 
+use super::chip_image::Picture;
 use super::geometry::{self, Bounds, Frame, Vec3, WidthRule};
 use super::model::{BrickModel, Element};
 use super::parts::Part;
+use crate::features::view_modes::physics::arrows::Arrow;
 use crate::game::line_batcher::Line;
 use crate::math;
 
@@ -39,6 +41,8 @@ pub struct Palette {
     pub positive: [f32; 3],
     pub negative: [f32; 3],
     pub foreground: [f32; 3],
+    /// `Default`: the panels' color (chips' bodies).
+    pub panel: [f32; 3],
 }
 
 impl Palette {
@@ -49,6 +53,7 @@ impl Palette {
         positive: [0.05, 0.52, 0.1],
         negative: [0.75, 0.06, 0.05],
         foreground: [0.847, 0.847, 0.847],
+        panel: [0.065, 0.068, 0.082],
     };
 
     pub fn ink(&self, ink: Ink) -> [f32; 3] {
@@ -72,6 +77,8 @@ pub struct Pen {
     pub on_top: bool,
     pub halo: bool,
     pub dotted_behind: bool,
+    /// Whether a face it draws is filled too, see-through (see [`Drawing::fill`]).
+    pub fills: bool,
 }
 
 impl Pen {
@@ -82,6 +89,7 @@ impl Pen {
             on_top: true,
             halo: true,
             dotted_behind: false,
+            fills: false,
         }
     }
 
@@ -108,6 +116,14 @@ impl Pen {
             ..self
         }
     }
+
+    /// Its faces filled, see-through.
+    const fn filling(self) -> Self {
+        Self {
+            fills: true,
+            ..self
+        }
+    }
 }
 
 /// The box of a brick that can be resized, under the mouse or being resized, where the editor's
@@ -118,7 +134,9 @@ pub const FAINT_BOX: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 0.0).in_world(
 /// The box of a brick that can't be resized (no `BrickSize`).
 pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world();
 /// The part being pointed at or dragged.
-pub const PART: Pen = Pen::new(Ink::Accent, 3.0).dotted_behind();
+pub const PART: Pen = Pen::new(Ink::Accent, 2.5).dotted_behind().filling();
+/// The box a resized brick had when grabbed (dashed).
+pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0).without_halo();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
 pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 2.0).dotted_behind();
@@ -209,6 +227,31 @@ pub enum Mark {
     Plus,
 }
 
+/// The normal (length 1) of the face going round `corners`, on the side away from `inside`.
+pub fn face_normal(corners: &[Vec3], inside: Vec3) -> Option<Vec3> {
+    let middle = geometry::scale(
+        corners
+            .iter()
+            .fold([0.0; 3], |sum, &corner| geometry::add(sum, corner)),
+        1.0 / corners.len().max(1) as f64,
+    );
+    // Newell's method: steady for any polygon going round.
+    let mut normal = [0.0; 3];
+    for (index, &a) in corners.iter().enumerate() {
+        let b = corners[(index + 1) % corners.len()];
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let normal = geometry::normalized(normal)?;
+    let outward = geometry::dot(normal, geometry::sub(middle, inside)) >= 0.0;
+    Some(if outward {
+        normal
+    } else {
+        geometry::scale(normal, -1.0)
+    })
+}
+
 /// `color` (linear) in sRGB, as the editor's outline takes it (it's drawn after tone mapping).
 pub fn to_srgb(color: [f32; 3]) -> [f32; 3] {
     color.map(|linear| {
@@ -250,26 +293,46 @@ pub fn popped(pixels: f32, seconds: f64) -> f32 {
     pixels * (1.0 + POP_GROWTH * left * left)
 }
 
-/// A snap point's mark over the 3D view, drawn by the game's UI (`snap_chip`): a box of the
-/// game's buttons in the color of what it snaps to, its kind's shape inside.
+/// A picture over the 3D view at a point, drawn by the game's UI (`snap_chip`): a snap point's
+/// chip, or a corner's handle (see [`Picture`]).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Chip {
     /// Where the point is in the world.
     pub at: [f32; 3],
-    /// Its kind's shape; `None` for a point on a face.
-    pub mark: Option<Mark>,
-    /// The box's color (linear red, green, blue).
-    pub fill: [f32; 3],
-    /// How much bigger than its size it shows (see [`popped`]): 1 once it settled.
-    pub scale: f32,
+    pub picture: Picture,
+    /// How wide it shows (the canvas's units; bigger while it pops up, see [`popped`]).
+    pub size: f32,
 }
 
-/// What to show this frame: lines in the world, and snap points' chips over the view.
+/// How wide a snap point's chip and a corner's handle show (the canvas's units).
+pub const CHIP_UNITS: f32 = 36.0;
+pub const HANDLE_UNITS: f32 = 15.0;
+
+/// What shows this frame, as [`Drawing`] made it: lines, chips over the view, and see-through face
+/// fills (polygons) and push/pull arrows as meshes (`face_mesh`), in the world.
+#[derive(Default)]
+pub struct Shown {
+    pub lines: Vec<Line>,
+    pub chips: Vec<Chip>,
+    pub fills: Vec<Vec<Vec3>>,
+    pub arrows: Vec<Arrow>,
+}
+
+/// How far out of its face a fill is (pixels), so the face doesn't hide it.
+const FILL_OUT_PIXELS: f32 = 1.0;
+/// A push/pull arrow: how far off its face it starts, how long and how thick it is (pixels).
+const ARROW_GAP_PIXELS: f32 = 6.0;
+const ARROW_PIXELS: f32 = 56.0;
+const ARROW_THICKNESS_PIXELS: f32 = 11.0;
+
+/// What to show this frame: lines in the world, chips over the view, fills and arrows.
 pub struct Drawing {
     lines: Vec<Line>,
     /// Drawn first, under all the lines.
     halos: Vec<Line>,
     chips: Vec<Chip>,
+    fills: Vec<Vec<Vec3>>,
+    arrows: Vec<Arrow>,
     pixels: PixelSize,
     /// Where the vehicle is in the world.
     vehicle: Frame,
@@ -284,6 +347,8 @@ impl Drawing {
             lines: Vec::new(),
             halos: Vec::new(),
             chips: Vec::new(),
+            fills: Vec::new(),
+            arrows: Vec::new(),
             pixels,
             vehicle,
             palette,
@@ -291,11 +356,50 @@ impl Drawing {
         }
     }
 
-    /// The lines drawn, halos first, and the chips.
-    pub fn into_parts(self) -> (Vec<Line>, Vec<Chip>) {
+    /// What was drawn, the halos first among the lines.
+    pub fn into_shown(self) -> Shown {
         let mut lines = self.halos;
         lines.extend(self.lines);
-        (lines, self.chips)
+        Shown {
+            lines,
+            chips: self.chips,
+            fills: self.fills,
+            arrows: self.arrows,
+        }
+    }
+
+    /// A see-through fill of the face going round `corners` (in the vehicle), `outward` its side
+    /// out of the brick: just out of it, so the face doesn't hide it.
+    pub fn fill(&mut self, corners: &[Vec3], outward: Vec3) {
+        if corners.len() < 3 {
+            return;
+        }
+        let middle = geometry::scale(
+            corners
+                .iter()
+                .fold([0.0; 3], |sum, &corner| geometry::add(sum, corner)),
+            1.0 / corners.len() as f64,
+        );
+        let out = geometry::scale(outward, self.pixels.of(FILL_OUT_PIXELS, middle));
+        let polygon = corners
+            .iter()
+            .map(|&corner| self.vehicle.point(geometry::add(corner, out)))
+            .collect();
+        self.fills.push(polygon);
+    }
+
+    /// A push/pull arrow from `from` (a face's middle, in the vehicle) along `direction` (out of
+    /// the face, length 1).
+    pub fn arrow(&mut self, from: Vec3, direction: Vec3) {
+        let pixel = self.pixels.at(from);
+        let along = |pixels: f32| {
+            geometry::add(from, geometry::scale(direction, f64::from(pixels) * pixel))
+        };
+        self.arrows.push(Arrow {
+            tail: self.vehicle.point(along(ARROW_GAP_PIXELS)),
+            tip: self.vehicle.point(along(ARROW_GAP_PIXELS + ARROW_PIXELS)),
+            thickness: f64::from(ARROW_THICKNESS_PIXELS) * pixel,
+        });
     }
 
     /// A line from `start` to `end`. With a pen [dotted behind](Pen::dotted_behind) bricks, twice:
@@ -433,6 +537,7 @@ impl Drawing {
     pub fn part(&mut self, frame: &Frame, bounds: &Bounds, part: Part, pen: Pen) {
         let corners = part.corners(bounds);
         match corners.len() {
+            1 if self.chips_show => self.handle(frame.point(corners[0]), pen),
             1 => {
                 let corner = corners[0];
                 let mark = self.pixels.of(CORNER_MARK_PIXELS, frame.point(corner));
@@ -454,6 +559,17 @@ impl Drawing {
                     let next = (index + 1) % count;
                     self.segment(frame.point(corners[index]), frame.point(corners[next]), pen);
                 }
+                if pen.fills {
+                    let outward = geometry::sub(
+                        frame.point(part.sides.map(f64::from)),
+                        frame.point([0.0; 3]),
+                    );
+                    if let Some(outward) = geometry::normalized(outward) {
+                        let shown: Vec<Vec3> =
+                            corners.iter().map(|&corner| frame.point(corner)).collect();
+                        self.fill(&shown, outward);
+                    }
+                }
             }
         }
     }
@@ -470,13 +586,27 @@ impl Drawing {
     ) {
         match element {
             Element::Face(face) => {
-                for [start, end] in model.face_edges(face) {
+                let edges: Vec<[Vec3; 2]> = model.face_edges(face).collect();
+                for &[start, end] in &edges {
                     self.segment(frame.point(place(start)), frame.point(place(end)), pen);
+                }
+                if pen.fills {
+                    let corners: Vec<Vec3> = edges
+                        .iter()
+                        .map(|&[start, _]| frame.point(place(start)))
+                        .collect();
+                    // Out of the brick: away from its middle.
+                    if let Some(outward) = face_normal(&corners, frame.point([0.0; 3])) {
+                        self.fill(&corners, outward);
+                    }
                 }
             }
             Element::Edge(edge) => {
                 let [start, end] = model.edge(edge);
                 self.segment(frame.point(place(start)), frame.point(place(end)), pen);
+            }
+            Element::Vertex(vertex) if self.chips_show => {
+                self.handle(frame.point(place(model.point(vertex))), pen)
             }
             Element::Vertex(vertex) => {
                 let corner = place(model.point(vertex));
@@ -591,9 +721,12 @@ impl Drawing {
         if self.chips_show {
             self.chips.push(Chip {
                 at: math::narrow(self.vehicle.point(point)),
-                mark,
-                fill: self.palette.ink(pen.color),
-                scale: popped(1.0, seconds),
+                picture: Picture::Snap {
+                    mark,
+                    ring: to_srgb(self.palette.ink(pen.color)),
+                    body: to_srgb(self.palette.panel),
+                },
+                size: popped(CHIP_UNITS, seconds),
             });
             return;
         }
@@ -603,6 +736,17 @@ impl Drawing {
             (None, Some(normal)) => self.flat_mark(point, normal, size, pen),
             (None, None) => self.mark(Mark::Square, point, size, pen),
         }
+    }
+
+    /// A corner's handle at `point` (in the vehicle), over the view, in `pen`'s color.
+    fn handle(&mut self, point: Vec3, pen: Pen) {
+        self.chips.push(Chip {
+            at: math::narrow(self.vehicle.point(point)),
+            picture: Picture::Handle {
+                fill: to_srgb(self.palette.ink(pen.color)),
+            },
+            size: HANDLE_UNITS,
+        });
     }
 
     /// The size of a pixel at `point`, in centimeters.

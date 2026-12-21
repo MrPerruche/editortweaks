@@ -101,7 +101,7 @@ impl Frame {
 }
 
 /// A box along a frame's axes: its smallest and largest corner.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Bounds {
     pub min: Vec3,
     pub max: Vec3,

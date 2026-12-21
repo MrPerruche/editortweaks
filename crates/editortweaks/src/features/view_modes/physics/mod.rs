@@ -21,7 +21,7 @@
 
 mod aero;
 mod airflow;
-mod arrows;
+pub(crate) mod arrows;
 mod centers;
 mod forces;
 mod lift_drag;
