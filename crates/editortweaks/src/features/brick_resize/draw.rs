@@ -158,18 +158,18 @@ pub const FAINT_BOX: Pen = Pen::new(Ink::Foreground, 0.0).in_world().faded(0.35)
 /// The box of a brick that can't be resized (no `BrickSize`).
 pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world();
 /// The part being pointed at or dragged.
-pub const PART: Pen = Pen::new(Ink::Accent, 2.5).dotted_behind().filling();
+pub const PART: Pen = Pen::new(Ink::Accent, 6.0).dotted_behind().filling();
 /// The box a resized brick had when grabbed (dashed).
 pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0);
 /// The brick a Bridge click would make (its faces filled, see-through).
 pub const BRIDGE: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind().filling();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
-pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 2.0).dotted_behind();
+pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 5.0).dotted_behind();
 /// The box and part snapped to, and the point (where it can't show as a chip, see
 /// [`Drawing::snap_mark`]).
 pub const TARGET_BOX: Pen = Pen::new(Ink::Positive, 1.0);
-pub const TARGET: Pen = Pen::new(Ink::Positive, 3.0).dotted_behind();
+pub const TARGET: Pen = Pen::new(Ink::Positive, 5.0).dotted_behind();
 pub const SNAP_POINT: Pen = Pen::new(Ink::Positive, 3.0);
 /// The stretch of an edge a snap point is halfway along, between two crossings.
 pub const SPAN: Pen = Pen::new(Ink::Accent, 1.5);
@@ -375,7 +375,7 @@ pub struct Chip {
 
 /// How wide a snap point's chip and a corner's handle show (the canvas's units).
 pub const CHIP_UNITS: f32 = 36.0;
-pub const HANDLE_UNITS: f32 = 15.0;
+pub const HANDLE_UNITS: f32 = 22.0;
 
 /// What shows this frame, as [`Drawing`] made it: lines, chips over the view, and see-through face
 /// fills (polygons) and push/pull arrows as meshes (`face_mesh`), in the world.

@@ -26,7 +26,7 @@ const MOST_STEPS: usize = 48;
 /// How many halvings find where a line goes behind a brick.
 const HALVINGS: u32 = 6;
 /// A faint stretch's width (the canvas's units, at most) and how much of its color shows.
-const FAINT_UNITS: f32 = 2.5;
+const FAINT_UNITS: f32 = 4.0;
 const FAINT_OPACITY: f32 = 0.4;
 
 /// A brick that may hide lines: its box, its model if it shows by it, and a ball round it.
