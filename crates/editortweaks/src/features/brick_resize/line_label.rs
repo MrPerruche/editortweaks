@@ -11,9 +11,11 @@
 //! editor's widget, where its line shows on the screen (`ProjectWorldLocationToScreen`): so it
 //! draws over the bricks like the line, and stays readable and steady while the camera turns. It's
 //! in a box like the game's panels, in the game's font and a color of the player's UI style
-//! ([`Tint::color_style`]): a face's size in its `Highlight` (with how much it changed while
-//! dragged, [`Segment::from`]), a line's in its text color, why something can't be done in its
-//! `Negative`. Without those boxes, it's colored text with a dark outline.
+//! ([`Tint::color_style`]): a face's size in its `Highlight`, while it's dragged the size it had in
+//! its text color, beside the face as it was ([`Segment::old_size`]), a line's length in its text
+//! color, why something can't be done in its `Negative`. Without those boxes, it's colored text
+//! with a dark outline. A length that would cover one shown before it moves away until it doesn't
+//! ([`separated`]).
 //! A line's stands [`GAP`] off its middle, on its upper side (its right if the line is upright),
 //! so it doesn't cover it ([`Spot::Beside`]). A face's stands [`GAP`] past the face's middle, on
 //! the side it's dragged to, so it follows the face and only turns round it as the camera does
@@ -71,6 +73,11 @@ const REFUSAL_STYLE: Style = Style {
     color: [1.0, 0.45, 0.4, 1.0],
     ..LINE_STYLE
 };
+/// How a face's old size looks: white letters, a dark outline.
+const OLD_STYLE: Style = Style {
+    color: [1.0, 1.0, 1.0, 1.0],
+    ..LINE_STYLE
+};
 /// The room round a length in its box (left, top, right, bottom; the canvas's units).
 const BOX_PADDING: [f32; 4] = [7.0, 2.0, 7.0, 2.0];
 /// How far a length stands off its anchor (the canvas's units).
@@ -78,7 +85,7 @@ const GAP: f32 = 8.0;
 /// At most how many decimals a length has (trailing zeros are left out: 1.5 m stays "1.5 m").
 const DECIMALS: i32 = 3;
 /// The shortest length written (cm).
-const SHORTEST: f64 = 1e-3;
+pub const SHORTEST: f64 = 1e-3;
 /// How often the editor's canvas is looked for while it can't be found.
 const PANEL_RETRY: Duration = Duration::from_secs(1);
 /// How long a text box opened may take to get the keyboard before typing gives up.
@@ -146,10 +153,12 @@ pub enum Tint {
     Face,
     /// Why something can't be done.
     Refusal,
+    /// A face's size before the drag.
+    OldSize,
 }
 
 /// How many [`Tint`]s there are.
-const TINTS: usize = 3;
+const TINTS: usize = 4;
 
 impl Tint {
     fn index(self) -> usize {
@@ -157,6 +166,7 @@ impl Tint {
             Tint::Line => 0,
             Tint::Face => 1,
             Tint::Refusal => 2,
+            Tint::OldSize => 3,
         }
     }
 
@@ -166,6 +176,7 @@ impl Tint {
             Tint::Line => &LINE_STYLE,
             Tint::Face => &FACE_STYLE,
             Tint::Refusal => &REFUSAL_STYLE,
+            Tint::OldSize => &OLD_STYLE,
         }
     }
 
@@ -175,6 +186,7 @@ impl Tint {
             Tint::Line => styles.foreground,
             Tint::Face => styles.highlight,
             Tint::Refusal => styles.negative,
+            Tint::OldSize => styles.foreground,
         }
     }
 }
@@ -187,6 +199,8 @@ pub enum Spot {
     /// Past the second end, away from the first (see [`past`]): a face's size, the second end on
     /// the face.
     Past,
+    /// Beside the second end, across the line (see [`beside`]): a face's old size.
+    Across,
 }
 
 /// A stretch whose length shows, from one end to the other (in the vehicle).
@@ -198,8 +212,6 @@ pub struct Segment {
     pub spot: Spot,
     /// While its length is typed: what the text box opens with (see [`edit_text`]).
     pub edit: Option<String>,
-    /// The length it had before a drag (cm): how much it changed shows too.
-    pub from: Option<f64>,
 }
 
 impl Segment {
@@ -211,7 +223,6 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Beside,
             edit: None,
-            from: None,
         }
     }
 
@@ -224,7 +235,6 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Past,
             edit,
-            from: None,
         }
     }
 
@@ -236,7 +246,18 @@ impl Segment {
             tint: Tint::Face,
             spot: Spot::Past,
             edit,
-            from: None,
+        }
+    }
+
+    /// A face's size before a drag, from the opposite side's middle to the face's as they were:
+    /// beside the face as it was.
+    pub fn old_size(ends: [Vec3; 2]) -> Self {
+        Self {
+            ends,
+            text: None,
+            tint: Tint::OldSize,
+            spot: Spot::Across,
+            edit: None,
         }
     }
 
@@ -248,7 +269,6 @@ impl Segment {
             tint: Tint::Refusal,
             spot: Spot::Beside,
             edit: None,
-            from: None,
         }
     }
 }
@@ -450,6 +470,8 @@ impl LineLabels {
             }
             // For each tint, one label per length shown (in order), each made when first needed.
             let mut used = [0; TINTS];
+            // Where the lengths shown so far are.
+            let mut taken: Vec<Rect> = Vec::new();
             let mut edit_asked: Option<EditAsked> = None;
             for &(segment, length) in &wanted {
                 let place = spot(viewport, controller, vehicle, &space, segment);
@@ -472,9 +494,16 @@ impl LineLabels {
                 used[tint] += 1;
                 let text = match &segment.text {
                     Some(text) => text.clone(),
-                    None => length_text(kit, length, segment.from),
+                    None => kit.numbers.text(length as f32, kit.unit, DECIMALS, true),
                 };
                 kit.texts.write(label, &text);
+                // Its size as last laid out, else about.
+                let size = label
+                    .widget()
+                    .and_then(|widget| kit.canvas.local_size(widget))
+                    .unwrap_or_else(|| guessed_size(&text));
+                let position = separated(position, alignment, size, &taken);
+                taken.push(rect(position, alignment, size));
                 kit.texts.show(&kit.canvas, label, position, alignment);
             }
             for (labels, used) in self.labels.iter_mut().zip(used) {
@@ -714,22 +743,52 @@ impl LineLabels {
     }
 }
 
-/// The text of the length `length` (cm), with how much it changed if it was `from` before:
-/// "3.5 m (+1.5 m)".
-///
-/// # Safety
-/// Game thread only.
-unsafe fn length_text(kit: &Kit, length: f64, from: Option<f64>) -> String {
-    // SAFETY: per the contract.
-    let text = |length: f64| unsafe { kit.numbers.text(length as f32, kit.unit, DECIMALS, true) };
-    let now = text(length);
-    match from {
-        Some(from) if (length - from).abs() >= SHORTEST => {
-            let sign = if length > from { '+' } else { '-' };
-            format!("{now} ({sign}{})", text((length - from).abs()))
-        }
-        _ => now,
+/// A rectangle on the canvas: its smallest and largest corner (the canvas's units).
+type Rect = [[f32; 2]; 2];
+
+/// How far apart lengths stay (the canvas's units).
+const LABEL_GAP: f32 = 4.0;
+/// About how wide a letter and how tall a line of a length are, before it was laid out.
+const LETTER_WIDTH: f32 = 11.0;
+const LINE_HEIGHT: f32 = 30.0;
+
+fn guessed_size(text: &str) -> [f32; 2] {
+    [
+        text.chars().count() as f32 * LETTER_WIDTH + BOX_PADDING[0] + BOX_PADDING[2],
+        LINE_HEIGHT,
+    ]
+}
+
+/// The rectangle of a length of `size` with its point `alignment` at `position`.
+fn rect(position: [f32; 2], alignment: [f32; 2], size: [f32; 2]) -> Rect {
+    let min = [0, 1].map(|axis| position[axis] - alignment[axis] * size[axis]);
+    [min, [min[0] + size[0], min[1] + size[1]]]
+}
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    (0..2).all(|axis| a[0][axis] < b[1][axis] + LABEL_GAP && b[0][axis] < a[1][axis] + LABEL_GAP)
+}
+
+/// Where a length of `size` with its point `alignment` at `position` goes so it doesn't cover
+/// `taken`: moved away from its anchor (the way its alignment faces: off the side or corner
+/// facing it) until it's clear of them.
+fn separated(position: [f32; 2], alignment: [f32; 2], size: [f32; 2], taken: &[Rect]) -> [f32; 2] {
+    let mut away = alignment.map(|share| 1.0 - 2.0 * share);
+    if away == [0.0, 0.0] {
+        away = UP;
     }
+    let length = away[0].hypot(away[1]);
+    let away = away.map(|component| component / length);
+    let mut position = position;
+    // A step a few units long, as many as it takes (a bounded number).
+    for _ in 0..64 {
+        let here = rect(position, alignment, size);
+        if !taken.iter().any(|other| overlap(&here, other)) {
+            break;
+        }
+        position = [0, 1].map(|axis| position[axis] + away[axis] * 4.0);
+    }
+    position
 }
 
 /// Where the length of `segment` (in the vehicle, at `vehicle` in the world) goes on the screen of
@@ -756,6 +815,11 @@ unsafe fn spot(
             let middle = on_screen(geometry::lerp(ends, 0.5))?;
             let shown_ends = on_screen(ends[0]).zip(on_screen(ends[1]));
             Some(beside(middle, shown_ends))
+        }
+        Spot::Across => {
+            let end = on_screen(ends[1])?;
+            let shown_ends = on_screen(ends[0]).map(|start| (start, end));
+            Some(beside(end, shown_ends))
         }
         Spot::Past => {
             let end = on_screen(ends[1])?;
@@ -826,6 +890,25 @@ mod tests {
         let (position, alignment) = past([50.0, 50.0], [50.3, 50.0]);
         assert!(near(position, [50.0, 50.0 - GAP]));
         assert!(near(alignment, [0.5, 1.0]));
+    }
+
+    #[test]
+    fn a_length_moves_off_one_it_would_cover() {
+        let first = rect([100.0, 50.0], [0.0, 0.5], [60.0, 30.0]);
+        // Above the same spot, its bottom middle there: it goes up until it's clear.
+        let position = separated([110.0, 52.0], [0.5, 1.0], [60.0, 30.0], &[first]);
+        let moved = rect(position, [0.5, 1.0], [60.0, 30.0]);
+        assert!(!overlap(&moved, &first));
+        assert!((position[0] - 110.0).abs() < 1e-4 && position[1] < 52.0);
+    }
+
+    #[test]
+    fn a_length_clear_of_others_stays() {
+        let first = rect([0.0, 0.0], [0.0, 0.0], [20.0, 20.0]);
+        assert_eq!(
+            separated([200.0, 200.0], [0.5, 1.0], [60.0, 30.0], &[first]),
+            [200.0, 200.0]
+        );
     }
 
     #[test]

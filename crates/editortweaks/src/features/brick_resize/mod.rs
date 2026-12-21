@@ -120,8 +120,10 @@
 //! the game stores: snapping a face to one at 110 cm gives 110 cm, not 110.000545.
 //!
 //! How: the editor's tick (`ABrickEditor::Tick`, hooked) finds what the mouse points at among the
-//! bricks' boxes or models ([`scene`]) and draws lines through the engine's line batcher
-//! (`game::line_batcher`). The editor's left click (`Action_Select`, taken through
+//! bricks' boxes or models ([`scene`]) and draws lines over the view with the game's UI
+//! ([`screen_lines`], where bricks hide them: [`hidden`]; else through the engine's line batcher,
+//! `game::line_batcher`). Nothing is pointed at while the camera moves (the mouse stays where it
+//! was meanwhile, see [`State::camera_moves`]). The editor's left click (`Action_Select`, taken through
 //! [`super::editor_buttons`]) starts and ends a resize instead of selecting while fast editing
 //! over a scalable brick (or a press of the Move submode); the right button's (`Action_MoveCamera`) counts right clicks instead
 //! of moving the camera meanwhile, and is the line key's (when bound to it) while a line point can
@@ -144,6 +146,7 @@ mod chip_image;
 mod draw;
 mod face_mesh;
 mod geometry;
+mod hidden;
 mod hinge;
 mod key_mode;
 mod line_label;
@@ -151,9 +154,11 @@ mod line_tool;
 mod model;
 mod motion;
 mod move_press;
+mod overlay;
 mod parts;
 mod resize;
 mod scene;
+mod screen_lines;
 mod snap;
 mod snap_chip;
 mod spinner;
@@ -212,6 +217,7 @@ use motion::{Aim, Grab, Motion, Orientation};
 use move_press::{MovePress, Phase};
 use resize::{Grip, Resize, Turn};
 use scene::{Piece, Placed, Scene, View};
+use screen_lines::ScreenLines;
 use snap::Snapper;
 use snap_chip::SnapChips;
 use spinner::{SpinnerBrick, SpinnerModels};
@@ -270,6 +276,8 @@ static LOG_FACE_CHANGED: Once = Once::new();
 const LINE_REFUSAL: &str = "Put one point on the moved bricks";
 const FACE_REFUSAL: &str = "Sizes are typed on faces";
 const REFUSAL_SHOWS: Duration = Duration::from_secs(3);
+/// How long after the camera last moved nothing is pointed at (see [`State::camera_moves`]).
+const CAMERA_SETTLES: Duration = Duration::from_millis(120);
 /// How long a face dragged (or given a typed size) stays ready for its size to be typed.
 const FACE_LASTS: Duration = Duration::from_secs(10);
 /// How long a turn about the line (or one given a typed angle) stays ready for its angle to be
@@ -948,6 +956,8 @@ struct State {
     /// [`face_mesh`]).
     snap_chips: SnapChips,
     face_meshes: FaceMeshes,
+    /// Lines over the view (see [`screen_lines`]).
+    screen_lines: ScreenLines,
     /// The bricks outlined in our colors (see [`Outlined`]), and whether the outline shows them
     /// this frame (else their boxes show as lines).
     highlights: Option<Highlights>,
@@ -976,6 +986,12 @@ struct State {
     typing_turn: bool,
     /// Whether the editor is in a move with the mouse free, where the line shows.
     line_shows: bool,
+    /// Whether the right button turns the camera (the game kept its press), and the camera's view
+    /// last frame (a ray through the screen's middle) and when it last changed: nothing is pointed
+    /// at while the camera moves (by any key), as the mouse stays where it was meanwhile.
+    camera_turning: bool,
+    camera_view: Option<[[f32; 3]; 2]>,
+    camera_moved: Option<Instant>,
     /// The moved brick hovered when the line key went down with a line placed: a drag of the key
     /// from there slides the bricks along the line.
     slide_from: Option<Hover>,
@@ -1065,6 +1081,7 @@ impl State {
             drawn: false,
             snap_chips: SnapChips::new(),
             face_meshes: FaceMeshes::new(),
+            screen_lines: ScreenLines::new(),
             highlights: None,
             outlined: false,
             on_models: false,
@@ -1079,6 +1096,9 @@ impl State {
             turn: None,
             typing_turn: false,
             line_shows: false,
+            camera_turning: false,
+            camera_view: None,
+            camera_moved: None,
             slide_from: None,
             pivot_taken: false,
             cross_section_keys: spinner_shape::Keys::new(),
@@ -1181,6 +1201,12 @@ impl State {
                     .or_else(|| self.face.as_ref().map(|face| face.vehicle))
                     .or_else(|| self.turn.as_ref().map(|turn| turn.vehicle)),
             };
+            if self.camera_turning && !keyboard::is_mouse_button_down() {
+                // Its release went elsewhere.
+                self.camera_turning = false;
+            }
+            // The controller is live if not null.
+            let camera_moves = !controller.is_null() && self.camera_moves(game, controller);
             let cursor = (!controller.is_null())
                 .then(|| game.viewport.mouse(controller))
                 .flatten();
@@ -1204,7 +1230,9 @@ impl State {
                 } else if let Some(view) = &view {
                     self.follow(game, editor, view);
                 }
-            } else if let Some(view) = &view {
+            } else if let Some(view) = &view
+                && !camera_moves
+            {
                 self.point(game, editor, view);
                 self.follow_move_press(game, cursor);
                 self.switch_way();
@@ -1213,7 +1241,7 @@ impl State {
                     self.select_key();
                 }
             } else {
-                // The mouse is off the view.
+                // The mouse is off the view, or turns the camera.
                 self.hover = None;
                 self.curve_hover = None;
             }
@@ -1735,13 +1763,18 @@ impl State {
             Some(Drag {
                 action: Action::Resize(resizing),
                 ..
-            }) => size_line(resizing).map(|ends| (ends, grabbed_size(resizing))),
+            }) => size_line(resizing).map(|ends| (ends, grabbed_line(resizing))),
             _ => None,
         };
-        if let Some((ends, from)) = dragged {
-            let mut face = Segment::face(ends, None);
-            face.from = from;
-            measured.push(face);
+        if let Some((ends, grabbed)) = dragged {
+            measured.push(Segment::face(ends, None));
+            // The size it had, where it changed.
+            let length = |[start, end]: [Vec3; 2]| geometry::length(geometry::sub(end, start));
+            if let Some(grabbed) = grabbed
+                && (length(grabbed) - length(ends)).abs() >= line_label::SHORTEST
+            {
+                measured.push(Segment::old_size(grabbed));
+            }
         } else if let Some(ends) = self
             .face
             .as_ref()
@@ -2421,7 +2454,38 @@ impl State {
             && self.line_shows
             && slides
             && keybinds::LINE_POINT.is_held();
-        self.line_tool.right_button(pressed, line_key)
+        let taken = self.line_tool.right_button(pressed, line_key);
+        self.camera_turning = pressed && !taken;
+        taken
+    }
+
+    /// Whether the camera moves, or is about to (see [`State::camera_turning`]): its view changed
+    /// in the last [`CAMERA_SETTLES`], or the right button turns it.
+    ///
+    /// # Safety
+    /// `controller` must be a live player controller. Game thread only.
+    unsafe fn camera_moves(&mut self, game: &Game, controller: *mut UObjectBase) -> bool {
+        // SAFETY: per the contract.
+        let view = unsafe {
+            game.viewport.size(controller).and_then(|[width, height]| {
+                let middle = [width as f32 * 0.5, height as f32 * 0.5];
+                game.viewport.ray(controller, middle)
+            })
+        };
+        if let Some(ray) = view {
+            let view = [ray.origin, ray.direction];
+            if self
+                .camera_view
+                .replace(view)
+                .is_some_and(|last| last != view)
+            {
+                self.camera_moved = Some(Instant::now());
+            }
+        }
+        let lately = self
+            .camera_moved
+            .is_some_and(|moved| moved.elapsed() < CAMERA_SETTLES);
+        self.camera_turning || lately
     }
 
     /// Takes the camera pivot's press by the middle button (not Space) while fast editing
@@ -2770,10 +2834,27 @@ impl State {
             .unwrap_or_default();
         let draw::Shown {
             lines,
+            strokes,
             chips,
             fills,
             arrows,
         } = shown;
+        // Lines over the view: where bricks hide them.
+        let strokes = match (view, &self.scene) {
+            (Some(view), Some(scene)) if !strokes.is_empty() => hidden::resolve(
+                &strokes,
+                scene,
+                self.on_models,
+                &view.pixels,
+                &scene.vehicle,
+            ),
+            _ => Vec::new(),
+        };
+        // SAFETY: per the contract.
+        unsafe {
+            self.screen_lines
+                .show(&game.viewport, editor, controller, &strokes)
+        };
         // SAFETY: per the contract.
         unsafe {
             self.face_meshes
@@ -2886,7 +2967,7 @@ impl State {
             (None, Some(vehicle)) => vehicle,
             (None, None) => return None,
         };
-        let mut drawing = Drawing::new(view.pixels, vehicle, palette, snap_chip::available());
+        let mut drawing = Drawing::new(view.pixels, vehicle, palette, overlay::available());
         // The box beside the editor's outline, else alone.
         let box_pen = if self.outlined {
             draw::FAINT_BOX
@@ -3152,17 +3233,17 @@ unsafe fn left(game: &Game, object: *mut UObjectBase) -> Option<Left> {
     }
 }
 
-/// The size of the face `resizing` drags as grabbed, from the opposite side to it (cm). `None` if
-/// it's not a face (see [`Resize::axis`]).
-fn grabbed_size(resizing: &Resizing) -> Option<f64> {
+/// The line showing the size of the face `resizing` drags as it was grabbed (in the vehicle), as
+/// [`size_line`] shows it now. `None` if it's not a face (see [`Resize::axis`]).
+fn grabbed_line(resizing: &Resizing) -> Option<[Vec3; 2]> {
     let resize = &resizing.resize;
     let axis = resize.axis()?;
-    let [start, end] = [-1, 1].map(|side| {
+    let side = resize.grip.part.sides[axis];
+    Some([-side, side].map(|side| {
         let mut sides = [0; 3];
         sides[axis] = side;
-        resize.bounds.point(sides)
-    });
-    Some(geometry::length(geometry::sub(end, start)))
+        resize.frame.point(resize.bounds.point(sides))
+    }))
 }
 
 /// The line showing a resized face's size (in the vehicle): through the box's middle, from the
@@ -3873,6 +3954,13 @@ unsafe fn view(
     let camera = geometry::closest_on_line(&aside, ray.origin, ray.direction)
         .filter(|&along| (-MOST_NEAR_CM..=0.0).contains(&along))
         .map_or(ray.origin, |along| geometry::along(&ray, along));
+    // Into the screen: across its right and down, the way the mouse's ray goes.
+    let across = geometry::normalized(geometry::cross(step_down, step_right))?;
+    let forward = if geometry::dot(across, ray.direction) < 0.0 {
+        geometry::scale(across, -1.0)
+    } else {
+        across
+    };
     Some(View {
         mouse,
         ray,
@@ -3881,6 +3969,7 @@ unsafe fn view(
             per_distance: geometry::length(step_right),
             right: geometry::normalized(step_right)?,
             down: geometry::normalized(step_down)?,
+            forward,
         },
     })
 }

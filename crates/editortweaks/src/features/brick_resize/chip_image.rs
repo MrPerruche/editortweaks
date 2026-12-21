@@ -5,7 +5,8 @@
 //! - a snap point's chip: a rounded box, a thin black rim (so it stands out on light bricks), a
 //!   ring in the color of what it snaps to, the body in the UI style's panel color, and the
 //!   snap's kind as a white shape inside ([`Mark`]; a dot for a point on a face);
-//! - a handle on a corner: a small rounded box in the accent color, with a black rim.
+//! - a handle on a corner: a small rounded box in the accent color, with a black rim;
+//! - a stretch of line ([`LinePicture`]), white (tinted by its border) with a soft shadow.
 //!
 //! Colors are sRGB here (the texture is read as sRGB).
 
@@ -24,6 +25,76 @@ pub enum Picture {
     Handle {
         fill: [f32; 3],
     },
+}
+
+/// A stretch of line over the view (see `screen_lines`), along the picture: a white core (the
+/// border's color tints it) with smooth edges, a soft dark shadow round it if it has a rim, and a
+/// clear pixel at the top and bottom (the border's own edges, which aren't smoothed when it's
+/// turned, show nothing). Sizes in the picture's pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LinePicture {
+    /// The core's width.
+    pub core: u32,
+    /// The shadow's width on each side (0: none).
+    pub rim: u32,
+    /// Dashes and the gaps between them, [`LINE_PERIODS`] of each along the picture; `None`:
+    /// solid, the same all along.
+    pub dash: Option<[u32; 2]>,
+}
+
+/// How many dashes a dashed line's picture has.
+pub const LINE_PERIODS: u32 = 4;
+/// How dark a line's shadow is next to its core (its opacity), fading out over its width.
+const LINE_RIM_OPACITY: f32 = 0.45;
+/// How long a solid line's picture is (it's the same all along).
+const SOLID_LENGTH: u32 = 4;
+
+impl LinePicture {
+    /// The picture's size: along the line, across it.
+    pub fn size(&self) -> [u32; 2] {
+        let length = match self.dash {
+            Some([dash, gap]) => LINE_PERIODS * (dash + gap),
+            None => SOLID_LENGTH,
+        };
+        [length, self.core + 2 * self.rim + 2]
+    }
+}
+
+/// `picture`'s pixels (see [`LinePicture::size`]).
+pub fn draw_line(picture: LinePicture) -> Image {
+    let [width, height] = picture.size();
+    let half_core = picture.core as f32 / 2.0;
+    let rim = picture.rim as f32;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in 0..height {
+        for column in 0..width {
+            let across = (row as f32 + 0.5 - height as f32 / 2.0).abs() - half_core;
+            // How far outside its dash the pixel is along the line (the dash in the middle of each
+            // period); negative inside.
+            let along = match picture.dash {
+                Some([dash, gap]) => {
+                    let period = (dash + gap) as f32;
+                    let within = (column as f32 + 0.5).rem_euclid(period);
+                    (within - period / 2.0).abs() - dash as f32 / 2.0
+                }
+                None => f32::NEG_INFINITY,
+            };
+            // The signed distance to the dash's rectangle.
+            let outside = across.max(0.0).hypot(along.max(0.0)) + across.max(along).min(0.0);
+            let mut color = [0.0; 4];
+            if rim > 0.0 {
+                let fade = (1.0 - outside / rim).clamp(0.0, 1.0);
+                color = blend(color, BLACK, LINE_RIM_OPACITY * fade * fade);
+            }
+            color = blend(color, WHITE, coverage(outside));
+            rgba.extend(color.map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+        }
+    }
+    Image {
+        width,
+        height,
+        rgba,
+    }
 }
 
 /// A snap chip's proportions, as shares of its width: the corners' radius, the black rim, the
@@ -218,6 +289,40 @@ mod tests {
             [255, 255, 255, 255],
             "the plus's middle"
         );
+    }
+
+    #[test]
+    fn a_line_is_clear_at_its_edges_and_white_in_its_core() {
+        let picture = LinePicture {
+            core: 5,
+            rim: 3,
+            dash: None,
+        };
+        let image = draw_line(picture);
+        let [width, height] = picture.size();
+        assert_eq!((image.width, image.height), (width, height));
+        let alpha = |row: u32| image.rgba[(row * width * 4 + 3) as usize];
+        assert_eq!(alpha(0), 0);
+        assert_eq!(alpha(height - 1), 0);
+        let middle = (height / 2 * width * 4) as usize;
+        assert_eq!(&image.rgba[middle..middle + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_dashed_line_has_gaps() {
+        let picture = LinePicture {
+            core: 4,
+            rim: 0,
+            dash: Some([6, 4]),
+        };
+        let image = draw_line(picture);
+        let [width, height] = picture.size();
+        let row = height / 2;
+        let alpha = |column: u32| image.rgba[((row * width + column) * 4 + 3) as usize];
+        // The first period: a gap of 2, the dash, a gap of 2.
+        assert_eq!(alpha(0), 0);
+        assert_eq!(alpha(5), 255);
+        assert_eq!(alpha(9), 0);
     }
 
     #[test]

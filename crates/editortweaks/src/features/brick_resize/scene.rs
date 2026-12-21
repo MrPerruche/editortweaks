@@ -270,5 +270,6 @@ fn local_pixels(frame: &Frame, pixels: &PixelSize) -> PixelSize {
         per_distance: pixels.per_distance,
         right: frame.local_direction(pixels.right),
         down: frame.local_direction(pixels.down),
+        forward: frame.local_direction(pixels.forward),
     }
 }

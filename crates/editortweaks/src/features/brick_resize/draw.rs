@@ -1,12 +1,17 @@
 //! What Fast Edit shows, as lines: boxes, the part the mouse is on, what it snaps to. Drawn in the
-//! vehicle, shown in the world. Line widths are given in pixels and turned into centimeters at the
-//! distance of each line's middle, so a line looks wider where it's nearer; on a line long enough
-//! to go too far (the edge of a giant brick next to the camera), the stretches past [`WIDTHS`]'s
-//! limits get a width of their own. Colors come from the UI style the player picked ([`Ink`],
-//! [`Palette`]). What's drawn on top has a dark halo so it stands out on light and dark bricks
-//! alike; the parts dragged show solid where nothing hides them and thin and dotted where bricks
-//! are in front ([`Pen::dotted_behind`]). Snap points show as chips over the view ([`Chip`], drawn
-//! by `snap_chip`), which pop up once.
+//! vehicle. Colors come from the UI style the player picked ([`Ink`], [`Palette`]).
+//!
+//! Lines are drawn over the view by the game's UI ([`Stroke`], `screen_lines`): smooth, the same
+//! width at any distance, what's drawn on top with a soft shadow so it stands out on light and dark
+//! bricks alike. Where bricks are in front, a line goes ([`Pen::in_world`]), shows faint and thin
+//! ([`Pen::dotted_behind`]), or shows anyway (`hidden`). Snap points and corners show as chips over
+//! the view ([`Chip`], drawn by `snap_chip`); a snap point's pops up once.
+//!
+//! Where the game's UI can't be used, lines are shown in the world by the engine's line batcher
+//! instead: their widths, given in pixels, are turned into centimeters at the distance of each
+//! line's middle, so a line looks wider where it's nearer; on a line long enough to go too far (the
+//! edge of a giant brick next to the camera), the stretches past [`WIDTHS`]'s limits get a width of
+//! their own. A halo is a dark line behind, dotted lines go behind bricks.
 
 use core::f64::consts::TAU;
 
@@ -74,6 +79,8 @@ impl Palette {
 pub struct Pen {
     pub color: Ink,
     pub pixels: f32,
+    /// How much of its color shows (1: all).
+    pub opacity: f32,
     pub on_top: bool,
     pub halo: bool,
     pub dotted_behind: bool,
@@ -86,6 +93,7 @@ impl Pen {
         Self {
             color,
             pixels,
+            opacity: 1.0,
             on_top: true,
             halo: true,
             dotted_behind: false,
@@ -117,6 +125,22 @@ impl Pen {
         }
     }
 
+    /// Only `opacity` of its color showing.
+    const fn faded(self, opacity: f32) -> Self {
+        Self { opacity, ..self }
+    }
+
+    /// What bricks in front of its lines do to them.
+    fn behind(self) -> Behind {
+        if self.dotted_behind {
+            Behind::Fades
+        } else if self.on_top {
+            Behind::Shows
+        } else {
+            Behind::Hides
+        }
+    }
+
     /// Its faces filled, see-through.
     const fn filling(self) -> Self {
         Self {
@@ -130,7 +154,7 @@ impl Pen {
 /// outline can't show it (see `brick_resize`'s outline).
 pub const BOX: Pen = Pen::new(Ink::Foreground, 0.0).in_world();
 /// The box beside the editor's outline: faint, as the outline shows the brick.
-pub const FAINT_BOX: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 0.0).in_world();
+pub const FAINT_BOX: Pen = Pen::new(Ink::Foreground, 0.0).in_world().faded(0.35);
 /// The box of a brick that can't be resized (no `BrickSize`).
 pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world();
 /// The part being pointed at or dragged.
@@ -227,6 +251,43 @@ pub enum Mark {
     Plus,
 }
 
+/// What bricks in front of a line do to it: nothing (it shows), hide it, or make it faint and thin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Behind {
+    Shows,
+    Hides,
+    Fades,
+}
+
+/// A line to show over the view (see `screen_lines`), in the vehicle, before bricks in front of it
+/// are taken into account (`hidden`).
+#[derive(Clone, Copy, Debug)]
+pub struct Stroke {
+    pub ends: [Vec3; 2],
+    /// Linear, with alpha.
+    pub color: [f32; 4],
+    /// Its width (the canvas's units).
+    pub units: f32,
+    /// Whether it has a soft dark shadow round it.
+    pub rim: bool,
+    /// Its dashes and the gaps between them (the canvas's units); `None`: solid.
+    pub dash: Option<[f32; 2]>,
+    pub behind: Behind,
+}
+
+/// A line as it shows over the view, in the world (see [`Stroke`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenStroke {
+    pub ends: [[f32; 3]; 2],
+    pub color: [f32; 4],
+    pub units: f32,
+    pub rim: bool,
+    pub dash: Option<[f32; 2]>,
+}
+
+/// The width over the view of a line of the thinnest pen (the canvas's units).
+const THINNEST_UNITS: f32 = 1.0;
+
 /// The normal (length 1) of the face going round `corners`, on the side away from `inside`.
 pub fn face_normal(corners: &[Vec3], inside: Vec3) -> Option<Vec3> {
     let middle = geometry::scale(
@@ -269,9 +330,10 @@ pub struct PixelSize {
     pub camera: Vec3,
     /// Centimeters per pixel per centimeter away.
     pub per_distance: f64,
-    /// The directions going right and down on the screen (length 1).
+    /// The directions going right and down on the screen, and into it (length 1).
     pub right: Vec3,
     pub down: Vec3,
+    pub forward: Vec3,
 }
 
 impl PixelSize {
@@ -313,6 +375,8 @@ pub const HANDLE_UNITS: f32 = 15.0;
 #[derive(Default)]
 pub struct Shown {
     pub lines: Vec<Line>,
+    /// Lines over the view, in the vehicle (see `hidden`).
+    pub strokes: Vec<Stroke>,
     pub chips: Vec<Chip>,
     pub fills: Vec<Vec<Vec3>>,
     pub arrows: Vec<Arrow>,
@@ -328,6 +392,7 @@ const ARROW_THICKNESS_PIXELS: f32 = 11.0;
 /// What to show this frame: lines in the world, chips over the view, fills and arrows.
 pub struct Drawing {
     lines: Vec<Line>,
+    strokes: Vec<Stroke>,
     /// Drawn first, under all the lines.
     halos: Vec<Line>,
     chips: Vec<Chip>,
@@ -337,7 +402,7 @@ pub struct Drawing {
     /// Where the vehicle is in the world.
     vehicle: Frame,
     palette: Palette,
-    /// Whether snap points show as chips (the game's UI could be used), or as lines.
+    /// Whether lines and chips show over the view (the game's UI could be used), or in the world.
     chips_show: bool,
 }
 
@@ -345,6 +410,7 @@ impl Drawing {
     pub fn new(pixels: PixelSize, vehicle: Frame, palette: Palette, chips_show: bool) -> Self {
         Self {
             lines: Vec::new(),
+            strokes: Vec::new(),
             halos: Vec::new(),
             chips: Vec::new(),
             fills: Vec::new(),
@@ -362,6 +428,7 @@ impl Drawing {
         lines.extend(self.lines);
         Shown {
             lines,
+            strokes: self.strokes,
             chips: self.chips,
             fills: self.fills,
             arrows: self.arrows,
@@ -407,6 +474,10 @@ impl Drawing {
     /// faces don't hide it), and on top thin and dotted in the same color, which only shows where
     /// the solid one is hidden (it's inside it elsewhere).
     pub fn segment(&mut self, start: Vec3, end: Vec3, pen: Pen) {
+        if self.chips_show {
+            self.strokes.push(self.screen_stroke(start, end, pen, None));
+            return;
+        }
         if pen.on_top && pen.dotted_behind {
             let camera = self.pixels.camera;
             let nearer = |point: Vec3| {
@@ -431,6 +502,23 @@ impl Drawing {
             return;
         }
         self.solid(start, end, pen);
+    }
+
+    /// A line over the view from `start` to `end`, dashed as `dash` says (the canvas's units).
+    fn screen_stroke(&self, start: Vec3, end: Vec3, pen: Pen, dash: Option<[f32; 2]>) -> Stroke {
+        let [red, green, blue] = self.palette.ink(pen.color);
+        Stroke {
+            ends: [start, end],
+            color: [red, green, blue, pen.opacity],
+            units: if pen.pixels > 0.0 {
+                pen.pixels
+            } else {
+                THINNEST_UNITS
+            },
+            rim: pen.halo,
+            dash,
+            behind: pen.behind(),
+        }
     }
 
     /// One line from `start` to `end`, unless it's long enough to go past [`WIDTHS`]'s limits.
@@ -466,7 +554,7 @@ impl Drawing {
         Line {
             start: math::narrow(self.vehicle.point(start)),
             end: math::narrow(self.vehicle.point(end)),
-            color: self.palette.ink(pen.color),
+            color: self.palette.ink(pen.color).map(|value| value * pen.opacity),
             thickness: (f64::from(pen.pixels) * width_distance * self.pixels.per_distance) as f32,
             on_top: pen.on_top,
         }
@@ -523,6 +611,11 @@ impl Drawing {
                     }
                     frame.point(point)
                 };
+                if self.chips_show {
+                    let stroke = self.screen_stroke(out(0.0), out(1.0), pen, None);
+                    self.strokes.push(stroke);
+                    continue;
+                }
                 let ends = (frame.point(start), frame.point(end));
                 // Not merged: where it's moved out follows the distance, whatever its width does.
                 for stretch in geometry::stretches(ends.0, ends.1, pixels.camera, &WIDTHS) {
@@ -767,6 +860,11 @@ impl Drawing {
 
     /// A line from `start` to `end` in dashes `dash_pixels` long, `gap_pixels` apart (about).
     fn dashes(&mut self, start: Vec3, end: Vec3, pen: Pen, dash_pixels: f32, gap_pixels: f32) {
+        if self.chips_show {
+            let dash = Some([dash_pixels, gap_pixels]);
+            self.strokes.push(self.screen_stroke(start, end, pen, dash));
+            return;
+        }
         let pixels = self.pixels_between(start, end);
         let period = f64::from(dash_pixels + gap_pixels);
         let count = (pixels / period).ceil().clamp(1.0, MAX_DASHES) as usize;
