@@ -161,6 +161,8 @@ pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world(
 pub const PART: Pen = Pen::new(Ink::Accent, 2.5).dotted_behind().filling();
 /// The box a resized brick had when grabbed (dashed).
 pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0);
+/// The brick a Bridge click would make (its faces filled, see-through).
+pub const BRIDGE: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind().filling();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
 pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 2.0).dotted_behind();
@@ -622,6 +624,31 @@ impl Drawing {
                 for stretch in geometry::stretches(ends.0, ends.1, pixels.camera, &WIDTHS) {
                     let (from, to) = (out(stretch.from), out(stretch.to));
                     self.stroke(from, to, pen, stretch.width_distance);
+                }
+            }
+        }
+    }
+
+    /// A box's twelve edges and, with a pen that [fills](Pen::filling), its six faces filled.
+    pub fn see_through_box(&mut self, frame: &Frame, bounds: &Bounds, pen: Pen) {
+        self.outline(frame, bounds, pen);
+        if !pen.fills {
+            return;
+        }
+        for axis in 0..3 {
+            for side in [-1, 1] {
+                let mut sides = [0; 3];
+                sides[axis] = side;
+                let face = Part { sides };
+                let corners: Vec<Vec3> = face
+                    .corners(bounds)
+                    .iter()
+                    .map(|&corner| frame.point(corner))
+                    .collect();
+                let outward =
+                    geometry::sub(frame.point(sides.map(f64::from)), frame.point([0.0; 3]));
+                if let Some(outward) = geometry::normalized(outward) {
+                    self.fill(&corners, outward);
                 }
             }
         }

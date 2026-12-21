@@ -1038,6 +1038,20 @@ struct State {
     idle_pressed: bool,
 }
 
+/// The line through the middle of a Bridge's brick along its longest side (in the vehicle): the
+/// bridge's length (its longest side goes along the bridge, see [`bridge_tool`]).
+fn bridge_length(frame: &Frame, bounds: &Bounds) -> [Vec3; 2] {
+    let size = geometry::sub(bounds.max, bounds.min);
+    let along = (0..3)
+        .max_by(|&a, &b| size[a].total_cmp(&size[b]))
+        .unwrap_or(0);
+    let mut sides = [0; 3];
+    sides[along] = -1;
+    let start = frame.point(bounds.point(sides));
+    sides[along] = 1;
+    [start, frame.point(bounds.point(sides))]
+}
+
 /// A short text at a point of a brick (in the vehicle), since when: the way just chosen.
 struct Notice {
     since: Instant,
@@ -1758,6 +1772,10 @@ impl State {
                 let edit = typing.then(|| text.clone());
                 measured.push(Segment::angle(hinge.angle_ends(), text, edit));
             }
+        }
+        // The length of the brick a Bridge click would make, along its middle.
+        if let Some((frame, bounds)) = self.bridge.preview() {
+            measured.push(Segment::face(bridge_length(&frame, &bounds), None));
         }
         let dragged = match &self.drag {
             Some(Drag {
@@ -3100,10 +3118,10 @@ impl State {
         }
         // The Bridge submode's first piece, and the brick a click would make.
         if let Some(first) = &self.bridge.first {
-            first.draw(&mut drawing, draw::TARGET);
+            first.draw(&mut drawing, draw::PART);
         }
         if let Some((frame, bounds)) = self.bridge.preview() {
-            drawing.outline(&frame, &bounds, draw::TARGET_BOX);
+            drawing.see_through_box(&frame, &bounds, draw::BRIDGE);
         }
         // The selected spinners' curve shows while nothing else is dragged.
         if self.drag.is_none()
