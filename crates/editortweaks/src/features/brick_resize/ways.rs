@@ -6,6 +6,8 @@
 //! opposite edge, see `resize::Resize::swing_target`). The Copy/Array submode has its own (see
 //! [`step_array`]): faces a row or a spread, edges a grid or a ring.
 
+use std::sync::{Mutex, PoisonError};
+
 use super::array_tool::{ArrayWays, EdgeArray, FaceArray};
 
 /// The kinds of pieces that may have ways.
@@ -39,9 +41,9 @@ pub enum EdgeWay {
 }
 
 impl EdgeWay {
-    const ALL: [Self; 2] = [Self::Resize, Self::Swing];
+    pub const ALL: [Self; 2] = [Self::Resize, Self::Swing];
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             EdgeWay::Resize => "resize",
             EdgeWay::Swing => "swing",
@@ -49,10 +51,30 @@ impl EdgeWay {
     }
 }
 
-/// The way of each kind.
-#[derive(Default)]
+/// The way of each kind, in the Resize submode and in Copy/Array.
+#[derive(Clone, Copy, Default)]
 pub struct Ways {
     pub edge: EdgeWay,
+    pub array: ArrayWays,
+}
+
+/// The ways chosen, kept while the game runs: the ways' keys and the Fast Edit panel change them.
+static CURRENT: Mutex<Ways> = Mutex::new(Ways {
+    edge: EdgeWay::Resize,
+    array: ArrayWays {
+        face: FaceArray::Row,
+        edge: EdgeArray::Grid,
+    },
+});
+
+/// The ways chosen now.
+pub fn current() -> Ways {
+    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Changes the ways chosen.
+pub fn change<T>(change: impl FnOnce(&mut Ways) -> T) -> T {
+    change(&mut CURRENT.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 impl Ways {

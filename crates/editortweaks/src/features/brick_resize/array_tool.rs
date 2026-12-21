@@ -18,10 +18,11 @@
 //! spreads and rings (a ring then leaves part of the way round empty). With
 //! [`keybinds::BOTH_WAYS`] (Shift) held at the press, copies go both ways. While snapping, the
 //! copies reach up to what the mouse snaps to rather than the mouse: a row as many as fit before
-//! it, a spread with its last one's end on it. Copies can change step by step ([`ArrayTool::steps`],
+//! it, a spread with its last one's end on it. Copies can change step by step ([`Options::steps`],
 //! the Fast Edit panel): rising, twisting, growing.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use fast_geometry::array::{self, MOST_COPIES, Placement, Steps};
 
@@ -31,7 +32,7 @@ use super::geometry::{self, Bounds, Frame, Ray, Vec3};
 use super::parts::Part;
 use super::scene::{Placed, Scene, View};
 use super::snap::Snapper;
-use super::{key_mode, snap};
+use super::{key_mode, snap, ways};
 use crate::features::keybinds;
 use crate::features::mouse_moves::Pointer;
 use crate::game::weak_object::WeakObject;
@@ -71,7 +72,8 @@ pub enum EdgeArray {
     Ring,
 }
 
-/// The ways of the Copy/Array submode, by kind of piece (corners only make grids).
+/// The ways of the Copy/Array submode, by kind of piece (corners only make grids), kept in
+/// [`ways::current`].
 #[derive(Clone, Copy, Default)]
 pub struct ArrayWays {
     pub face: FaceArray,
@@ -164,14 +166,36 @@ pub struct ArrayDrag {
     pub told: String,
 }
 
-/// The submode's state: the drag going on, the gap kept between drags, the steps, and the copies to
-/// make at the end of the tick.
-pub struct ArrayTool {
-    pub drag: Option<ArrayDrag>,
-    pub ways: ArrayWays,
-    /// The gap between copies of rows and grids (cm, negative: overlapping).
+/// What arrays keep between drags, changed by the wheel during drags and the Fast Edit panel: the
+/// gap between copies of rows and grids (cm, negative: overlapping), and the steps.
+#[derive(Clone, Copy)]
+pub struct Options {
     pub gap: f64,
     pub steps: Steps,
+}
+
+static OPTIONS: Mutex<Options> = Mutex::new(Options {
+    gap: 0.0,
+    steps: Steps {
+        rise: 0.0,
+        twist: 0.0,
+        grow: 0.0,
+    },
+});
+
+/// The arrays' options now.
+pub fn options() -> Options {
+    *OPTIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Changes the arrays' options.
+pub fn change_options(change: impl FnOnce(&mut Options)) {
+    change(&mut OPTIONS.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
+/// The submode's state: the drag going on, and the copies to make at the end of the tick.
+pub struct ArrayTool {
+    pub drag: Option<ArrayDrag>,
     /// Copies to make outside the lock, and what was copied (selected with them after).
     pub order: Option<(Batch, Vec<WeakObject>)>,
 }
@@ -180,16 +204,6 @@ impl ArrayTool {
     pub const fn new() -> Self {
         Self {
             drag: None,
-            ways: ArrayWays {
-                face: FaceArray::Row,
-                edge: EdgeArray::Grid,
-            },
-            gap: 0.0,
-            steps: Steps {
-                rise: 0.0,
-                twist: 0.0,
-                grow: 0.0,
-            },
             order: None,
         }
     }
@@ -210,8 +224,9 @@ impl ArrayTool {
             return false;
         };
         let fixed: Vec<usize> = part.axes().collect();
+        let ways = ways::current().array;
         let pattern = match *fixed.as_slice() {
-            [axis] => match self.ways.face {
+            [axis] => match ways.face {
                 FaceArray::Row => Pattern::Row {
                     axis,
                     side: part.sides[axis],
@@ -221,7 +236,7 @@ impl ArrayTool {
                     side: part.sides[axis],
                 },
             },
-            [first, second] => match self.ways.edge {
+            [first, second] => match ways.edge {
                 EdgeArray::Grid => Pattern::Grid {
                     axes: [first, second],
                     sides: [part.sides[first], part.sides[second]],
@@ -275,11 +290,16 @@ impl ArrayTool {
         };
         let wheel = take_wheel_steps();
         match drag.pattern {
-            Pattern::Row { .. } | Pattern::Grid { .. } => {
-                self.gap = (self.gap + GAP_STEP * f64::from(wheel)).max(-drag.smallest_extent());
+            Pattern::Row { .. } | Pattern::Grid { .. } if wheel != 0 => {
+                let smallest = drag.smallest_extent();
+                change_options(|options| {
+                    options.gap = (options.gap + GAP_STEP * f64::from(wheel)).max(-smallest);
+                });
             }
             Pattern::Spread { .. } | Pattern::Ring { .. } => drag.extra += wheel,
+            _ => {}
         }
+        let Options { gap, steps } = options();
         let target = if key_mode::snapping() {
             let objects = &drag.objects;
             let skip = |placed: &Placed| objects.contains(&placed.object);
@@ -290,9 +310,9 @@ impl ArrayTool {
             drag.snapper.stop();
             None
         };
-        let (mut copies, told) = drag.lay_out(&view.ray, target, self.gap);
+        let (mut copies, told) = drag.lay_out(&view.ray, target, gap);
         let axis = drag.main_axis();
-        self.steps.apply(&mut copies, axis, drag.center());
+        steps.apply(&mut copies, axis, drag.center());
         drag.copies = copies;
         drag.told = told;
     }

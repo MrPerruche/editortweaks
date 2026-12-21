@@ -157,6 +157,7 @@ mod model;
 mod motion;
 mod move_press;
 mod overlay;
+mod panel;
 mod parts;
 mod resize;
 mod scene;
@@ -225,7 +226,7 @@ use snap::Snapper;
 use snap_chip::SnapChips;
 use spinner::{SpinnerBrick, SpinnerModels};
 use typed_length::Ready;
-use ways::{EdgeWay, Ways};
+use ways::EdgeWay;
 
 /// Whether fast editing is on: the editor is in the Fast Edit mode (see [`key_mode`]).
 pub use key_mode::is_on as is_fast_editing;
@@ -438,6 +439,9 @@ fn engine_init() -> Result<(), String> {
         ),
     };
     let _ = GAME.set(game);
+    if let Err(reason) = panel::install() {
+        log!("the side panel keeps the editor's settings in Fast Edit: {reason}");
+    }
     mouse_moves::listen(take_movement)?;
     editor_buttons::listen(on_button)
 }
@@ -496,6 +500,8 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
         state.scene = None;
         state.hover = None;
     }
+    // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
+    unsafe { panel::after_tick(editor) };
 }
 
 /// Editor operations ended that weren't this feature's own (moves applied, undo and redo, the side
@@ -1043,8 +1049,7 @@ struct State {
     move_press: Option<MovePress>,
     /// Whether the move's drag going on was started by the Move submode: its end applies the move.
     commit_after_drag: bool,
-    /// How each kind of piece drags (see [`ways`]), and the notice telling the way just chosen.
-    ways: Ways,
+    /// The notice telling the way just chosen (see [`ways`]).
     notice: Option<Notice>,
     /// The Bridge submode (see [`bridge_tool`]), and whether its press was taken (then so is its
     /// release).
@@ -1171,9 +1176,6 @@ impl State {
             grab_snap: None,
             move_press: None,
             commit_after_drag: false,
-            ways: Ways {
-                edge: EdgeWay::Resize,
-            },
             notice: None,
             bridge: BridgeTool::new(),
             bridge_pressed: false,
@@ -2101,7 +2103,9 @@ impl State {
             && let Some(scene) = &self.scene
         {
             let part = box_part(scene.get(hover.index), hover.piece, hover.point);
-            let text = ways::step_array(&mut self.array.ways, part.dimensions_fixed(), steps);
+            let text = ways::change(|ways| {
+                ways::step_array(&mut ways.array, part.dimensions_fixed(), steps)
+            });
             log!("way: {text}");
             self.notice = Some(Notice {
                 since: Instant::now(),
@@ -2119,7 +2123,7 @@ impl State {
             },
             (None, None) => return,
         };
-        let text = self.ways.step(kind, steps);
+        let text = ways::change(|ways| ways.step(kind, steps));
         log!("way: {text}");
         self.notice = Some(Notice {
             since: Instant::now(),
@@ -2377,8 +2381,8 @@ impl State {
             return false;
         };
         let mut resizing = resizing;
-        resizing.resize.swing =
-            self.ways.edge == EdgeWay::Swing && resizing.resize.grip.part.dimensions_fixed() == 2;
+        resizing.resize.swing = ways::current().edge == EdgeWay::Swing
+            && resizing.resize.grip.part.dimensions_fixed() == 2;
         LOG_RESIZED.call_once(|| {
             log!(
                 "resizing a brick by {} (size {:?}, box {:?})",
@@ -3241,7 +3245,7 @@ impl State {
             let frame = &placed.frame;
             // Swinging, the edge it would turn about.
             if let Some(grip) = hover.grip
-                && self.ways.edge == EdgeWay::Swing
+                && ways::current().edge == EdgeWay::Swing
                 && grip.part.dimensions_fixed() == 2
             {
                 let pivot = parts::Part {

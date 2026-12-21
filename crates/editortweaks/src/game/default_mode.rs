@@ -38,6 +38,12 @@ pub trait Answers: Sync {
     /// the selected ones' properties.
     fn is_about_bricks(&self) -> bool;
 
+    /// Whether the side panel shows the selected bricks' properties (else the editor's settings,
+    /// which a mode may replace with rows of its own): by default when the mode is about bricks.
+    fn shows_selection(&self) -> bool {
+        self.is_about_bricks()
+    }
+
     /// The left button went down in the view of `editor` (`add`: with Shift). Whether it's taken:
     /// else the game handles it.
     ///
@@ -422,7 +428,7 @@ unsafe extern "C" fn bind(mode: *const UObjectBase, params: *mut u8) {
 unsafe extern "C" fn shows_selection(mode: *const UObjectBase) -> bool {
     let taken = taken();
     // SAFETY: forwards the caller's argument.
-    taken.answers.is_about_bricks() && unsafe { (taken.shows_selection)(mode) }
+    taken.answers.shows_selection() && unsafe { (taken.shows_selection)(mode) }
 }
 
 /// `ShouldUpdateHoveredObject`: whether the brick under the mouse is looked for, each frame.

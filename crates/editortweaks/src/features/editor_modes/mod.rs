@@ -98,6 +98,8 @@ pub enum Request {
     },
     /// Applies the move going on, if one is (the game then goes back to the mode it came from).
     Commit,
+    /// Has the side panel list its rows again (a mode's own rows changed).
+    RefreshPanel,
 }
 
 // SAFETY: weak pointers, only used on the game thread (the mutex just satisfies statics).
@@ -409,6 +411,18 @@ pub fn submode() -> Submode {
         .unwrap_or(Submode::Resize)
 }
 
+/// Goes to Fast Edit's `submode` (the Fast Edit panel), as its button does.
+pub fn set_submode(submode: Submode) {
+    if SUBMODE.swap(submode as u8, Ordering::Relaxed) != submode as u8 {
+        log!("Fast Edit submode: {submode:?} (panel)");
+    }
+}
+
+/// Has the side panel list its rows again at the editor's next tick.
+pub fn refresh_panel() {
+    request(Request::RefreshPanel);
+}
+
 /// Asks for `request` at the editor's next tick.
 pub fn request(request: Request) {
     REQUESTS
@@ -663,6 +677,10 @@ unsafe fn answer(game: &Game, editor: *mut UObjectBase, request: Request) {
                 unsafe { now.act(Act::Move) };
             }
         }
+        Request::RefreshPanel => {
+            // SAFETY: per the contract.
+            unsafe { game.default_mode.refresh(editor) };
+        }
         Request::Commit => {
             if let (Some(now), Some(moves)) = (Now::get(), &game.moves)
                 && now.moving.is_some()
@@ -730,6 +748,11 @@ impl Answers for AnswerForMode {
 
     fn is_about_bricks(&self) -> bool {
         is_about_bricks()
+    }
+
+    fn shows_selection(&self) -> bool {
+        // Fast Edit's panel is its own (`brick_resize::panel`).
+        is_about_bricks() && current() != Mode::FastEditing
     }
 
     unsafe fn press(&self, editor: *mut UObjectBase, add: bool) -> bool {

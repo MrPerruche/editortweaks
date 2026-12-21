@@ -72,6 +72,22 @@ pub fn models() -> bool {
         .is_on()
 }
 
+/// Turns snapping on or off (the Fast Edit panel), as a tap of its key would.
+pub fn set_snapping(on: bool) {
+    SNAPPING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set(on);
+}
+
+/// Turns models on or off (the Fast Edit panel), as a tap of their key would.
+pub fn set_models(on: bool) {
+    MODELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set(on);
+}
+
 /// Steps of the ways' keys since they were last taken: + for the next way, - for the previous one.
 static WAY_STEPS: AtomicI32 = AtomicI32::new(0);
 
