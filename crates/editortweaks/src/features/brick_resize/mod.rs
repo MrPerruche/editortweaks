@@ -423,16 +423,12 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     }
     // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
     unsafe { game_snapping_key(game, editor) };
-    let (order, double) = {
+    let order = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `editor` is the live editor ticking, on the game thread.
         unsafe { state.tick(game, editor) };
-        (state.bridge.order.take(), state.double.take())
+        state.bridge.order.take()
     };
-    if let Some(double) = double {
-        // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
-        unsafe { double_click(game, editor, double) };
-    }
     if let Some(order) = order {
         // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
         unsafe { bridge_tool::make(game, editor, order) };
@@ -470,14 +466,6 @@ unsafe fn own_operation(game: &Game, editor: *mut UObjectBase, flags: u32, chang
     OWN_OPERATION.store(outer, Ordering::Relaxed);
 }
 
-/// A double click on a brick in Resize or Move: what the first click changed is undone, and the
-/// brick is selected (Shift: added).
-struct DoubleClick {
-    object: WeakObject,
-    add: bool,
-    undo: bool,
-}
-
 /// The press and release of a click, kept to tell a double click: when it was pressed, on which
 /// brick, and whether it changed anything (one undo step).
 struct LastClick {
@@ -486,28 +474,14 @@ struct LastClick {
     changed: bool,
 }
 
-/// Does what a double click asks (see [`DoubleClick`]): the undo now, the selection at the editor
-/// modes' next tick, after it.
-///
-/// # Safety
-/// `editor` must be the live editor ticking. Game thread only, holding no lock of this module: the
-/// undo tells the editor and other features.
-unsafe fn double_click(game: &Game, editor: *mut UObjectBase, double: DoubleClick) {
-    if double.undo {
-        match &game.undo {
-            // SAFETY: per the contract.
-            Some(undo) => match unsafe { undo.run(editor) } {
-                Ok(_) => log!("double click: the first click's change undone"),
-                Err(reason) => log!("double click: the first click's change not undone: {reason}"),
-            },
-            None => log!("double click: the first click's change not undone (no undo action)"),
-        }
-    }
-    editor_modes::request(Request::Select {
-        objects: vec![double.object],
-        add: double.add,
-        then_move: false,
-    });
+/// A press in Resize or Move going on: when, on which brick (the one the mode points at), with
+/// Shift or not, and whether the mouse is on no brick at all (only beside one, where its parts can
+/// still be grabbed): a click there unselects, as a click on nothing does.
+struct Pressing {
+    at: Instant,
+    object: WeakObject,
+    add: bool,
+    on_nothing: bool,
 }
 
 /// Whether the game snapping key was held at the last frame.
@@ -544,7 +518,7 @@ fn on_button(press: &Press) -> bool {
     };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: an input handler's call, on the game thread.
-    unsafe {
+    let taken = unsafe {
         match (press.button, press.click) {
             (Button::Select, Click::Pressed) => state.press(game, false),
             // Shift + click: both ways in Resize, adding to the selection in Move.
@@ -555,7 +529,24 @@ fn on_button(press: &Press) -> bool {
             // Shift + click and the keys.
             _ => false,
         }
+    };
+    let undo = core::mem::take(&mut state.undo_first_click);
+    drop(state);
+    if undo {
+        // A double click: what the first click changed is undone before the game selects (the
+        // press goes on to it, see `State::press`).
+        // SAFETY: an input handler's call, on the game thread: its input component is live.
+        match (&game.undo, unsafe { game.modes.editor_of(press.input) }) {
+            // SAFETY: as above; the editor is live, and no lock of this module is held while the
+            // undo tells the editor and other features.
+            (Some(undo), Some(editor)) => match unsafe { undo.run(editor) } {
+                Ok(_) => log!("double click: the first click's change undone"),
+                Err(reason) => log!("double click: the first click's change not undone: {reason}"),
+            },
+            _ => log!("double click: the first click's change not undone (no undo action)"),
+        }
     }
+    taken
 }
 
 /// The brick nearest along the mouse's ray while fast editing points at one, selected or not (the
@@ -978,11 +969,11 @@ struct State {
     /// The last click (press and release) in Resize or Move, and the press going on (when, on
     /// which brick), to tell a double click.
     last_click: Option<LastClick>,
-    pressing: Option<(Instant, WeakObject)>,
-    /// A double click to do at the end of the tick, outside the lock, and whether its release is
-    /// taken too.
-    double: Option<DoubleClick>,
-    double_pressed: bool,
+    pressing: Option<Pressing>,
+    /// A double click's press, let through to the game (which selects what's under the mouse):
+    /// whether the first click's change is to be undone first (outside the lock, see
+    /// [`on_button`]).
+    undo_first_click: bool,
     /// Whether a press on a brick that can't be resized was taken (then so is its release).
     idle_pressed: bool,
 }
@@ -1059,8 +1050,7 @@ impl State {
             seen_changes: 0,
             last_click: None,
             pressing: None,
-            double: None,
-            double_pressed: false,
+            undo_first_click: false,
             idle_pressed: false,
         }
     }
@@ -1869,8 +1859,7 @@ impl State {
         if !pressed || !matches!(self.gathered, Some(Gathered::Editing)) {
             return;
         }
-        if let (Some(scene), Some(hover)) = (&self.scene, self.hover) {
-            let object = scene.get(hover.index).object;
+        if let Some(object) = self.under_mouse() {
             editor_modes::request(Request::Select {
                 objects: vec![object],
                 add: keyboard::is_shift_down(),
@@ -2049,20 +2038,22 @@ impl State {
                 && last.object == object
                 && last.pressed.elapsed() <= keyboard::double_click_time()
             {
+                // The game selects (or unselects) what's under the mouse itself, as in Select.
                 log!(
-                    "double click in {submode:?}: selecting the brick (undo: {})",
+                    "double click in {submode:?}: the game selects (undo: {})",
                     last.changed
                 );
-                self.double = Some(DoubleClick {
-                    object,
-                    add,
-                    undo: last.changed,
-                });
+                self.undo_first_click = last.changed;
                 self.last_click = None;
-                self.double_pressed = true;
-                return true;
+                return false;
             }
-            self.pressing = hovered.map(|object| (Instant::now(), object));
+            let on_nothing = self.under_mouse().is_none();
+            self.pressing = hovered.map(|object| Pressing {
+                at: Instant::now(),
+                object,
+                add,
+                on_nothing,
+            });
         }
         match submode {
             Submode::Move if editing => return self.press_to_move(add),
@@ -2079,11 +2070,11 @@ impl State {
                             text: text.into(),
                         });
                     }
-                    Clicked::Select(object) => editor_modes::request(Request::Select {
-                        objects: vec![object],
-                        add,
-                        then_move: false,
-                    }),
+                    // The game selects what's under the mouse, as in Select.
+                    Clicked::Select => {
+                        self.bridge_pressed = false;
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -2407,7 +2398,7 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
-        if core::mem::take(&mut self.bridge_pressed) || core::mem::take(&mut self.double_pressed) {
+        if core::mem::take(&mut self.bridge_pressed) {
             return true;
         }
         if core::mem::take(&mut self.idle_pressed) {
@@ -2438,11 +2429,36 @@ impl State {
     /// The press going on was let go: a click, which `changed` something (one undo step) or not,
     /// kept to tell a double click.
     fn clicked(&mut self, changed: bool) {
-        self.last_click = self.pressing.take().map(|(pressed, object)| LastClick {
-            pressed,
-            object,
+        let Some(pressing) = self.pressing.take() else {
+            self.last_click = None;
+            return;
+        };
+        if !changed && pressing.on_nothing && !pressing.add {
+            // Only beside a brick: a click on nothing, which unselects.
+            editor_modes::request(Request::Select {
+                objects: Vec::new(),
+                add: false,
+                then_move: false,
+            });
+        }
+        self.last_click = Some(LastClick {
+            pressed: pressing.at,
+            object: pressing.object,
             changed,
         });
+    }
+
+    /// The brick the mouse is on (its box, or its model with models on), the nearest along the
+    /// ray: none when it's only beside one. About what the game's own click would pick.
+    fn under_mouse(&self) -> Option<WeakObject> {
+        let (scene, hover) = (self.scene.as_ref()?, self.hover?);
+        let placed = scene.get(hover.nearest);
+        let ray = placed.frame.local_ray(&hover.view.ray);
+        let on = match placed.shown_model(self.on_models) {
+            Some(model) => model.hit(&ray).is_some(),
+            None => geometry::ray_box(&ray, &placed.bounds).is_some(),
+        };
+        on.then_some(placed.object)
     }
 
     /// Follows the mouse: resizes the brick, or moves the bricks.

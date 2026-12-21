@@ -204,8 +204,8 @@ pub enum Clicked {
     Nothing,
     /// Something to tell the player.
     Told(&'static str),
-    /// A double click on this brick: select it.
-    Select(WeakObject),
+    /// A double click: the game selects what's under the mouse.
+    Select,
 }
 
 /// The submode's state: the first piece clicked, and the bridges to the piece pointed at.
@@ -329,7 +329,7 @@ impl BridgeTool {
         if first.is_same(&second) {
             self.first = None;
             if clicked_at.is_some_and(|at| now - at <= keyboard::double_click_time()) {
-                return Clicked::Select(second.object);
+                return Clicked::Select;
             }
             return Clicked::Told("Bridge cancelled");
         }
