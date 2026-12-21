@@ -111,6 +111,23 @@ pub static NEXT_WAY: Keybind = Keybind::new(
     &["Ctrl+MouseScrollUp"],
 );
 
+/// While laying copies out in Fast Edit's Copy/Array: a wider gap between them (rows, grids), or
+/// more of them (spreads, rings). The game doesn't zoom with it meanwhile.
+pub static ARRAY_MORE: Keybind = Keybind::new(
+    "EditorTweaks_ArrayMore",
+    "Array: more",
+    "While dragging copies out in Fast Edit's Copy/Array: a wider gap between them (rows and grids), or one more (spreads and rings).",
+    &["MouseScrollUp"],
+);
+
+/// Like [`ARRAY_MORE`], the other way round.
+pub static ARRAY_FEWER: Keybind = Keybind::new(
+    "EditorTweaks_ArrayFewer",
+    "Array: less",
+    "While dragging copies out in Fast Edit's Copy/Array: a narrower gap between them (rows and grids, down to overlapping), or one fewer (spreads and rings).",
+    &["MouseScrollDown"],
+);
+
 /// Like [`NEXT_WAY`], the other way round.
 pub static PREVIOUS_WAY: Keybind = Keybind::new(
     "EditorTweaks_PreviousWay",
@@ -421,6 +438,15 @@ pub static SUBMODE_BRIDGE: Keybind = Keybind::bar(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Add.T_Add"),
 );
 
+/// In Fast Edit: dragging a piece of a brick lays copies of it (or of the selection) out from it,
+/// in a row, a grid or a ring (`brick_resize::array_tool`).
+pub static SUBMODE_ARRAY: Keybind = Keybind::bar(
+    "EditorTweaks_SubmodeArray",
+    "Copy/Array",
+    "Drag a face of a brick for a row of copies, an edge for a grid, a corner for a grid facing you (Ctrl + wheel over a piece: spread, ring). The wheel during the drag: the gap or the count. Copies the selection if the brick is selected.",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Copy.T_Copy"),
+);
+
 /// Goes to the editor mode for how the vehicle works, which has nothing of its own yet
 /// (`editor_modes`). No key by default.
 pub static MODE_ENGINEERING: Keybind = Keybind::bar(
@@ -455,6 +481,7 @@ static SECTIONS: [Section; 7] = [
             &SUBMODE_RESIZE,
             &SUBMODE_MOVE,
             &SUBMODE_BRIDGE,
+            &SUBMODE_ARRAY,
         ],
     },
     Section {
@@ -467,6 +494,8 @@ static SECTIONS: [Section; 7] = [
             &USE_MODELS,
             &NEXT_WAY,
             &PREVIOUS_WAY,
+            &ARRAY_MORE,
+            &ARRAY_FEWER,
             &BOTH_WAYS,
             &LINE_POINT,
             &NEXT_ORIENTATION,

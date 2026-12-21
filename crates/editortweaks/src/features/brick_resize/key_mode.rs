@@ -91,11 +91,15 @@ pub(super) fn keeps_any() -> bool {
         .is_empty()
 }
 
-/// The keys fast editing takes from the game in its mode.
-const TAKEN: [&Keybind; 3] = [
+/// The keys fast editing takes from the game in its mode (the ways' before the array's: Ctrl + the
+/// wheel is a way, the wheel alone the array's). The array's only while laying copies out
+/// ([`super::array_tool::takes_wheel`]).
+const TAKEN: [&Keybind; 5] = [
     &keybinds::SNAP,
     &keybinds::NEXT_WAY,
     &keybinds::PREVIOUS_WAY,
+    &keybinds::ARRAY_MORE,
+    &keybinds::ARRAY_FEWER,
 ];
 
 /// The player's input gets `event` for the key Unreal calls `name`: whether the game is kept from
@@ -108,13 +112,22 @@ pub fn keeps_from_game(name: &str, event: i32) -> bool {
             if !is_on() {
                 return false;
             }
-            let Some(key) = TAKEN.iter().find(|key| key.is_pressed_by(name)) else {
+            let wheel = super::array_tool::takes_wheel();
+            let Some(key) = TAKEN.iter().find(|key| {
+                let array = core::ptr::eq(**key, &keybinds::ARRAY_MORE)
+                    || core::ptr::eq(**key, &keybinds::ARRAY_FEWER);
+                (wheel || !array) && key.is_pressed_by(name)
+            }) else {
                 return false;
             };
             if core::ptr::eq(*key, &keybinds::NEXT_WAY) {
                 WAY_STEPS.fetch_add(1, Ordering::Relaxed);
             } else if core::ptr::eq(*key, &keybinds::PREVIOUS_WAY) {
                 WAY_STEPS.fetch_sub(1, Ordering::Relaxed);
+            } else if core::ptr::eq(*key, &keybinds::ARRAY_MORE) {
+                super::array_tool::add_wheel_step(1);
+            } else if core::ptr::eq(*key, &keybinds::ARRAY_FEWER) {
+                super::array_tool::add_wheel_step(-1);
             }
             if !kept.iter().any(|known| known == name) {
                 kept.push(name.to_owned());

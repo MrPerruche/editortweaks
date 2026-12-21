@@ -3,7 +3,10 @@
 //! the game runs (`docs/fast-edit-mode.md`). A short notice at the piece tells the way chosen.
 //!
 //! So far only edges have two: resizing (across their length) or swinging (turning about the
-//! opposite edge, see `resize::Resize::swing_target`).
+//! opposite edge, see `resize::Resize::swing_target`). The Copy/Array submode has its own (see
+//! [`step_array`]): faces a row or a spread, edges a grid or a ring.
+
+use super::array_tool::{ArrayWays, EdgeArray, FaceArray};
 
 /// The kinds of pieces that may have ways.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +68,22 @@ impl Ways {
             }
         };
         format!("{}: {way}", kind.plural())
+    }
+}
+
+/// In the Copy/Array submode, goes `steps` ways on for the pieces fixing `fixed` axes (1: faces, 2:
+/// edges, 3: corners): what the notice says then.
+pub fn step_array(ways: &mut ArrayWays, fixed: usize, steps: i32) -> String {
+    match fixed {
+        1 => {
+            ways.face = cycled(&FaceArray::ALL, ways.face, steps);
+            format!("Faces: {}", ways.face.name())
+        }
+        2 => {
+            ways.edge = cycled(&EdgeArray::ALL, ways.edge, steps);
+            format!("Edges: {}", ways.edge.name())
+        }
+        _ => "Corners: grid (no other way yet)".into(),
     }
 }
 

@@ -8,11 +8,8 @@
 //! properties), else of a resizable brick selected (neither resizable and none selected: nothing,
 //! told), sized and placed to fill the bridge: its longest axis along it, its thinnest through it
 //! (see `bridge::fit`), as thick and wide as it is where the pieces leave that free. It's made as
-//! coop receives bricks: the brick saved as a vehicle of its own and loaded back, added to the
-//! vehicle, then resized and placed, all one editor operation (one undo step; in a coop session,
-//! sent as any new brick). With mirror mode on, a second copy goes at its mirror image (unless the
-//! bridge is its own mirror image, across the plane), which the game pairs with it. The new bricks
-//! end up the selection, as pasted bricks do.
+//! the other copies of Fast Edit (see [`super::copies`]): one undo step, with a mirrored counterpart
+//! in mirror mode. The new bricks end up the selection, as pasted bricks do.
 //!
 //! A click picks pieces, so selecting there takes a double click on a brick (Shift: adds it): the
 //! first click only marked a piece, which the second forgets. A slower second click on the first
@@ -21,24 +18,19 @@
 //! With models on, the model's pieces count: a vertex as a corner, an edge as an edge, a face as
 //! the rectangle around it. Not yet: tilted faces and edges at an angle to a face (a wedge's).
 
-use std::collections::HashSet;
 use std::time::Instant;
 
-use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::bridge::{self, Face, NoBridge, Span};
 
-use super::Game;
+use super::copies::{Batch, Source, Target};
 use super::draw::{self, Drawing};
 use super::geometry::{Bounds, Frame, Vec3};
 use super::model::{BrickModel, Element};
 use super::scene::{Piece, Placed};
 use crate::features::keybinds;
-use crate::features::precise_moves;
-use crate::game::brick_editor;
 use crate::game::weak_object::WeakObject;
 use crate::math::{self, Quat};
 use crate::platform::keyboard;
-use crate::prelude::*;
 
 /// A piece clicked or pointed at, as it was then.
 #[derive(Clone)]
@@ -186,19 +178,6 @@ fn model_piece(
     }
 }
 
-/// A brick to make: a copy of `source`, sized and placed.
-pub struct Order {
-    pub source: WeakObject,
-    /// The size it's asked for, and the source's (its box scales with it).
-    pub size: Vec3,
-    pub source_size: Vec3,
-    /// The middle of the source's box in its own space.
-    pub middle: Vec3,
-    pub rotation: Quat,
-    /// Where the new box's middle goes (in the vehicle).
-    pub center: Vec3,
-}
-
 /// What a click did.
 pub enum Clicked {
     Nothing,
@@ -224,7 +203,7 @@ pub struct BridgeTool {
     /// When the first piece was clicked last.
     clicked_at: Option<Instant>,
     /// A brick to make at the end of the tick, outside the lock.
-    pub order: Option<Order>,
+    pub order: Option<Batch>,
 }
 
 impl BridgeTool {
@@ -408,7 +387,7 @@ fn hints(first: &Anchor, second: &Anchor) -> Vec<Vec3> {
     }
 }
 
-fn order(source: &Anchor, span: &Span) -> Order {
+fn order(source: &Anchor, span: &Span) -> Batch {
     let source_extents = extents(&source.bounds);
     let fit = bridge::fit(span, source_extents);
     let source_size = source.size.unwrap_or([1.0; 3]);
@@ -419,131 +398,19 @@ fn order(source: &Anchor, span: &Span) -> Order {
             source_size[axis]
         }
     });
-    Order {
-        source: source.object,
-        size,
-        source_size,
-        middle: source.bounds.point([0; 3]),
-        rotation: quat(fit.rotation),
-        center: span.center,
-    }
-}
-
-/// How far apart (cm) a bridge and its mirror image must be for mirror mode to make the second.
-const MIRROR_APART_CM: f64 = 1.0;
-
-/// Makes the brick `order` asks for (see the module's doc). Logs what went wrong, if anything.
-///
-/// # Safety
-/// `editor` must be the live editor ticking. Game thread only, holding no lock of this feature:
-/// the load tells the editor and other features about the new brick.
-pub unsafe fn make(game: &Game, editor: *mut UObjectBase, order: Order) {
-    let Some(archive) = &game.archive else {
-        log!("can't make a bridge: the game's vehicle archive wasn't found");
-        return;
-    };
-    let Some(source) = order.source.get() else {
-        return;
-    };
-    // SAFETY: per the contract; the source is a live brick of the editor's vehicle, and every
-    // object the editor lists is live until the operation ends.
-    unsafe {
-        let component = game.bricks.interface(editor);
-        if component.is_null() {
-            return;
-        }
-        let saved = match archive.save(component, &[source]) {
-            Ok(saved) => saved,
-            Err(reason) => {
-                log!("can't make a bridge: {reason}");
-                return;
-            }
-        };
-        let mut before: HashSet<*mut UObjectBase> =
-            game.bricks.editor_objects(editor).iter().copied().collect();
-        if !game.spawn.known() {
-            game.spawn.learn(before.iter().copied());
-        }
-        let mut outcome = Err(String::new());
-        game.editor.operation(editor, super::CHANGED, || {
-            outcome = (|| {
-                archive.load(component, &saved, true, true)?;
-                let made: Vec<_> = game
-                    .bricks
-                    .editor_objects(editor)
-                    .iter()
-                    .copied()
-                    .filter(|object| !before.contains(object))
-                    .collect();
-                let &[object] = made.as_slice() else {
-                    return Err(format!("{} new objects instead of 1", made.len()));
-                };
-                before.extend(made.iter().copied());
-                let kept = game
-                    .sizes
-                    .resize(object, math::narrow(order.size), false)
-                    .map_or(order.size, math::widen);
-                // Its box's middle scales with its size, from the source's.
-                let middle: Vec3 = core::array::from_fn(|axis| {
-                    if order.source_size[axis] != 0.0 {
-                        order.middle[axis] * kept[axis] / order.source_size[axis]
-                    } else {
-                        order.middle[axis]
-                    }
-                });
-                let location = math::sub(order.center, order.rotation.rotate(middle));
-                let rotation = order.rotation.to_rotator();
-                let (location, rotation) = (math::narrow(location), math::narrow(rotation));
-                if !game.spawn.set(object, location, rotation) {
-                    return Err("bricks' places weren't found".into());
-                }
-                if let Some(mirror) = &game.mirror
-                    && let Some(axis) = mirror.axis()
-                {
-                    let (mirrored, turned) =
-                        precise_moves::mirrored(mirror, object, location, rotation, axis);
-                    let apart =
-                        math::length(math::sub(math::widen(mirrored), math::widen(location)));
-                    // On the plane, the bridge is its own mirror image: one is enough.
-                    if apart > MIRROR_APART_CM {
-                        archive.load(component, &saved, true, true)?;
-                        let made: Vec<_> = game
-                            .bricks
-                            .editor_objects(editor)
-                            .iter()
-                            .copied()
-                            .filter(|object| !before.contains(object))
-                            .collect();
-                        let &[counterpart] = made.as_slice() else {
-                            return Err(format!("{} mirrored objects instead of 1", made.len()));
-                        };
-                        let size = game
-                            .mirrored_sizes
-                            .as_ref()
-                            .and_then(|sizes| sizes.of_counterpart(counterpart, math::narrow(kept)))
-                            .unwrap_or(math::narrow(kept));
-                        game.sizes.resize(counterpart, size, false);
-                        game.spawn.set(counterpart, mirrored, turned);
-                    }
-                }
-                Ok(kept)
-            })();
-            // A load leaves the operation marked unmodified (as from undo): it changed things,
-            // even if something went wrong after (the new brick is undone with the rest).
-            game.editor
-                .clear_open_bits(editor, brick_editor::UNMODIFIED);
-        });
-        match outcome {
-            Ok(kept) => log!(
-                "bridge made: size {:.1} x {:.1} x {:.1} (asked {:.1} x {:.1} x {:.1})",
-                kept[0],
-                kept[1],
-                kept[2],
-                order.size[0],
-                order.size[1],
-                order.size[2]
-            ),
-            Err(reason) => log!("can't make a bridge: {reason}"),
-        }
+    Batch {
+        sources: vec![Source {
+            object: source.object,
+            frame: source.frame,
+            middle: source.bounds.point([0; 3]),
+            half: math::scale(source_extents, 0.5),
+            size: source.size,
+        }],
+        copies: vec![vec![Target {
+            middle: span.center,
+            rotation: quat(fit.rotation),
+            size: Some(size),
+        }]],
+        what: "bridge",
     }
 }

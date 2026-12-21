@@ -141,8 +141,10 @@
 //! move mode its own place (`super::precise_moves::place_move`): the game then moves the selection,
 //! its mirror mode counterparts and the gizmo, and commits the move itself.
 
+mod array_tool;
 mod bridge_tool;
 mod chip_image;
+mod copies;
 mod draw;
 mod face_mesh;
 mod geometry;
@@ -205,6 +207,7 @@ use crate::math;
 use crate::platform::keyboard;
 use crate::prelude::*;
 
+use array_tool::ArrayTool;
 use bridge_tool::{Anchor, BridgeTool, Clicked};
 use draw::{Drawing, Palette, PixelSize};
 use face_mesh::FaceMeshes;
@@ -301,6 +304,8 @@ static LOG_CURVE: Once = Once::new();
 static LOG_CURVE_DRAG: Once = Once::new();
 static LOG_MOVE_SUBMODE: Once = Once::new();
 static LOG_SWUNG: Once = Once::new();
+static LOG_ARRAY: Once = Once::new();
+static LOG_ARRAY_DRAG: Once = Once::new();
 
 /// What a finished resize or spinner change tells the editor changed: places (the brick's location
 /// moves with its size) and a property, as the panel's final edits say. Without the property flag,
@@ -460,15 +465,32 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     }
     // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
     unsafe { game_snapping_key(game, editor) };
-    let order = {
+    let (order, array) = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `editor` is the live editor ticking, on the game thread.
         unsafe { state.tick(game, editor) };
-        state.bridge.order.take()
+        (state.bridge.order.take(), state.array.order.take())
     };
+    if let Some((batch, copied)) = array {
+        // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
+        if let Some(made) = unsafe { copies::make(game, editor, &batch) } {
+            LOG_ARRAY.call_once(|| log!("array made: {} bricks", made.len()));
+            // What was copied and its copies, to copy them all with the next drag.
+            editor_modes::request(Request::Select {
+                objects: copied.into_iter().chain(made).collect(),
+                add: false,
+                then_move: false,
+            });
+        }
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.scene = None;
+        state.hover = None;
+    }
     if let Some(order) = order {
         // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
-        unsafe { bridge_tool::make(game, editor, order) };
+        if let Some(made) = unsafe { copies::make(game, editor, &order) } {
+            log!("bridge made ({} bricks with mirrored ones)", made.len());
+        }
         // Gathered again, with the new brick.
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         state.scene = None;
@@ -636,6 +658,11 @@ pub unsafe fn keeps_from_game(key: &FName, event: i32) -> bool {
     key_mode::keeps_from_game(&name, event)
 }
 
+/// Whether the wheel's keys lay copies out now (Copy/Array, see [`array_tool`]).
+pub fn takes_array_wheel() -> bool {
+    array_tool::takes_wheel()
+}
+
 /// Whether the type key ([`keybinds::TYPE_LENGTH`]) does something now.
 pub fn takes_typed_keys() -> bool {
     typed_length::is_listening()
@@ -644,11 +671,8 @@ pub fn takes_typed_keys() -> bool {
 /// Whether fast editing drags something now (a resize, a move, a spinner's handle). Game thread
 /// only.
 pub fn is_dragging() -> bool {
-    STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drag
-        .is_some()
+    let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    state.drag.is_some() || state.array.drag.is_some()
 }
 
 /// Takes the mouse's movement while resizing: the camera stays still, and the movement moves the
@@ -661,6 +685,10 @@ fn take_movement(movement: &Movement) -> Handling {
         Err(TryLockError::WouldBlock) => return Handling::Pass,
     };
     let moved = movement.pixels();
+    if let Some(drag) = &mut state.array.drag {
+        drag.pointer.moved(moved);
+        return Handling::Take;
+    }
     if let Some(press) = &mut state.move_press {
         press.pointer.moved(moved);
         return Handling::Take;
@@ -1022,6 +1050,8 @@ struct State {
     /// release).
     bridge: BridgeTool,
     bridge_pressed: bool,
+    /// The Copy/Array submode (see [`array_tool`]).
+    array: ArrayTool,
     /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
     select_held: bool,
     /// [`CHANGES`] when the scene was gathered.
@@ -1036,6 +1066,25 @@ struct State {
     undo_first_click: bool,
     /// Whether a press on a brick that can't be resized was taken (then so is its release).
     idle_pressed: bool,
+}
+
+/// The part of `placed`'s box for `piece` at `point` (in the vehicle): a box's part itself, else the
+/// face of the box nearest the point (a model's or spinner's piece).
+fn box_part(placed: &Placed, piece: Piece, point: Vec3) -> parts::Part {
+    if let Piece::Box(part) = piece {
+        return part;
+    }
+    let local = placed.frame.local(point);
+    let middle = placed.bounds.point([0; 3]);
+    let (axis, side) = (0..3)
+        .map(|axis| {
+            let half = (placed.bounds.extent(axis).abs() / 2.0).max(1e-6);
+            let share = (local[axis] - middle[axis]) / half;
+            (axis, share)
+        })
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap_or((2, 1.0));
+    parts::Part::face(axis, side >= 0.0)
 }
 
 /// The line through the middle of a Bridge's brick along its longest side (in the vehicle): the
@@ -1128,6 +1177,7 @@ impl State {
             notice: None,
             bridge: BridgeTool::new(),
             bridge_pressed: false,
+            array: ArrayTool::new(),
             select_held: false,
             seen_changes: 0,
             last_click: None,
@@ -1146,6 +1196,7 @@ impl State {
         let held = is_fast_editing();
         if !held
             && self.drag.is_none()
+            && self.array.drag.is_none()
             && self.scene.is_none()
             && !self.drawn
             && !self.outlined
@@ -1162,9 +1213,14 @@ impl State {
             // Another editor: that one is gone or not ticking; drop the drag.
             self.drag = None;
         }
+        if let Some(drag) = &self.array.drag
+            && (!drag.editor.is(editor) || !held || editor_modes::submode() != Submode::Array)
+        {
+            self.array.cancel();
+        }
         // SAFETY: per the contract.
         unsafe {
-            if self.drag.is_none() {
+            if self.drag.is_none() && self.array.drag.is_none() {
                 // Gathered again when the editor's mode changes, or the move does (moved bricks
                 // show elsewhere).
                 let wanted = if held { wanted(game, editor) } else { None };
@@ -1227,6 +1283,11 @@ impl State {
             let view = match vehicle {
                 Some(vehicle) if !controller.is_null() => {
                     let mouse = match (&mut self.drag, &self.move_press) {
+                        _ if self.array.drag.is_some() => self
+                            .array
+                            .drag
+                            .as_mut()
+                            .map(|drag| drag.pointer.point(cursor)),
                         (Some(drag), _) => Some(drag.pointer.point(cursor)),
                         // Where it was pressed, until the move's drag starts there.
                         (None, Some(press)) => Some(press.pointer.start()),
@@ -1236,7 +1297,15 @@ impl State {
                 }
                 _ => None,
             };
-            if let Some(drag) = &self.drag {
+            if self.array.drag.is_some() {
+                if !keyboard::is_mouse_button_down() {
+                    // The release went elsewhere (another window).
+                    self.array.release();
+                } else if let (Some(view), Some(scene)) = (&view, &self.scene) {
+                    self.array.follow(scene, view, self.on_models);
+                }
+                self.hover = None;
+            } else if let Some(drag) = &self.drag {
                 if !drag.is_held() {
                     // The release went elsewhere (another window), or it's the line key's: finish
                     // here.
@@ -1806,6 +1875,14 @@ impl State {
         {
             measured.push(Segment::refusal(at, text.to_owned()));
         }
+        if let Some((at, told)) = self.array.told_at()
+            && !told.is_empty()
+        {
+            let mut shown = Segment::face([at, at], None);
+            shown.text = Some(told.to_owned());
+            shown.spot = line_label::Spot::Beside;
+            measured.push(shown);
+        }
         if let Some(notice) = &self.notice {
             if notice.since.elapsed() < NOTICE_SHOWS {
                 let mut shown = Segment::face([notice.at, notice.at], None);
@@ -1854,7 +1931,8 @@ impl State {
         // SAFETY: per the contract.
         let selected = |placed: &Placed| unsafe { is_selected(game, placed) };
         // Bridging, the brick in front: a bridge just made is selected, and would hide others.
-        let bridging = !moving && editor_modes::submode() == Submode::Bridge;
+        let bridging =
+            !moving && matches!(editor_modes::submode(), Submode::Bridge | Submode::Array);
         let pointed = if bridging {
             pick(&|_| false)
         } else {
@@ -2019,6 +2097,19 @@ impl State {
         let Some(hover) = self.hover else {
             return;
         };
+        if editor_modes::submode() == Submode::Array
+            && let Some(scene) = &self.scene
+        {
+            let part = box_part(scene.get(hover.index), hover.piece, hover.point);
+            let text = ways::step_array(&mut self.array.ways, part.dimensions_fixed(), steps);
+            log!("way: {text}");
+            self.notice = Some(Notice {
+                since: Instant::now(),
+                at: hover.point,
+                text,
+            });
+            return;
+        }
         let kind = match (hover.spinner, hover.grip) {
             (Some(_), _) => ways::Kind::Spinner,
             (None, Some(grip)) => match grip.part.dimensions_fixed() {
@@ -2035,6 +2126,65 @@ impl State {
             at: hover.point,
             text,
         });
+    }
+
+    /// In the Copy/Array submode, a press on the hovered brick's piece starts laying copies out from
+    /// it (see [`array_tool`]): of the brick, or of the selection if it's selected. Whether it did.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn press_array(&mut self, game: &Game) -> bool {
+        let (Some(scene), Some(hover)) = (&self.scene, self.hover) else {
+            return false;
+        };
+        let grabbed = scene.get(hover.index);
+        let Some(object) = grabbed.object.get_live() else {
+            return false;
+        };
+        // SAFETY: per the contract; the brick is live.
+        let editor = unsafe { game.bricks.editor_of(object) };
+        if editor.is_null() {
+            return false;
+        }
+        // SAFETY: a live editor (just found).
+        let editor = unsafe { WeakObject::new(editor) };
+        let part = box_part(grabbed, hover.piece, hover.point);
+        // SAFETY: per the contract; the scene's bricks are live while it's kept.
+        let source = |placed: &Placed| {
+            let size = placed
+                .object
+                .get()
+                .filter(|_| placed.scalable)
+                .map(|object| math::widen(unsafe { game.sizes.size(object) }));
+            let half = core::array::from_fn(|axis| placed.bounds.extent(axis).abs() / 2.0);
+            let source = copies::Source {
+                object: placed.object,
+                frame: placed.frame,
+                middle: placed.bounds.point([0; 3]),
+                half,
+                size,
+            };
+            (source, placed.bounds)
+        };
+        // SAFETY: per the contract.
+        let group: Vec<_> = if unsafe { is_selected(game, grabbed) } {
+            scene
+                .bricks()
+                .iter()
+                .filter(|placed| unsafe { is_selected(game, placed) })
+                .map(source)
+                .collect()
+        } else {
+            vec![source(grabbed)]
+        };
+        let started = self
+            .array
+            .press(editor, grabbed, part, hover.point, group, &hover.view);
+        if started {
+            LOG_ARRAY_DRAG.call_once(|| log!("laying copies out (Copy/Array)"));
+            self.face = None;
+        }
+        started
     }
 
     /// In the Move submode, a press on the hovered brick (`add`: with Shift): a click or a move's drag,
@@ -2159,6 +2309,8 @@ impl State {
         }
         match submode {
             Submode::Move if editing => return self.press_to_move(add),
+            // SAFETY: per the contract.
+            Submode::Array if editing => return unsafe { self.press_array(game) },
             Submode::Bridge if editing => {
                 self.bridge_pressed = true;
                 match self.bridge.click() {
@@ -2531,6 +2683,10 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
+        if self.array.drag.is_some() {
+            self.array.release();
+            return true;
+        }
         if core::mem::take(&mut self.bridge_pressed) {
             return true;
         }
@@ -3123,6 +3279,7 @@ impl State {
         if let Some((frame, bounds)) = self.bridge.preview() {
             drawing.see_through_box(&frame, &bounds, draw::BRIDGE);
         }
+        self.array.draw(&mut drawing);
         // The selected spinners' curve shows while nothing else is dragged.
         if self.drag.is_none()
             && self.curve_hover.is_none()

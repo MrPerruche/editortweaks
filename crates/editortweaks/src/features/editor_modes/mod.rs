@@ -78,10 +78,12 @@ pub enum Submode {
     Move,
     /// Clicks on two pieces of bricks make a brick spanning them.
     Bridge,
+    /// Dragging a piece of a brick lays copies of it out.
+    Array,
 }
 
 impl Submode {
-    const ALL: [Self; 3] = [Self::Resize, Self::Move, Self::Bridge];
+    const ALL: [Self; 4] = [Self::Resize, Self::Move, Self::Bridge, Self::Array];
 }
 
 /// Something a feature asks of the editor, done at the editor's next tick with no lock held.
@@ -181,7 +183,7 @@ impl By {
     }
 }
 
-const ACTS: [(&Keybind, Act); 9] = [
+const ACTS: [(&Keybind, Act); 10] = [
     (&keybinds::MODE_FAST_EDITING, Act::Go(Mode::FastEditing)),
     (&keybinds::MODE_SELECT, Act::Go(Mode::Select)),
     (&keybinds::MODE_MOVE, Act::Move),
@@ -191,6 +193,7 @@ const ACTS: [(&Keybind, Act); 9] = [
     (&keybinds::SUBMODE_RESIZE, Act::Sub(Submode::Resize)),
     (&keybinds::SUBMODE_MOVE, Act::Sub(Submode::Move)),
     (&keybinds::SUBMODE_BRIDGE, Act::Sub(Submode::Bridge)),
+    (&keybinds::SUBMODE_ARRAY, Act::Sub(Submode::Array)),
 ];
 
 /// The button of the modes' row for `ACTS[INDEX]`.
@@ -472,6 +475,7 @@ impl Feature for EditorModes {
                 button::<6>(),
                 button::<7>(),
                 button::<8>(),
+                button::<9>(),
             ],
         );
         Ok(())

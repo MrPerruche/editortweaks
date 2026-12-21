@@ -188,8 +188,18 @@ static CONDITIONS: &[Condition] = &[
         holds: |_| brick_resize::is_fast_editing(),
     },
     Condition {
+        keybind: &keybinds::ARRAY_MORE,
+        when: "while laying copies out in Fast Edit's Copy/Array",
+        holds: |_| brick_resize::takes_array_wheel(),
+    },
+    Condition {
+        keybind: &keybinds::ARRAY_FEWER,
+        when: "while laying copies out in Fast Edit's Copy/Array",
+        holds: |_| brick_resize::takes_array_wheel(),
+    },
+    Condition {
         keybind: &keybinds::BOTH_WAYS,
-        when: "while resizing in Fast Edit",
+        when: "while resizing or laying copies out in Fast Edit",
         holds: |_| brick_resize::is_fast_editing() && brick_resize::is_dragging(),
     },
     Condition {

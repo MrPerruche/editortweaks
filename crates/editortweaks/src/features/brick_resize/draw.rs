@@ -163,6 +163,10 @@ pub const PART: Pen = Pen::new(Ink::Accent, 6.0).dotted_behind().filling();
 pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0);
 /// The brick a Bridge click would make (its faces filled, see-through).
 pub const BRIDGE: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind().filling();
+/// Copies an array would make, past the few whose faces are filled (`array_tool`).
+pub const COPY: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind();
+/// Many copies: the engine's thinnest lines, hidden by bricks in front.
+pub const COPY_FAR: Pen = Pen::new(Ink::Accent, 0.0).in_world();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
 pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 5.0).dotted_behind();
