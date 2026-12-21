@@ -447,6 +447,9 @@ fn place(now: Option<&Now>) -> String {
     let mut place = match now.moving {
         Some(Moving::ByGizmo | Moving::Precisely) => "Editor, moving bricks by the gizmo".into(),
         Some(_) => "Editor, moving bricks with the mouse".into(),
+        None if brick_resize::is_fast_editing() => {
+            format!("Editor, Fast Edit mode ({:?})", editor_modes::submode())
+        }
         None => format!("Editor, {:?} mode", editor_modes::current()),
     };
     for (on, name) in [

@@ -128,6 +128,7 @@ mod line_label;
 mod line_tool;
 mod model;
 mod motion;
+mod move_press;
 mod parts;
 mod resize;
 mod scene;
@@ -146,6 +147,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
 use super::editor_buttons::{self, Button, Click, Press};
+use super::editor_modes::{self, Request, Submode};
 use super::keybinds;
 use super::mouse_moves::{self, Handling, Movement, Pointer};
 use super::precise_moves::{self, Place};
@@ -178,6 +180,7 @@ use line_label::{LineLabels, Segment};
 use line_tool::LineTool;
 use model::{BrickModel, Element, Models};
 use motion::{Aim, Grab, Motion, Orientation};
+use move_press::{MovePress, Phase};
 use resize::{Grip, Resize};
 use scene::{Piece, Placed, Scene, View};
 use snap::Snapper;
@@ -259,6 +262,7 @@ static LOG_SPINNER_SHAPE: Once = Once::new();
 static LOG_SPINNER_BOX: Once = Once::new();
 static LOG_CURVE: Once = Once::new();
 static LOG_CURVE_DRAG: Once = Once::new();
+static LOG_MOVE_SUBMODE: Once = Once::new();
 
 /// What a finished resize or spinner change tells the editor changed: places (the brick's location
 /// moves with its size) and a property, as the panel's final edits say. Without the property flag,
@@ -427,8 +431,10 @@ fn on_button(press: &Press) -> bool {
     // SAFETY: an input handler's call, on the game thread.
     unsafe {
         match (press.button, press.click) {
-            (Button::Select, Click::Pressed) => state.press(game),
-            (Button::Select, Click::Released) => state.release(game),
+            (Button::Select, Click::Pressed) => state.press(game, false),
+            // Shift + click: both ways in Resize, adding to the selection in Move.
+            (Button::AddToSelection, Click::Pressed) => state.press(game, true),
+            (Button::Select | Button::AddToSelection, Click::Released) => state.release(game),
             (Button::MoveCamera, click) => state.right_click(click),
             (Button::PivotCamera, click) => state.pivot_click(click),
             // Shift + click and the keys.
@@ -505,6 +511,10 @@ fn take_movement(movement: &Movement) -> Handling {
         Err(TryLockError::WouldBlock) => return Handling::Pass,
     };
     let moved = movement.pixels();
+    if let Some(press) = &mut state.move_press {
+        press.pointer.moved(moved);
+        return Handling::Take;
+    }
     // A press of the line key: moved too far, it's no click.
     state.line_tool.mouse_moved(moved);
     let Some(drag) = &mut state.drag else {
@@ -830,6 +840,11 @@ struct State {
     /// While moving with the snap key held, the hovered brick's own snap point a press would grab
     /// (see [`grabbed`]). Made when first needed, like the line tool's.
     grab_snap: Option<Snapper>,
+    /// A press on a brick in the Move submode, until it's a click or the drag of a move (see
+    /// [`move_press`]).
+    move_press: Option<MovePress>,
+    /// Whether the move's drag going on was started by the Move submode: its end applies the move.
+    commit_after_drag: bool,
 }
 
 // SAFETY: object pointers are only used on the game thread (the mutex just satisfies statics).
@@ -882,6 +897,8 @@ impl State {
             chain_of: None,
             curve_hover: None,
             grab_snap: None,
+            move_press: None,
+            commit_after_drag: false,
         }
     }
 
@@ -959,12 +976,16 @@ impl State {
                     .or_else(|| self.face.as_ref().map(|face| face.vehicle))
                     .or_else(|| self.turn.as_ref().map(|turn| turn.vehicle)),
             };
+            let cursor = (!controller.is_null())
+                .then(|| game.viewport.mouse(controller))
+                .flatten();
             let view = match vehicle {
                 Some(vehicle) if !controller.is_null() => {
-                    let cursor = game.viewport.mouse(controller);
-                    let mouse = match &mut self.drag {
-                        Some(drag) => Some(drag.pointer.point(cursor)),
-                        None => cursor,
+                    let mouse = match (&mut self.drag, &self.move_press) {
+                        (Some(drag), _) => Some(drag.pointer.point(cursor)),
+                        // Where it was pressed, until the move's drag starts there.
+                        (None, Some(press)) => Some(press.pointer.start()),
+                        (None, None) => cursor,
                     };
                     mouse.and_then(|mouse| view(game, controller, mouse, &vehicle))
                 }
@@ -980,6 +1001,7 @@ impl State {
                 }
             } else if let Some(view) = &view {
                 self.point(game, editor, view);
+                self.follow_move_press(game, cursor);
             } else {
                 // The mouse is off the view.
                 self.hover = None;
@@ -989,6 +1011,7 @@ impl State {
             // holding the key counts once).
             if let Some(step) = self.cross_section_keys.pressed()
                 && held
+                && editor_modes::submode() == Submode::Resize
                 && self.drag.is_none()
                 && matches!(self.gathered, Some(Gathered::Editing))
             {
@@ -1017,7 +1040,9 @@ impl State {
             self.chain_of = None;
             return;
         };
-        let selected: Vec<usize> = if matches!(self.gathered, Some(Gathered::Editing)) {
+        let selected: Vec<usize> = if matches!(self.gathered, Some(Gathered::Editing))
+            && editor_modes::submode() == Submode::Resize
+        {
             scene
                 .bricks()
                 .iter()
@@ -1113,6 +1138,12 @@ impl State {
                 Some(Gathered::Moving { mode, now }) => {
                     self.face = None;
                     self.type_length(game, editor, mode, &now);
+                }
+                Some(Gathered::Editing) if editor_modes::submode() == Submode::Move => {
+                    // Nothing to type there.
+                    self.face = None;
+                    self.forget_turn();
+                    typed_length::set_ready(Ready::No);
                 }
                 Some(Gathered::Editing) => {
                     self.forget_turn();
@@ -1537,6 +1568,8 @@ impl State {
             return;
         };
         let moving = matches!(self.gathered, Some(Gathered::Moving { .. }));
+        // Resizing (or shaping spinners): in the editor's default mode, in the Resize submode.
+        let resizing = !moving && editor_modes::submode() == Submode::Resize;
         let vehicle = scene.vehicle;
         let pick = |preferred: &dyn Fn(&Placed) -> bool| {
             // SAFETY: per the contract.
@@ -1573,17 +1606,18 @@ impl State {
             } else {
                 pointed.index
             };
-            let grip = (placed.scalable && !moving)
+            let grip = (placed.scalable && resizing)
                 .then(|| Grip::of(pointed.piece, &placed.bounds, placed.model.as_ref()))
                 .flatten();
-            let spinner = (!moving)
+            let spinner = resizing
                 .then(|| spinner_grip(placed, pointed.piece, pointed.point, view))
                 .flatten();
             Hover {
                 index: pointed.index,
                 nearest,
                 piece: pointed.piece,
-                grabbable: moving
+                // In the Move submode, any brick: it's moved.
+                grabbable: !resizing
                     || grip.is_some()
                     || spinner.is_some_and(|(_, grip)| grip.is_some()),
                 grip,
@@ -1592,7 +1626,7 @@ impl State {
                 view: *view,
             }
         });
-        self.curve_hover = (!moving)
+        self.curve_hover = resizing
             .then(|| {
                 let control = self.chain.as_ref()?.control_under(view)?;
                 Some((control, *view))
@@ -1600,7 +1634,7 @@ impl State {
             .flatten();
         // A spinner's hub (it shows while the spinner is hovered) comes before what's under it:
         // it's often in the empty middle of the ring. The spinner hovered now, or just before.
-        if !moving
+        if resizing
             && let Some(index) = [self.hover.map(|hover| hover.index), previous]
                 .into_iter()
                 .flatten()
@@ -1643,18 +1677,98 @@ impl State {
         own_snap(snapped, hover.index).map(|piece| (piece, snapped))
     }
 
+    /// In the Move submode, a press on the hovered brick (`add`: with Shift): a click or a move's drag,
+    /// told by what the mouse does next (see [`move_press`]). Whether there's a brick to press.
+    fn press_to_move(&mut self, add: bool) -> bool {
+        let (Some(scene), Some(hover)) = (&self.scene, &self.hover) else {
+            return false;
+        };
+        let object = scene.get(hover.index).object;
+        self.move_press = Some(MovePress::new(object, add, hover.view.mouse));
+        true
+    }
+
+    /// Follows a press of the Move submode for a frame (the cursor where it is, if known): once the
+    /// mouse moves away, asks for the brick's selection and the move; once the move shows, starts
+    /// moving from where the press was. Called after [`Self::point`], which found what's under the
+    /// press then.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn follow_move_press(&mut self, game: &Game, cursor: Option<[f32; 2]>) {
+        let Some(press) = &mut self.move_press else {
+            return;
+        };
+        if !keyboard::is_mouse_button_down() {
+            // The release went elsewhere (another window): as a release.
+            // SAFETY: per the contract.
+            unsafe { self.release(game) };
+            return;
+        }
+        match press.phase {
+            Phase::Pressed => {
+                if !press.is_drag(cursor) {
+                    return;
+                }
+                // SAFETY: per the contract.
+                let selected = unsafe { is_selected_object(game, &press.object) };
+                editor_modes::request(Request::Select {
+                    objects: if selected {
+                        Vec::new()
+                    } else {
+                        vec![press.object]
+                    },
+                    add: press.add || selected,
+                    then_move: true,
+                });
+                press.phase = Phase::Starting(Instant::now());
+            }
+            Phase::Starting(_) => {
+                if press.waited_too_long() {
+                    LOG_MOVE_SUBMODE.call_once(|| {
+                        log!("the Move submode's move didn't start in time: the press is dropped")
+                    });
+                    self.move_press = None;
+                    return;
+                }
+                let Some(hover) = self.hover.filter(|hover| {
+                    hover.grabbable && matches!(self.gathered, Some(Gathered::Moving { .. }))
+                }) else {
+                    return;
+                };
+                let press = self.move_press.take();
+                // SAFETY: per the contract.
+                if unsafe { self.press_move(game, hover, HeldBy::Select) } {
+                    if let (Some(drag), Some(press)) = (&mut self.drag, press) {
+                        // Where the mouse went since the press.
+                        drag.pointer = press.pointer;
+                    }
+                    self.commit_after_drag = true;
+                    LOG_MOVE_SUBMODE.call_once(|| log!("moving bricks in the Move submode"));
+                } else {
+                    editor_modes::request(Request::Commit);
+                }
+            }
+        }
+    }
+
     /// Starts a drag on a click with the resize key held over a brick's piece that can be dragged:
     /// resizing a scalable brick, or moving the bricks being moved; whether it did.
     ///
     /// # Safety
     /// Game thread only.
-    unsafe fn press(&mut self, game: &Game) -> bool {
-        if self.drag.is_some() {
+    unsafe fn press(&mut self, game: &Game, add: bool) -> bool {
+        if self.drag.is_some() || self.move_press.is_some() {
             // A drag of the line key is going on: the click would end the move under it.
             return true;
         }
         if !is_fast_editing() {
             return false;
+        }
+        if editor_modes::submode() == Submode::Move
+            && matches!(self.gathered, Some(Gathered::Editing))
+        {
+            return self.press_to_move(add);
         }
         // SAFETY: per the contract.
         let pressed = unsafe {
@@ -1966,6 +2080,19 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
+        if let Some(press) = self.move_press.take() {
+            match press.phase {
+                // A click: selects the brick, as in Select.
+                Phase::Pressed => editor_modes::request(Request::Select {
+                    objects: vec![press.object],
+                    add: press.add,
+                    then_move: false,
+                }),
+                // Let go before the move showed: it ends where it is.
+                Phase::Starting(_) => editor_modes::request(Request::Commit),
+            }
+            return true;
+        }
         match &self.drag {
             None => false,
             Some(drag) if drag.held_by == HeldBy::LineKey => true,
@@ -2021,6 +2148,10 @@ impl State {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        if core::mem::take(&mut self.commit_after_drag) && matches!(drag.action, Action::Move(_)) {
+            // The Move submode's drag: applied as it's let go (one undo step).
+            editor_modes::request(Request::Commit);
+        }
         let changed = match &drag.action {
             Action::Resize(resizing) => resizing.asked != math::narrow(resizing.resize.size),
             Action::Move(moving) => moving.motion != Motion::NONE,

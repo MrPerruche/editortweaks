@@ -68,6 +68,37 @@ impl Mode {
     }
 }
 
+/// The submodes of [`Mode::FastEditing`]: what dragging a brick does there (`brick_resize`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Submode {
+    /// Its faces, edges and corners resize it, a spinner's shape it.
+    Resize,
+    /// It moves, with the selection.
+    Move,
+}
+
+impl Submode {
+    const ALL: [Self; 2] = [Self::Resize, Self::Move];
+}
+
+/// Something a feature asks of the editor, done at the editor's next tick with no lock held.
+pub enum Request {
+    /// Selects `objects` (adding them with `add`); none and not adding: leaves the selection as it
+    /// is. With `then_move`, starts moving the selection after, with the gizmo (the mouse free),
+    /// as the Move button does.
+    Select {
+        objects: Vec<WeakObject>,
+        add: bool,
+        then_move: bool,
+    },
+    /// Applies the move going on, if one is (the game then goes back to the mode it came from).
+    Commit,
+}
+
+// SAFETY: weak pointers, only used on the game thread (the mutex just satisfies statics).
+unsafe impl Send for Request {}
+
 /// What clicks do in a mode of ours, given by the feature it belongs to ([`set_tool`]). Called on
 /// the game thread, with no lock of this module held.
 pub trait Tool: Sync {
@@ -126,6 +157,8 @@ enum Act {
     Move,
     /// While moving bricks, changes how.
     MoveBy(By),
+    /// In Fast Edit, goes to one of its submodes.
+    Sub(Submode),
 }
 
 /// How bricks are moved: the two submodes of the game's move mode.
@@ -146,13 +179,15 @@ impl By {
     }
 }
 
-const ACTS: [(&Keybind, Act); 6] = [
+const ACTS: [(&Keybind, Act); 8] = [
     (&keybinds::MODE_FAST_EDITING, Act::Go(Mode::FastEditing)),
     (&keybinds::MODE_SELECT, Act::Go(Mode::Select)),
     (&keybinds::MODE_MOVE, Act::Move),
     (&keybinds::MODE_ENGINEERING, Act::Go(Mode::Engineering)),
     (&keybinds::MOVE_MOUSE, Act::MoveBy(By::Mouse)),
     (&keybinds::MOVE_GIZMO, Act::MoveBy(By::Gizmo)),
+    (&keybinds::SUBMODE_RESIZE, Act::Sub(Submode::Resize)),
+    (&keybinds::SUBMODE_MOVE, Act::Sub(Submode::Move)),
 ];
 
 /// The button of the modes' row for `ACTS[INDEX]`.
@@ -189,6 +224,10 @@ static STATE: Mutex<State> = Mutex::new(State::new());
 static CURRENT: AtomicU8 = AtomicU8::new(Mode::Select as u8);
 /// What the button clicked last does, until the editor's next tick.
 static PRESSED: Mutex<Option<Act>> = Mutex::new(None);
+/// Fast Edit's submode, kept while the game runs.
+static SUBMODE: AtomicU8 = AtomicU8::new(Submode::Resize as u8);
+/// What features asked for, until the editor's next tick.
+static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 
 struct State {
     /// The editor the rest is about.
@@ -264,16 +303,18 @@ impl Now {
             Act::Go(mode) => is_offered(mode),
             Act::Move => self.game.moves.is_some(),
             Act::MoveBy(_) => self.game.moves.is_some() && self.moving.is_some(),
+            Act::Sub(_) => current() == Mode::FastEditing && self.moving.is_none(),
         }
     }
 
     /// Whether `act` can be done now.
     fn can(&self, act: Act) -> bool {
         let Some(moves) = &self.game.moves else {
-            return self.idle && matches!(act, Act::Go(_));
+            return self.idle && matches!(act, Act::Go(_) | Act::Sub(_));
         };
         match act {
             Act::Go(_) => self.idle || self.moving.is_some(),
+            Act::Sub(_) => self.idle,
             Act::MoveBy(_) => self.moving.is_some(),
             // SAFETY: the live editor, on the game thread.
             Act::Move => {
@@ -289,6 +330,7 @@ impl Now {
             Act::Go(mode) => self.moving.is_none() && mode == current(),
             Act::Move => self.moving.is_some(),
             Act::MoveBy(by) => self.moving.and_then(By::of) == Some(by),
+            Act::Sub(submode) => submode == self::submode(),
         }
     }
 
@@ -306,6 +348,11 @@ impl Now {
         }
         if let Act::Go(mode) = act {
             ask(mode);
+        }
+        if let Act::Sub(submode) = act {
+            SUBMODE.store(submode as u8, Ordering::Relaxed);
+            log!("Fast Edit submode: {submode:?}");
+            return;
         }
         let Some(moves) = &self.game.moves else {
             return;
@@ -345,6 +392,23 @@ pub fn current() -> Mode {
         .into_iter()
         .find(|&mode| mode as u8 == current)
         .unwrap_or(Mode::Select)
+}
+
+/// Fast Edit's submode (kept while in other modes).
+pub fn submode() -> Submode {
+    let submode = SUBMODE.load(Ordering::Relaxed);
+    Submode::ALL
+        .into_iter()
+        .find(|&each| each as u8 == submode)
+        .unwrap_or(Submode::Resize)
+}
+
+/// Asks for `request` at the editor's next tick.
+pub fn request(request: Request) {
+    REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(request);
 }
 
 /// Whether the mode that's on is about bricks: tools selecting or editing them work only then.
@@ -399,7 +463,7 @@ impl Feature for EditorModes {
         brick_editor::after_tick(after_tick)?;
         editor_menu::set_mode_row(
             &[button::<0>(), button::<1>(), button::<2>(), button::<3>()],
-            &[button::<4>(), button::<5>()],
+            &[button::<4>(), button::<5>(), button::<6>(), button::<7>()],
         );
         Ok(())
     }
@@ -503,6 +567,11 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
         // SAFETY: per the contract, no lock is held.
         unsafe { now.act(act) };
     }
+    let requests = core::mem::take(&mut *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner));
+    for request in requests {
+        // SAFETY: per the contract, no lock is held.
+        unsafe { answer(game, editor, request) };
+    }
 
     // SAFETY: per the contract.
     let mode_object = unsafe { game.modes.default_mode(editor) };
@@ -552,6 +621,44 @@ unsafe fn tick(game: &Game, editor: *mut UObjectBase) {
     let look = Now::get().map(|now| now.look());
     if look != core::mem::replace(&mut self::state().row, look) {
         editor_menu::refresh_bottom_bar();
+    }
+}
+
+/// Does what a feature asked for (see [`Request`]).
+///
+/// # Safety
+/// `editor` must be the live editor, from its tick. Game thread only, holding no lock.
+unsafe fn answer(game: &Game, editor: *mut UObjectBase, request: Request) {
+    match request {
+        Request::Select {
+            objects,
+            add,
+            then_move,
+        } => {
+            let objects: Vec<_> = objects.iter().filter_map(WeakObject::get_live).collect();
+            // SAFETY: per the contract.
+            let Some(mode_object) = (unsafe { game.modes.default_mode(editor) }) else {
+                return;
+            };
+            if !objects.is_empty() || !add {
+                // SAFETY: per the contract; the mode object is the editor's default mode, the
+                // objects live ones of the editor.
+                unsafe { game.selector.select(mode_object, &objects, add) };
+            }
+            if then_move && let Some(now) = Now::get() {
+                // SAFETY: per the contract.
+                unsafe { now.act(Act::Move) };
+            }
+        }
+        Request::Commit => {
+            if let (Some(now), Some(moves)) = (Now::get(), &game.moves)
+                && now.moving.is_some()
+            {
+                // SAFETY: per the contract.
+                let ran = unsafe { moves.commit.run(editor) };
+                log!("move applied for Fast Edit: {ran:?}");
+            }
+        }
     }
 }
 
