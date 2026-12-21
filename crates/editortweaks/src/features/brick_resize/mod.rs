@@ -128,6 +128,7 @@
 //! move mode its own place (`super::precise_moves::place_move`): the game then moves the selection,
 //! its mirror mode counterparts and the gizmo, and commits the move itself.
 
+mod bridge_tool;
 mod draw;
 mod geometry;
 mod hinge;
@@ -176,12 +177,14 @@ use crate::game::move_mode::{self, Move, MoveMode};
 use crate::game::scalable_brick::BrickSizes;
 use crate::game::spinner::{Spinners, Values};
 use crate::game::spinner_profiles::SpinnerProfiles;
+use crate::game::vehicle_archive::{self, VehicleArchive};
 use crate::game::viewport::{self, Viewport};
 use crate::game::weak_object::WeakObject;
 use crate::math;
 use crate::platform::keyboard;
 use crate::prelude::*;
 
+use bridge_tool::{Anchor, BridgeTool};
 use draw::{Drawing, PixelSize};
 use geometry::{Bounds, Frame, Ray, Vec3};
 use hinge::Hinge;
@@ -317,6 +320,9 @@ struct Game {
     /// The game's snapping toggle (`Action_ToggleSnapping`, Space in the other modes), for
     /// [`keybinds::GAME_SNAPPING`]; without it that key does nothing.
     game_snapping: Option<EditorAction>,
+    /// Saving and loading bricks, to make bridges' (see [`bridge_tool`]); without it, the Bridge
+    /// submode makes nothing.
+    archive: Option<VehicleArchive>,
 }
 
 impl Feature for BrickResize {
@@ -376,6 +382,7 @@ fn engine_init() -> Result<(), String> {
             EditorAction::find("Action_ToggleSnapping"),
             "the game snapping key does nothing in Fast Edit",
         ),
+        archive: optional(vehicle_archive::find(), "the Bridge submode makes nothing"),
     };
     let _ = GAME.set(game);
     mouse_moves::listen(take_movement)?;
@@ -399,9 +406,20 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     };
     // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
     unsafe { game_snapping_key(game, editor) };
-    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: `editor` is the live editor ticking, on the game thread.
-    unsafe { state.tick(game, editor) };
+    let order = {
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `editor` is the live editor ticking, on the game thread.
+        unsafe { state.tick(game, editor) };
+        state.bridge.order.take()
+    };
+    if let Some(order) = order {
+        // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
+        unsafe { bridge_tool::make(game, editor, order) };
+        // Gathered again, with the new brick.
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.scene = None;
+        state.hover = None;
+    }
 }
 
 /// Whether the game snapping key was held at the last frame.
@@ -861,6 +879,10 @@ struct State {
     /// How each kind of piece drags (see [`ways`]), and the notice telling the way just chosen.
     ways: Ways,
     notice: Option<Notice>,
+    /// The Bridge submode (see [`bridge_tool`]), and whether its press was taken (then so is its
+    /// release).
+    bridge: BridgeTool,
+    bridge_pressed: bool,
 }
 
 /// A short text at a point of a brick (in the vehicle), since when: the way just chosen.
@@ -929,6 +951,8 @@ impl State {
                 edge: EdgeWay::Resize,
             },
             notice: None,
+            bridge: BridgeTool::new(),
+            bridge_pressed: false,
         }
     }
 
@@ -1033,6 +1057,7 @@ impl State {
                 self.point(game, editor, view);
                 self.follow_move_press(game, cursor);
                 self.switch_way();
+                self.point_bridge(game);
             } else {
                 // The mouse is off the view.
                 self.hover = None;
@@ -1169,7 +1194,7 @@ impl State {
                     self.face = None;
                     self.type_length(game, editor, mode, &now);
                 }
-                Some(Gathered::Editing) if editor_modes::submode() == Submode::Move => {
+                Some(Gathered::Editing) if editor_modes::submode() != Submode::Resize => {
                     // Nothing to type there.
                     self.face = None;
                     self.forget_turn();
@@ -1624,7 +1649,13 @@ impl State {
         };
         // SAFETY: per the contract.
         let selected = |placed: &Placed| unsafe { is_selected(game, placed) };
-        let pointed = pick(&selected);
+        // Bridging, the brick in front: a bridge just made is selected, and would hide others.
+        let bridging = !moving && editor_modes::submode() == Submode::Bridge;
+        let pointed = if bridging {
+            pick(&|_| false)
+        } else {
+            pick(&selected)
+        };
         let on_models = self.on_models;
         let previous = self.hover.map(|hover| hover.index);
         self.hover = pointed.map(|mut pointed| {
@@ -1715,6 +1746,40 @@ impl State {
         let hover = self.hover?;
         let snapped = self.grab_snap.as_ref()?.snapped()?;
         own_snap(snapped, hover.index).map(|piece| (piece, snapped))
+    }
+
+    /// In the Bridge submode, the piece of a box under the mouse is the bridge's second one (see
+    /// [`bridge_tool`]); out of it, the pieces are forgotten.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn point_bridge(&mut self, game: &Game) {
+        let editing = matches!(self.gathered, Some(Gathered::Editing));
+        if !editing || editor_modes::submode() != Submode::Bridge {
+            self.bridge.forget();
+            return;
+        }
+        let anchor = match (&self.scene, self.hover) {
+            (
+                Some(scene),
+                Some(Hover {
+                    index,
+                    piece: Piece::Box(part),
+                    ..
+                }),
+            ) => {
+                let placed = scene.get(index);
+                // SAFETY: per the contract; the scene's bricks are live while it's kept.
+                let size = placed
+                    .object
+                    .get()
+                    .filter(|_| placed.scalable)
+                    .map(|object| unsafe { math::widen(game.sizes.size(object)) });
+                Some(Anchor::new(placed, part, size))
+            }
+            _ => None,
+        };
+        self.bridge.point(anchor);
     }
 
     /// The ways' keys turned over a piece (see [`ways`]): the next way for its kind, told by a notice
@@ -1833,10 +1898,23 @@ impl State {
         if !is_fast_editing() {
             return false;
         }
-        if editor_modes::submode() == Submode::Move
-            && matches!(self.gathered, Some(Gathered::Editing))
-        {
-            return self.press_to_move(add);
+        let editing = matches!(self.gathered, Some(Gathered::Editing));
+        match editor_modes::submode() {
+            Submode::Move if editing => return self.press_to_move(add),
+            Submode::Bridge if editing => {
+                self.bridge_pressed = true;
+                if let Some(text) = self.bridge.click() {
+                    log!("bridge: {text}");
+                    let at = self.hover.map_or([0.0; 3], |hover| hover.point);
+                    self.notice = Some(Notice {
+                        since: Instant::now(),
+                        at,
+                        text: text.into(),
+                    });
+                }
+                return true;
+            }
+            _ => {}
         }
         // SAFETY: per the contract.
         let pressed = unsafe {
@@ -2151,6 +2229,9 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
+        if core::mem::take(&mut self.bridge_pressed) {
+            return true;
+        }
         if let Some(press) = self.move_press.take() {
             match press.phase {
                 // A click: selects the brick, as in Select.
@@ -2551,6 +2632,13 @@ impl State {
                 }
                 (false, Piece::Box(_)) => {}
             }
+        }
+        // The Bridge submode's first piece, and the brick a click would make.
+        if let Some(first) = &self.bridge.first {
+            drawing.part(&first.frame, &first.bounds, first.part, draw::TARGET);
+        }
+        if let Some((frame, bounds)) = self.bridge.preview() {
+            drawing.outline(&frame, &bounds, draw::TARGET_BOX);
         }
         // The selected spinners' curve shows while nothing else is dragged.
         if self.drag.is_none()

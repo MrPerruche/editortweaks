@@ -402,6 +402,15 @@ pub static SUBMODE_MOVE: Keybind = Keybind::bar(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_MoveSelection.T_MoveSelection"),
 );
 
+/// In Fast Edit: a click on a piece of a brick, then on another, makes a brick spanning them
+/// (`brick_resize::bridge_tool`).
+pub static SUBMODE_BRIDGE: Keybind = Keybind::bar(
+    "EditorTweaks_SubmodeBridge",
+    "Bridge",
+    "Click a corner, edge or face of a brick, then one of another: a new brick spans them (R: the next way).",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Add.T_Add"),
+);
+
 /// Goes to the editor mode for how the vehicle works, which has nothing of its own yet
 /// (`editor_modes`). No key by default.
 pub static MODE_ENGINEERING: Keybind = Keybind::bar(
@@ -435,6 +444,7 @@ static SECTIONS: [Section; 7] = [
             &MOVE_GIZMO,
             &SUBMODE_RESIZE,
             &SUBMODE_MOVE,
+            &SUBMODE_BRIDGE,
         ],
     },
     Section {

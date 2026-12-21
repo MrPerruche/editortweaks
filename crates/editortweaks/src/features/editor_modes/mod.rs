@@ -76,10 +76,12 @@ pub enum Submode {
     Resize,
     /// It moves, with the selection.
     Move,
+    /// Clicks on two pieces of bricks make a brick spanning them.
+    Bridge,
 }
 
 impl Submode {
-    const ALL: [Self; 2] = [Self::Resize, Self::Move];
+    const ALL: [Self; 3] = [Self::Resize, Self::Move, Self::Bridge];
 }
 
 /// Something a feature asks of the editor, done at the editor's next tick with no lock held.
@@ -179,7 +181,7 @@ impl By {
     }
 }
 
-const ACTS: [(&Keybind, Act); 8] = [
+const ACTS: [(&Keybind, Act); 9] = [
     (&keybinds::MODE_FAST_EDITING, Act::Go(Mode::FastEditing)),
     (&keybinds::MODE_SELECT, Act::Go(Mode::Select)),
     (&keybinds::MODE_MOVE, Act::Move),
@@ -188,6 +190,7 @@ const ACTS: [(&Keybind, Act); 8] = [
     (&keybinds::MOVE_GIZMO, Act::MoveBy(By::Gizmo)),
     (&keybinds::SUBMODE_RESIZE, Act::Sub(Submode::Resize)),
     (&keybinds::SUBMODE_MOVE, Act::Sub(Submode::Move)),
+    (&keybinds::SUBMODE_BRIDGE, Act::Sub(Submode::Bridge)),
 ];
 
 /// The button of the modes' row for `ACTS[INDEX]`.
@@ -463,7 +466,13 @@ impl Feature for EditorModes {
         brick_editor::after_tick(after_tick)?;
         editor_menu::set_mode_row(
             &[button::<0>(), button::<1>(), button::<2>(), button::<3>()],
-            &[button::<4>(), button::<5>(), button::<6>(), button::<7>()],
+            &[
+                button::<4>(),
+                button::<5>(),
+                button::<6>(),
+                button::<7>(),
+                button::<8>(),
+            ],
         );
         Ok(())
     }

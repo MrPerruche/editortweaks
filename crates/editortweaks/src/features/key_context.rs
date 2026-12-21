@@ -194,8 +194,12 @@ static CONDITIONS: &[Condition] = &[
     },
     Condition {
         keybind: &keybinds::NEXT_ORIENTATION,
-        when: "while fast editing moved bricks",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_some(),
+        when: "while fast editing moved bricks, or in the Bridge submode",
+        holds: |now| {
+            brick_resize::is_fast_editing()
+                && (now.moving.is_some()
+                    || editor_modes::submode() == editor_modes::Submode::Bridge)
+        },
     },
     Condition {
         keybind: &keybinds::NEXT_SPINNER_VARIANT,

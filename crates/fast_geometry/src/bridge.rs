@@ -369,6 +369,51 @@ fn face_corner(face: &Face, point: Vec3, profile: Profile) -> Result<Vec<Span>, 
     ])
 }
 
+/// The cross-section of a brick with box `extents` (any order): its middle extent wide, its
+/// smallest thick.
+pub fn profile_of(extents: Vec3) -> Profile {
+    let mut sorted = extents.map(f64::abs);
+    sorted.sort_by(f64::total_cmp);
+    Profile {
+        width: sorted[1],
+        thickness: sorted[0],
+    }
+}
+
+/// A [`Span`] as a brick with box `extents` (along its own X, Y, Z) is placed to fill it: its
+/// longest axis along the span's length, its middle one across, its smallest through the
+/// thickness, so that a brick keeping one of its sizes (a plate's thickness, say) keeps it.
+#[derive(Clone, Copy, Debug)]
+pub struct Fit {
+    /// Where the brick's own X, Y and Z go: length 1, square to each other, Z = X × Y.
+    pub axes: [Vec3; 3],
+    /// Its extents along its own X, Y and Z (positive).
+    pub extents: Vec3,
+    /// The rotation turning the unit axes into `axes` (`[x, y, z, w]`).
+    pub rotation: [f64; 4],
+}
+
+pub fn fit(span: &Span, extents: Vec3) -> Fit {
+    // The brick's axes, longest first (the first of equal ones first).
+    let mut order = [0, 1, 2];
+    order.sort_by(|&a, &b| extents[b].abs().total_cmp(&extents[a].abs()));
+    let mut axes = [[0.0; 3]; 3];
+    let mut sized = [0.0; 3];
+    for (rank, &axis) in order.iter().enumerate() {
+        axes[axis] = span.axes[rank];
+        sized[axis] = span.extents[rank];
+    }
+    // A box is the same turned over: flip the width to keep the axes right-handed.
+    if dot(cross(axes[0], axes[1]), axes[2]) < 0.0 {
+        axes[order[1]] = scale(axes[order[1]], -1.0);
+    }
+    Fit {
+        axes,
+        extents: sized,
+        rotation: crate::rotation::from_axes(axes[0], axes[1], axes[2]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +736,55 @@ mod tests {
         let edge = [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0]];
         let result = bridges(&Piece::Face(floor), &Piece::Edge(edge), PROFILE, &[]);
         assert_eq!(result.unwrap_err(), NoBridge::NotYet);
+    }
+
+    #[test]
+    fn the_profile_is_the_two_smaller_extents() {
+        let profile = profile_of([4.0, -30.0, 10.0]);
+        assert!(near(profile.width, 10.0) && near(profile.thickness, 4.0));
+    }
+
+    #[test]
+    fn a_fit_keeps_a_plate_flat() {
+        // A plate 30 x 10 x 1.2 (thin along Z) fills a plank 50 long, 20 wide, 4 thick.
+        let span = span(
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [50.0, 20.0, 4.0],
+            true,
+        );
+        let fit = fit(&span, [30.0, 10.0, 1.2]);
+        assert!(is_basis(fit.axes[0], fit.axes[1], fit.axes[2], 1e-9));
+        assert_eq!(fit.extents, [50.0, 20.0, 4.0]);
+        assert!(close(fit.axes[0], [0.0, 1.0, 0.0]));
+        assert!(close(fit.axes[2], span.axes[2]));
+        let rotation = fit.rotation;
+        for axis in 0..3 {
+            let mut unit = [0.0; 3];
+            unit[axis] = 1.0;
+            assert!(close(
+                crate::rotation::rotate(rotation, unit),
+                fit.axes[axis]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_fit_of_a_brick_long_along_z_stays_right_handed() {
+        // Longest along Z, then X, then Y: an odd order of axes.
+        let span = span(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [40.0, 12.0, 6.0],
+            true,
+        );
+        let fit = fit(&span, [10.0, 5.0, 30.0]);
+        assert!(is_basis(fit.axes[0], fit.axes[1], fit.axes[2], 1e-9));
+        assert_eq!(fit.extents, [12.0, 6.0, 40.0]);
+        assert!(close(fit.axes[2], [1.0, 0.0, 0.0]));
+        // The width (its X) may be flipped; it still lies across.
+        assert!(near(fit.axes[0][1].abs(), 1.0));
     }
 }
