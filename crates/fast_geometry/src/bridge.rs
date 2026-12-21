@@ -10,6 +10,7 @@
 //! | edge, corner | a plank hinged on the edge, reaching the corner with its far end, on either side |
 //! | face, face facing it | a spacer filling the gap, as wide as they overlap |
 //! | face, corner | a pillar standing on the face, its top's middle at the corner |
+//! | face, edge flat to it | a wall standing on the face, the edge along its top: in the middle or along either side |
 //!
 //! Every [`Span`] says whether it's exact: whether it meets the pieces themselves rather than the
 //! lines through them, or the faces' overlap rather than nothing. The caller shows the first and
@@ -70,8 +71,8 @@ pub enum NoBridge {
     Touching,
     /// Faces that don't face each other, or don't overlap.
     NotFacing,
-    /// A pair not handled yet (a face and an edge).
-    NotYet,
+    /// At an angle a box can't fill flush (tilted faces, an edge not flat to a face): a wedge's.
+    Tilted,
 }
 
 /// The bridges from `from` to `to`: the best first. `hints` are directions a strut's sides may
@@ -93,9 +94,8 @@ pub fn bridges(
         (Piece::Face(a), Piece::Face(b)) => face_face(a, b),
         (Piece::Face(face), Piece::Corner(point)) => face_corner(face, *point, profile),
         (Piece::Corner(point), Piece::Face(face)) => reversed(face_corner(face, *point, profile)),
-        (Piece::Face(_), Piece::Edge(_)) | (Piece::Edge(_), Piece::Face(_)) => {
-            Err(NoBridge::NotYet)
-        }
+        (Piece::Face(face), Piece::Edge(edge)) => face_edge(face, *edge, profile),
+        (Piece::Edge(edge), Piece::Face(face)) => reversed(face_edge(face, *edge, profile)),
     }
 }
 
@@ -314,7 +314,7 @@ fn edge_corner(
 
 fn face_face(a: &Face, b: &Face) -> Result<Vec<Span>, NoBridge> {
     if dot(a.normal, b.normal) > -(1.0 - PARALLEL * PARALLEL / 2.0) {
-        return Err(NoBridge::NotYet);
+        return Err(NoBridge::Tilted);
     }
     let gap = dot(sub(b.center, a.center), a.normal);
     if gap <= SAME {
@@ -353,6 +353,41 @@ fn face_face(a: &Face, b: &Face) -> Result<Vec<Span>, NoBridge> {
     );
     let extents = [gap, along_y.1 - along_y.0, along_z.1 - along_z.0];
     Ok(vec![span(center, x, y, extents, exact)])
+}
+
+/// A wall standing on the face, its top reaching the edge (which must lie flat to the face): the
+/// edge along the middle of its top, or along either of its top's edges.
+fn face_edge(face: &Face, edge: [Vec3; 2], profile: Profile) -> Result<Vec<Span>, NoBridge> {
+    let along = sub(edge[1], edge[0]);
+    let length = vector::length(along);
+    let y = normalized(along).ok_or(NoBridge::Touching)?;
+    if dot(y, face.normal).abs() > PARALLEL {
+        return Err(NoBridge::Tilted);
+    }
+    let middle = scale(add(edge[0], edge[1]), 0.5);
+    let height = dot(sub(middle, face.center), face.normal);
+    if height <= SAME {
+        return Err(NoBridge::Touching);
+    }
+    let x = face.normal;
+    // Square to the normal exactly (the edge may be off flat by the tolerance).
+    let y = normalized(across(y, x)).ok_or(NoBridge::Tilted)?;
+    let z = cross(x, y);
+    let foot = sub(middle, scale(x, height));
+    let on_face = |point: Vec3| {
+        (0..2).all(|axis| {
+            dot(sub(point, face.center), face.axes[axis]).abs() <= face.half[axis] + SAME
+        })
+    };
+    let extents = [height, length, profile.thickness];
+    Ok([0.0, 1.0, -1.0]
+        .into_iter()
+        .map(|side| {
+            let shift = scale(z, side * profile.thickness / 2.0);
+            let center = add(sub(middle, scale(x, height / 2.0)), shift);
+            span(center, x, y, extents, on_face(add(foot, shift)))
+        })
+        .collect())
 }
 
 fn face_corner(face: &Face, point: Vec3, profile: Profile) -> Result<Vec<Span>, NoBridge> {
@@ -692,7 +727,7 @@ mod tests {
             [5.0, 5.0],
         );
         let bridge = |b: Face| bridges(&Piece::Face(a), &Piece::Face(b), PROFILE, &[]);
-        assert_eq!(bridge(tilted).unwrap_err(), NoBridge::NotYet);
+        assert_eq!(bridge(tilted).unwrap_err(), NoBridge::Tilted);
         assert_eq!(bridge(behind).unwrap_err(), NoBridge::NotFacing);
         assert_eq!(bridge(apart).unwrap_err(), NoBridge::NotFacing);
     }
@@ -726,16 +761,62 @@ mod tests {
     }
 
     #[test]
-    fn a_face_and_an_edge_are_not_handled_yet() {
+    fn a_wall_from_a_face_to_an_edge() {
+        let floor = face(
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [50.0, 50.0],
+        );
+        let edge = [[0.0, -10.0, 30.0], [0.0, 10.0, 30.0]];
+        let spans = bridges(&Piece::Face(floor), &Piece::Edge(edge), PROFILE, &[]).unwrap();
+        check_axes(&spans);
+        assert_eq!(spans.len(), 3);
+        // The edge along the middle of the top, then along either side of it.
+        for (span, off) in spans.iter().zip([0.0, 2.0, 2.0]) {
+            assert!(span.exact);
+            assert_eq!(span.extents, [30.0, 20.0, PROFILE.thickness]);
+            for end in edge {
+                let local = local(span, end);
+                assert!(near(local[0], 15.0), "{local:?}");
+                assert!(near(local[1].abs(), 10.0), "{local:?}");
+                assert!(near(local[2].abs(), off), "{local:?}");
+            }
+        }
+        assert!(close(spans[0].center, [0.0, 0.0, 15.0]));
+        // Reversed: the same boxes.
+        let back = bridges(&Piece::Edge(edge), &Piece::Face(floor), PROFILE, &[]).unwrap();
+        check_axes(&back);
+        assert!(close(back[0].center, spans[0].center));
+    }
+
+    #[test]
+    fn an_edge_must_lie_flat_above_the_face() {
         let floor = face(
             [0.0; 3],
             [0.0, 0.0, 1.0],
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             [5.0, 5.0],
         );
-        let edge = [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0]];
-        let result = bridges(&Piece::Face(floor), &Piece::Edge(edge), PROFILE, &[]);
-        assert_eq!(result.unwrap_err(), NoBridge::NotYet);
+        let sloped = [[0.0, 0.0, 10.0], [10.0, 0.0, 20.0]];
+        let result = bridges(&Piece::Face(floor), &Piece::Edge(sloped), PROFILE, &[]);
+        assert_eq!(result.unwrap_err(), NoBridge::Tilted);
+        let below = [[0.0, 0.0, -10.0], [10.0, 0.0, -10.0]];
+        let result = bridges(&Piece::Face(floor), &Piece::Edge(below), PROFILE, &[]);
+        assert_eq!(result.unwrap_err(), NoBridge::Touching);
+    }
+
+    #[test]
+    fn a_wall_beside_the_face_is_not_exact() {
+        let floor = face(
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [5.0, 5.0],
+        );
+        let edge = [[40.0, 0.0, 10.0], [40.0, 10.0, 10.0]];
+        let spans = bridges(&Piece::Face(floor), &Piece::Edge(edge), PROFILE, &[]).unwrap();
+        assert!(spans.iter().all(|span| !span.exact));
     }
 
     #[test]

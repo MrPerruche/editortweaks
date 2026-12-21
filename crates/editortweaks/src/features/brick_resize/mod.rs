@@ -1759,27 +1759,33 @@ impl State {
             self.bridge.forget();
             return;
         }
-        let anchor = match (&self.scene, self.hover) {
-            (
-                Some(scene),
-                Some(Hover {
-                    index,
-                    piece: Piece::Box(part),
-                    ..
-                }),
-            ) => {
-                let placed = scene.get(index);
-                // SAFETY: per the contract; the scene's bricks are live while it's kept.
-                let size = placed
-                    .object
-                    .get()
-                    .filter(|_| placed.scalable)
-                    .map(|object| unsafe { math::widen(game.sizes.size(object)) });
-                Some(Anchor::new(placed, part, size))
-            }
-            _ => None,
+        let Some(scene) = &self.scene else {
+            self.bridge.point(None, None);
+            return;
         };
-        self.bridge.point(anchor);
+        // SAFETY: per the contract; the scene's bricks are live while it's kept.
+        let size_of = |placed: &Placed| {
+            let object = placed.object.get().filter(|_| placed.scalable)?;
+            Some(math::widen(unsafe { game.sizes.size(object) }))
+        };
+        let anchor = self.hover.and_then(|hover| {
+            let placed = scene.get(hover.index);
+            Anchor::new(placed, hover.piece, size_of(placed))
+        });
+        // Neither brick resizable: a resizable brick selected is copied instead.
+        let selected = self
+            .bridge
+            .needs_selected(anchor.as_ref())
+            .then(|| {
+                scene.bricks().iter().find_map(|placed| {
+                    // SAFETY: per the contract.
+                    let selected = placed.scalable && unsafe { is_selected(game, placed) };
+                    let face = Piece::Box(parts::Part::face(2, true));
+                    selected.then(|| Anchor::new(placed, face, size_of(placed)))?
+                })
+            })
+            .flatten();
+        self.bridge.point(anchor, selected);
     }
 
     /// The ways' keys turned over a piece (see [`ways`]): the next way for its kind, told by a notice
@@ -2635,7 +2641,7 @@ impl State {
         }
         // The Bridge submode's first piece, and the brick a click would make.
         if let Some(first) = &self.bridge.first {
-            drawing.part(&first.frame, &first.bounds, first.part, draw::TARGET);
+            first.draw(&mut drawing, draw::TARGET);
         }
         if let Some((frame, bounds)) = self.bridge.preview() {
             drawing.outline(&frame, &bounds, draw::TARGET_BOX);

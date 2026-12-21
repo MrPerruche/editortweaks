@@ -5,14 +5,17 @@
 //! next way to make it (rolled, on the other side). The ways come from `fast_geometry::bridge`.
 //!
 //! The new brick is a copy of the first resizable brick of the two (its class, color and other
-//! properties), sized and placed to fill the bridge: its longest axis along it, its thinnest
-//! through it (see `bridge::fit`), as thick and wide as it is where the pieces leave that free.
-//! It's made as coop receives bricks: the brick saved as a vehicle of its own and loaded back,
-//! added to the vehicle, then resized and placed, all one editor operation (one undo step; in a
-//! coop session, sent as any new brick). It ends up the selection, as pasted bricks do.
+//! properties), else of a resizable brick selected (neither resizable and none selected: nothing,
+//! told), sized and placed to fill the bridge: its longest axis along it, its thinnest through it
+//! (see `bridge::fit`), as thick and wide as it is where the pieces leave that free. It's made as
+//! coop receives bricks: the brick saved as a vehicle of its own and loaded back, added to the
+//! vehicle, then resized and placed, all one editor operation (one undo step; in a coop session,
+//! sent as any new brick). With mirror mode on, a second copy goes at its mirror image (unless the
+//! bridge is its own mirror image, across the plane), which the game pairs with it. The new bricks
+//! end up the selection, as pasted bricks do.
 //!
-//! Not yet: counterparts in mirror mode, model and spinner pieces (only boxes'), and a face to an
-//! edge.
+//! With models on, the model's pieces count: a vertex as a corner, an edge as an edge, a face as
+//! the rectangle around it. Not yet: tilted faces and edges at an angle to a face (a wedge's).
 
 use std::collections::HashSet;
 
@@ -20,10 +23,12 @@ use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::bridge::{self, Face, NoBridge, Span};
 
 use super::Game;
+use super::draw::{self, Drawing};
 use super::geometry::{Bounds, Frame, Vec3};
-use super::parts::Part;
-use super::scene::Placed;
+use super::model::{BrickModel, Element};
+use super::scene::{Piece, Placed};
 use crate::features::keybinds;
+use crate::features::precise_moves;
 use crate::game::brick_editor;
 use crate::game::weak_object::WeakObject;
 use crate::math::{self, Quat};
@@ -33,10 +38,12 @@ use crate::prelude::*;
 #[derive(Clone)]
 pub struct Anchor {
     pub object: WeakObject,
-    pub part: Part,
-    /// Its brick's place and box then.
+    /// The piece, as the scene has it (to draw it).
+    pub shown: Piece,
+    /// Its brick's place, box and model then.
     pub frame: Frame,
     pub bounds: Bounds,
+    model: Option<BrickModel>,
     /// Its brick's `BrickSize`, if it has one.
     pub size: Option<Vec3>,
     pub piece: bridge::Piece,
@@ -45,29 +52,53 @@ pub struct Anchor {
 }
 
 impl Anchor {
-    /// `part` of `placed`, `size` its `BrickSize` if it's scalable.
-    pub fn new(placed: &Placed, part: Part, size: Option<Vec3>) -> Self {
+    /// `shown` of `placed`, `size` its `BrickSize` if it's scalable. `None` for a spinner's own
+    /// pieces (not bridged yet).
+    pub fn new(placed: &Placed, shown: Piece, size: Option<Vec3>) -> Option<Self> {
         let (frame, bounds) = (placed.frame, placed.bounds);
+        let model = match shown {
+            Piece::Model(_) => Some(placed.model.clone()?),
+            _ => None,
+        };
+        let (piece, at) = match shown {
+            Piece::Box(part) => {
+                let at = frame.point(bounds.point(part.sides));
+                (box_piece(&frame, &bounds, part), at)
+            }
+            Piece::Model(element) => model_piece(&frame, model.as_ref()?, element)?,
+            Piece::Spinner(_) => return None,
+        };
         let middle = frame.point(bounds.point([0; 3]));
-        let at = frame.point(bounds.point(part.sides));
-        Self {
+        Some(Self {
             object: placed.object,
-            part,
+            shown,
             frame,
             bounds,
+            model,
             size: size.filter(|_| placed.scalable),
-            piece: piece_of(&frame, &bounds, part),
+            piece,
             outward: math::sub(at, middle),
-        }
+        })
     }
 
     fn is_same(&self, other: &Anchor) -> bool {
-        self.object == other.object && self.part == other.part
+        self.object == other.object && self.shown == other.shown
+    }
+
+    /// Draws the piece.
+    pub fn draw(&self, drawing: &mut Drawing, pen: draw::Pen) {
+        match (self.shown, &self.model) {
+            (Piece::Box(part), _) => drawing.part(&self.frame, &self.bounds, part, pen),
+            (Piece::Model(element), Some(model)) => {
+                drawing.element(&self.frame, model, element, pen, |point| point)
+            }
+            _ => {}
+        }
     }
 }
 
 /// A part of a box in the vehicle, as `bridge` takes it.
-fn piece_of(frame: &Frame, bounds: &Bounds, part: Part) -> bridge::Piece {
+fn box_piece(frame: &Frame, bounds: &Bounds, part: super::parts::Part) -> bridge::Piece {
     let corners: Vec<Vec3> = part
         .corners(bounds)
         .into_iter()
@@ -85,6 +116,66 @@ fn piece_of(frame: &Frame, bounds: &Bounds, part: Part) -> bridge::Piece {
                 axes: [frame.axes[first], frame.axes[second]],
                 half: [first, second].map(|axis| bounds.extent(axis).abs() / 2.0),
             })
+        }
+    }
+}
+
+/// A piece of a model in the vehicle, as `bridge` takes it, and its point (a face's middle): a
+/// face as the rectangle around it, along its first edge.
+fn model_piece(
+    frame: &Frame,
+    model: &BrickModel,
+    element: Element,
+) -> Option<(bridge::Piece, Vec3)> {
+    match element {
+        Element::Vertex(vertex) => {
+            let point = frame.point(model.point(vertex));
+            Some((bridge::Piece::Corner(point), point))
+        }
+        Element::Edge(edge) => {
+            let ends = model.edge(edge).map(|end| frame.point(end));
+            let middle = math::scale(math::add(ends[0], ends[1]), 0.5);
+            Some((bridge::Piece::Edge(ends), middle))
+        }
+        Element::Face(face) => {
+            let normal = math::normalized(frame.direction(model.normal(face)))?;
+            let points: Vec<Vec3> = model
+                .face_edges(face)
+                .flatten()
+                .map(|point| frame.point(point))
+                .collect();
+            let first = points.chunks(2).find_map(|ends| {
+                let along = math::sub(*ends.get(1)?, ends[0]);
+                math::normalized(math::sub(
+                    along,
+                    math::scale(normal, math::dot(along, normal)),
+                ))
+            })?;
+            let axes = [first, math::cross(normal, first)];
+            let origin = frame.point(model.center(face));
+            let ranges = axes.map(|axis| {
+                points
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(low, high), &point| {
+                        let at = math::dot(math::sub(point, origin), axis);
+                        (low.min(at), high.max(at))
+                    })
+            });
+            let center = math::add(
+                origin,
+                math::add(
+                    math::scale(axes[0], (ranges[0].0 + ranges[0].1) / 2.0),
+                    math::scale(axes[1], (ranges[1].0 + ranges[1].1) / 2.0),
+                ),
+            );
+            let half = ranges.map(|(low, high)| (high - low) / 2.0);
+            let face = Face {
+                center,
+                normal,
+                axes,
+                half,
+            };
+            Some((bridge::Piece::Face(face), center))
         }
     }
 }
@@ -111,6 +202,8 @@ pub struct BridgeTool {
     pub choice: usize,
     /// Why there's no bridge to the piece pointed at.
     pub refused: Option<NoBridge>,
+    /// A resizable brick selected, to copy when neither piece's brick is resizable.
+    selected: Option<Anchor>,
     /// Whether R was held at the last frame.
     next_held: bool,
     /// A brick to make at the end of the tick, outside the lock.
@@ -125,6 +218,7 @@ impl BridgeTool {
             spans: Vec::new(),
             choice: 0,
             refused: None,
+            selected: None,
             next_held: false,
             order: None,
         }
@@ -138,9 +232,18 @@ impl BridgeTool {
         self.refused = None;
     }
 
-    /// Points at `second` (the piece under the mouse, if a box's): the ways to bridge to it from
-    /// the first piece, R choosing.
-    pub fn point(&mut self, second: Option<Anchor>) {
+    /// Whether a brick to copy is needed besides the pieces' (the first piece's and `second`):
+    /// neither is resizable.
+    pub fn needs_selected(&self, second: Option<&Anchor>) -> bool {
+        let resizable = |anchor: Option<&Anchor>| anchor.is_some_and(|a| a.size.is_some());
+        self.first.is_some() && !resizable(self.first.as_ref()) && !resizable(second)
+    }
+
+    /// Points at `second` (the piece under the mouse, if one that bridges): the ways to bridge to
+    /// it from the first piece, R choosing. `selected`: a resizable brick selected (looked for if
+    /// [`Self::needs_selected`]).
+    pub fn point(&mut self, second: Option<Anchor>, selected: Option<Anchor>) {
+        self.selected = selected;
         let next = keybinds::NEXT_ORIENTATION.is_held();
         let pressed = next && !self.next_held;
         self.next_held = next;
@@ -163,7 +266,7 @@ impl BridgeTool {
             self.refused = None;
             return;
         }
-        let Some(source) = source(first, second) else {
+        let Some(source) = source(first, second, self.selected.as_ref()) else {
             self.spans.clear();
             self.refused = None;
             return;
@@ -206,14 +309,15 @@ impl BridgeTool {
             self.first = None;
             return Some("Bridge cancelled");
         }
-        let Some(source) = source(&first, &second) else {
-            return Some("Bridges copy a resizable brick: click one of those");
+        let Some(source) = source(&first, &second, self.selected.as_ref()) else {
+            return Some("Bridges copy a resizable brick: click one, or select one first");
         };
         let Some(span) = self.shown() else {
             return Some(match self.refused {
                 Some(NoBridge::Touching) => "They touch: nothing to bridge",
                 Some(NoBridge::NotFacing) => "These faces don't face each other",
-                Some(NoBridge::NotYet) | None => "A face bridges to a face or a corner (for now)",
+                Some(NoBridge::Tilted) => "At an angle: that needs a wedge (not yet)",
+                None => "No bridge here",
             });
         };
         self.order = Some(order(source, span));
@@ -225,7 +329,11 @@ impl BridgeTool {
     /// The box of the brick that would be made: where it goes and its size.
     pub fn preview(&self) -> Option<(Frame, Bounds)> {
         let span = self.shown()?;
-        let source = source(self.first.as_ref()?, self.second.as_ref()?)?;
+        let source = source(
+            self.first.as_ref()?,
+            self.second.as_ref()?,
+            self.selected.as_ref(),
+        )?;
         let fit = bridge::fit(span, extents(&source.bounds));
         let half = math::scale(fit.extents, 0.5);
         let frame = Frame::new(span.center, quat(fit.rotation));
@@ -237,10 +345,15 @@ impl BridgeTool {
     }
 }
 
-/// The brick a bridge copies: the first of the two that can be resized.
-fn source<'a>(first: &'a Anchor, second: &'a Anchor) -> Option<&'a Anchor> {
-    [first, second]
+/// The brick a bridge copies: the first of the two that can be resized, else the one selected.
+fn source<'a>(
+    first: &'a Anchor,
+    second: &'a Anchor,
+    selected: Option<&'a Anchor>,
+) -> Option<&'a Anchor> {
+    [Some(first), Some(second), selected]
         .into_iter()
+        .flatten()
         .find(|anchor| anchor.size.is_some())
 }
 
@@ -289,6 +402,9 @@ fn order(source: &Anchor, span: &Span) -> Order {
     }
 }
 
+/// How far apart (cm) a bridge and its mirror image must be for mirror mode to make the second.
+const MIRROR_APART_CM: f64 = 1.0;
+
 /// Makes the brick `order` asks for (see the module's doc). Logs what went wrong, if anything.
 ///
 /// # Safety
@@ -316,7 +432,7 @@ pub unsafe fn make(game: &Game, editor: *mut UObjectBase, order: Order) {
                 return;
             }
         };
-        let before: HashSet<*mut UObjectBase> =
+        let mut before: HashSet<*mut UObjectBase> =
             game.bricks.editor_objects(editor).iter().copied().collect();
         if !game.spawn.known() {
             game.spawn.learn(before.iter().copied());
@@ -335,6 +451,7 @@ pub unsafe fn make(game: &Game, editor: *mut UObjectBase, order: Order) {
                 let &[object] = made.as_slice() else {
                     return Err(format!("{} new objects instead of 1", made.len()));
                 };
+                before.extend(made.iter().copied());
                 let kept = game
                     .sizes
                     .resize(object, math::narrow(order.size), false)
@@ -349,17 +466,45 @@ pub unsafe fn make(game: &Game, editor: *mut UObjectBase, order: Order) {
                 });
                 let location = math::sub(order.center, order.rotation.rotate(middle));
                 let rotation = order.rotation.to_rotator();
-                if !game
-                    .spawn
-                    .set(object, math::narrow(location), math::narrow(rotation))
-                {
+                let (location, rotation) = (math::narrow(location), math::narrow(rotation));
+                if !game.spawn.set(object, location, rotation) {
                     return Err("bricks' places weren't found".into());
                 }
-                // A load leaves the operation marked unmodified (as from undo): it changed things.
-                game.editor
-                    .clear_open_bits(editor, brick_editor::UNMODIFIED);
+                if let Some(mirror) = &game.mirror
+                    && let Some(axis) = mirror.axis()
+                {
+                    let (mirrored, turned) =
+                        precise_moves::mirrored(mirror, object, location, rotation, axis);
+                    let apart =
+                        math::length(math::sub(math::widen(mirrored), math::widen(location)));
+                    // On the plane, the bridge is its own mirror image: one is enough.
+                    if apart > MIRROR_APART_CM {
+                        archive.load(component, &saved, true, true)?;
+                        let made: Vec<_> = game
+                            .bricks
+                            .editor_objects(editor)
+                            .iter()
+                            .copied()
+                            .filter(|object| !before.contains(object))
+                            .collect();
+                        let &[counterpart] = made.as_slice() else {
+                            return Err(format!("{} mirrored objects instead of 1", made.len()));
+                        };
+                        let size = game
+                            .mirrored_sizes
+                            .as_ref()
+                            .and_then(|sizes| sizes.of_counterpart(counterpart, math::narrow(kept)))
+                            .unwrap_or(math::narrow(kept));
+                        game.sizes.resize(counterpart, size, false);
+                        game.spawn.set(counterpart, mirrored, turned);
+                    }
+                }
                 Ok(kept)
             })();
+            // A load leaves the operation marked unmodified (as from undo): it changed things,
+            // even if something went wrong after (the new brick is undone with the rest).
+            game.editor
+                .clear_open_bits(editor, brick_editor::UNMODIFIED);
         });
         match outcome {
             Ok(kept) => log!(
