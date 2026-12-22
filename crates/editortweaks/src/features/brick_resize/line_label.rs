@@ -46,9 +46,9 @@ use crate::game::brick_border::{self, BrickBorders};
 use crate::game::game_focus::{self, ViewKeyboard};
 use crate::game::slider_text::ExactText;
 use crate::game::ui_library::{self, NumberText, UnitConversion};
-use crate::game::ui_style::{self, ColorStyleValues};
+use crate::game::ui_style::{self, ColorStyleValues, ThemeColors, ThemeFonts};
 use crate::game::view_canvas::{self, PanelSpace, ViewCanvas};
-use crate::game::view_edit::{self, ViewEdit, ViewEdits};
+use crate::game::view_edit::{self, BoxedLook, ViewEdit, ViewEdits};
 use crate::game::view_text::{self, Style, ViewText, ViewTexts};
 use crate::game::viewport::Viewport;
 use crate::game::weak_object::WeakObject;
@@ -110,6 +110,9 @@ struct Kit {
     /// The game's boxes and the UI style's colors, for lengths in boxes; without them, lengths are
     /// colored text.
     boxes: Option<(BrickBorders, ColorStyleValues)>,
+    /// The UI style's colors and fonts, for the text box to look like those lengths; without them,
+    /// it looks like colored text.
+    theme: Option<(ThemeColors, ThemeFonts)>,
 }
 
 // SAFETY: reflection records living as long as the game; only used on the game thread.
@@ -134,6 +137,10 @@ fn kit() -> Option<&'static Kit> {
                 boxes: brick_border::find()
                     .and_then(|borders| Ok((borders, ui_style::color_style_values()?)))
                     .map_err(|reason| log!("lengths show without boxes: {reason}"))
+                    .ok(),
+                theme: ui_style::theme_colors()
+                    .and_then(|colors| Ok((colors, ui_style::theme_fonts()?)))
+                    .map_err(|reason| log!("typed lengths don't look like the others: {reason}"))
                     .ok(),
             })
         })();
@@ -572,16 +579,26 @@ impl LineLabels {
             {
                 self.stop_editing(kit);
             }
+            let look = boxed_look(kit, tint);
             let slot = &mut self.edits[tint.index()];
             if slot.as_ref().is_some_and(|edit| !edits.is_alive(edit)) {
                 *slot = None;
                 self.editing = None;
             }
+            // The player picked another UI style: made again (not while it's typed into).
+            if self.editing.is_none()
+                && let Some(old) = slot.take_if(|edit| !edit.looks_like(look.as_ref()))
+                && let Some(widget) = old.widget()
+            {
+                kit.canvas.remove_widget(widget);
+            }
             if slot.is_none() {
-                let boxed = kit
-                    .boxes
-                    .as_ref()
-                    .map(|(borders, _)| (borders, BOX_PADDING));
+                let boxed = match (&kit.boxes, &kit.theme, &look) {
+                    (Some((borders, _)), Some((_, fonts)), Some(look)) => {
+                        Some((borders, BOX_PADDING, fonts, look))
+                    }
+                    _ => None,
+                };
                 *slot = edits.add(&kit.canvas, panel, tint.style(), boxed);
             }
             let Some(edit) = slot.as_mut() else {
@@ -793,6 +810,22 @@ impl LineLabels {
             self.failed = true;
         }
         label
+    }
+}
+
+/// How the text box of `tint` looks: like the length in its box; `None` without boxes.
+///
+/// # Safety
+/// Game thread only.
+unsafe fn boxed_look(kit: &Kit, tint: Tint) -> Option<BoxedLook> {
+    let (borders, styles) = kit.boxes.as_ref()?;
+    let (colors, fonts) = kit.theme.as_ref()?;
+    // SAFETY: per the contract.
+    unsafe {
+        Some(BoxedLook {
+            font: fonts.font(colors, borders.label_style())?,
+            color: colors.color(tint.color_style(styles))?,
+        })
     }
 }
 

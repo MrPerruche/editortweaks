@@ -164,6 +164,11 @@ pub fn find() -> Result<BrickBorders, String> {
 }
 
 impl BrickBorders {
+    /// The text style of labels (an `EBrickUITextStyle`, see [`Self::make_label`]).
+    pub fn label_style(&self) -> u8 {
+        self.bold
+    }
+
     /// A new box looking like `look` on `panel` (from [`ViewCanvas::panel`]), with `letter` (if
     /// any) in its middle, hidden until placed.
     ///

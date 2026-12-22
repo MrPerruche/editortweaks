@@ -8,6 +8,7 @@
 //!   start with, how copies change step by step: rising, twisting, growing; making them or not;
 //! - **Constraints** (in that tool, or while there are some): whether they count, how many, taking
 //!   the last one or all away;
+//! - **Grid**: the game's grid snapping, whose steps every tool's drags go by ([`super::grid`]);
 //! - **Fast editing settings**: what snapping snaps to and the rest of the mode's settings (also in
 //!   the game's options).
 //!
@@ -17,6 +18,7 @@
 //! panel updates its rows ([`after_tick`]); when the tool changes, it lists them again (each tool has
 //! its own ways).
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use brickrust::ue::coreuobject::UObjectBase;
@@ -25,6 +27,7 @@ use fast_geometry::layout::{Handle, Layout, Pattern, Value as HandleValue};
 
 use super::array_tool::{self, Ask, EdgeArray, FaceArray};
 use super::constraints::{self, CornerShape, EdgeShape, FaceShape};
+use super::grid;
 use super::ways::{self, EdgeWay, Ways};
 use super::{SETTINGS, is_fast_editing, key_mode};
 use crate::features::editor_menu;
@@ -182,6 +185,27 @@ pub fn install() -> Result<(), String> {
         )?
         .when(|| in_array_kind().is_some()),
     ];
+    // Named as the game's own settings, which it then saves.
+    let grid_rows = vec![
+        settings_list::row_named(
+            grid::ENABLED,
+            "Grid snapping",
+            "Dragged sizes, distances and angles go by the steps below, in every tool; off, they take any value. The same switch as the game's when moving bricks (Space there).",
+            Value::Check(&GRID_ON),
+        )?,
+        settings_list::row_named(
+            grid::DISTANCE,
+            "Grid step",
+            "The step dragged sizes and distances go by with grid snapping on.",
+            Value::Number(&GRID_DISTANCE),
+        )?,
+        settings_list::row_named(
+            grid::ANGLE,
+            "Angle step",
+            "The step dragged angles go by with grid snapping on.",
+            Value::Number(&GRID_ANGLE),
+        )?,
+    ];
     let settings = SETTINGS[0]
         .settings
         .iter()
@@ -192,6 +216,7 @@ pub fn install() -> Result<(), String> {
         vec![
             ("Ways", ways),
             ("Copies", copies),
+            ("Grid", grid_rows),
             ("Constraints", constraint_rows),
             ("Fast editing settings", settings),
         ],
@@ -205,6 +230,7 @@ struct Look {
     submode: Submode,
     snapping: bool,
     models: bool,
+    grid: grid::Snapping,
     edge: EdgeWay,
     face_array: FaceArray,
     edge_array: EdgeArray,
@@ -227,6 +253,7 @@ fn look() -> Look {
         submode: editor_modes::submode(),
         snapping: key_mode::snapping(),
         models: key_mode::models(),
+        grid: grid::settings(),
         edge,
         face_array: array.face,
         edge_array: array.edge,
@@ -285,6 +312,9 @@ static SHOWN: Mutex<Shown> = Mutex::new(Shown {
 // SAFETY: weak pointers, only used on the game thread (the mutex just satisfies statics).
 unsafe impl Send for Shown {}
 
+/// A switch changed in the panel: the bottom bar's button of it, if it has one, reads it.
+static BAR_CHANGED: AtomicBool = AtomicBool::new(false);
+
 /// A row changed a value: the panel shows it already.
 fn changed_by_panel() {
     SHOWN.lock().unwrap_or_else(PoisonError::into_inner).look = Some(look());
@@ -318,11 +348,12 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
         // Just entered: the mode change lists the rows.
         return;
     };
-    if before == now {
+    if before == now && !BAR_CHANGED.load(Ordering::Relaxed) {
         return;
     }
     // The bottom bar's buttons show them.
-    if (before.snapping, before.models) != (now.snapping, now.models) {
+    let switches = |look: &Look| (look.snapping, look.models, look.grid.enabled);
+    if BAR_CHANGED.swap(false, Ordering::Relaxed) || switches(&before) != switches(&now) {
         editor_menu::refresh_bottom_bar();
     }
     // Rows that show or not: listed again.
@@ -363,6 +394,62 @@ impl Check for Switch {
     fn set_checked(&self, checked: bool) {
         (self.set)(checked);
         changed_by_panel();
+        BAR_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+static GRID_ON: Switch = Switch {
+    get: grid::is_on,
+    set: |on| grid::change(|grid| grid.enabled = on),
+};
+
+/// One of the grid's steps.
+struct GridStep {
+    get: fn(&grid::Snapping) -> f32,
+    set: fn(&mut grid::Snapping, f32),
+    range: (f32, f32),
+    limit: (f32, f32),
+    unit: Unit,
+}
+
+static GRID_DISTANCE: GridStep = GridStep {
+    get: |grid| grid.distance,
+    set: |grid, distance| grid.distance = distance,
+    range: (0.0, 100.0),
+    limit: (0.0, 1000.0),
+    unit: Unit::Distance,
+};
+
+static GRID_ANGLE: GridStep = GridStep {
+    get: |grid| grid.angle,
+    set: |grid, angle| grid.angle = angle,
+    range: (0.0, 90.0),
+    limit: (0.0, 180.0),
+    unit: Unit::Angle,
+};
+
+impl Number for GridStep {
+    fn values(&self) -> Vec<f32> {
+        vec![(self.get)(&grid::settings())]
+    }
+
+    fn set_values(&self, values: &[f32]) {
+        if let Some(&value) = values.first() {
+            grid::change(|grid| (self.set)(grid, value.clamp(self.limit.0, self.limit.1)));
+            changed_by_panel();
+        }
+    }
+
+    fn range(&self) -> (f32, f32) {
+        self.range
+    }
+
+    fn limit(&self) -> (f32, f32) {
+        self.limit
+    }
+
+    fn unit(&self) -> Unit {
+        self.unit
     }
 }
 

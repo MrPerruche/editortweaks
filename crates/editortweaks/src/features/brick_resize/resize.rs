@@ -202,6 +202,45 @@ impl Resize {
         Some(self.sides(ratios))
     }
 
+    /// `sides` (as [`Self::follow`] gives them) with the dragged sizes at whole `grid` steps (cm; 0:
+    /// as they are). Sizes in proportion stay so: the largest goes by steps.
+    pub fn stepped(&self, sides: Vec3, grid: f64) -> Vec3 {
+        if grid <= 0.0 {
+            return sides;
+        }
+        let anchor = self.anchor();
+        // Both ways, the anchor is the middle: the size is twice as long.
+        let whole = if self.both_ways { 2.0 } else { 1.0 };
+        let factor = |axis: usize| {
+            let extent = (sides[axis] - anchor[axis]).abs() * whole;
+            if extent < MIN_EXTENT {
+                return 1.0;
+            }
+            (extent / grid).round().max(1.0) * grid / extent
+        };
+        let axes: Vec<usize> = self.grip.part.axes().collect();
+        let each_alone = match (self.grip.shape, axes.len()) {
+            (Shape::Plane { .. }, _) => false,
+            (_, 1) => true,
+            (Shape::Segment(..), 2) => true,
+            _ => false,
+        };
+        let shared = axes
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let extent = |axis: usize| (sides[axis] - anchor[axis]).abs();
+                extent(a).total_cmp(&extent(b))
+            })
+            .map_or(1.0, factor);
+        let mut stepped = sides;
+        for axis in axes {
+            let factor = if each_alone { factor(axis) } else { shared };
+            stepped[axis] = anchor[axis] + (sides[axis] - anchor[axis]) * factor;
+        }
+        stepped
+    }
+
     /// Where the dragged sides go to meet `target` (see [`Self::follow`]). A face goes through the
     /// target's point, keeping its slope: the mouse picks where on the target. A vertex or edge
     /// onto a face keeps its sizes in proportion and stops on the face's plane (if it can reach
@@ -441,6 +480,38 @@ impl Resize {
         let grab = self.frame.point(self.grab);
         let distance = geometry::ray_plane(ray, grab, self.frame.axes[axis], MIN_PLANE_COSINE)?;
         Some(self.frame.local(geometry::along(ray, distance)))
+    }
+
+    /// `target` (of [`Self::swing_target`]) with the swing by whole `angle` steps (degrees) from how
+    /// the brick was, and the stretched size by whole `grid` steps (cm); 0: as they are.
+    pub fn swing_stepped(&self, target: Vec3, grid: f64, angle: f64) -> Vec3 {
+        let Some((stretched, kept)) = self.swing_axes() else {
+            return target;
+        };
+        let anchor = self.anchor();
+        let corner = self.bounds.point(self.grip.part.sides);
+        let from_anchor = |point: Vec3| {
+            [
+                point[stretched] - anchor[stretched],
+                point[kept] - anchor[kept],
+            ]
+        };
+        let [x, y] = from_anchor(target);
+        let mut reach = x.hypot(y);
+        if grid > 0.0 {
+            let kept_extent = self.bounds.extent(kept);
+            let extent = (reach * reach - kept_extent * kept_extent).max(0.0).sqrt();
+            reach = ((extent / grid).round().max(1.0) * grid).hypot(kept_extent);
+        }
+        let [from_x, from_y] = from_anchor(corner);
+        // A brick's edge can be on either side of its anchor: the turn is from where it was.
+        let start = from_y.atan2(from_x);
+        let turned = (y.atan2(x) - start).to_degrees();
+        let turned = super::hinge::stepped(turned, angle).to_radians();
+        let mut stepped = target;
+        stepped[stretched] = anchor[stretched] + reach * (start + turned).cos();
+        stepped[kept] = anchor[kept] + reach * (start + turned).sin();
+        stepped
     }
 
     /// The size a swing to `target` (in the brick's frame as grabbed) asks for: stretched along the

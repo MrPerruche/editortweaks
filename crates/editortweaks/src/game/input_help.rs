@@ -483,6 +483,8 @@ impl InputHelp {
     /// Adds the action `name` to `dashboard`, run through `component`, `span` columns wide: in the
     /// current row if that many are left there, else on a new one (0: the row's whole width, so on
     /// a row of its own).
+    /// It reads `text`, or its row's own.
+    ///
     /// `WBP_Dashboard.AddAction` as a dashboard's Blueprint calls it, its text and no key shown,
     /// then `SetAction` again: without a component the widget looks for one binding the action, and
     /// none binds ours.
@@ -496,6 +498,7 @@ impl InputHelp {
         component: *mut UObjectBase,
         name: FName,
         span: i32,
+        text: Option<&str>,
     ) -> Result<(), String> {
         let bar = self.bar_action.as_ref().map_err(Clone::clone)?;
         // SAFETY: per the contract; each parameter goes to its reflected offset, checked by kind and
@@ -529,7 +532,7 @@ impl InputHelp {
             }
             let info_offset = (*info).offset_internal as usize;
             let info_type = reflection::struct_type(info);
-            let text = reflection::struct_field_offset(info_type, "Name", "TextProperty", 0x18)?;
+            let name_at = reflection::struct_field_offset(info_type, "Name", "TextProperty", 0x18)?;
             let icon = reflection::struct_field_offset(
                 info_type,
                 "IconTexture",
@@ -537,12 +540,18 @@ impl InputHelp {
                 0x28,
             )?;
             let base = parameters.as_mut_ptr().add(info_offset);
-            core::ptr::copy_nonoverlapping(&raw const bar.no_text, base.add(text).cast(), 1);
+            // The widget keeps its own reference to it: ours is given up after.
+            let own_text = text.map(kismet::string_to_text).transpose()?;
+            let shown = own_text.as_ref().unwrap_or(&bar.no_text);
+            core::ptr::copy_nonoverlapping(&raw const *shown, base.add(name_at).cast(), 1);
             base.add(icon)
                 .cast::<SoftPointer>()
                 .write_unaligned(SoftPointer::new(bar.no_icon));
             let result = add.parameter("ReturnValue", "ObjectProperty", 8)?;
             add.call(dashboard, &mut parameters);
+            if let Some(text) = own_text {
+                text.release();
+            }
             let widget: *mut UObjectBase = reflection::take(&parameters, result);
             if widget.is_null() {
                 return Err("AddAction: no widget".into());

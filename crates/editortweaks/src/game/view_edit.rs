@@ -11,9 +11,11 @@
 //! (`ClearKeyboardFocusOnCommit`, true by default), which [`ViewEdits::has_focus`] tells
 //! (`UWidget::HasKeyboardFocus`); so does a click elsewhere.
 //!
-//! Its look is its `WidgetStyle` (`FEditableTextStyle`): `Font` and `ColorAndOpacity`, written
-//! like a text block's before it's added. The selection's and the cursor's look stay the
-//! default style's.
+//! Its look is its `WidgetStyle` (`FEditableTextStyle`), written like a text block's before it's
+//! added: `Font`, `ColorAndOpacity`, and the tints of the selection's background and the cursor.
+//! Each color's `ColorUseRule` too: by default they take the parent's color, whatever color they
+//! hold. In a box, it has the font and color the game's labels take from the UI style
+//! ([`BoxedLook`]), so typing looks like the label it stands for.
 
 use brickrust::ue::coreuobject::{EObjectFlags, UObjectBase};
 use brickrust::ue::fname::FName;
@@ -25,6 +27,7 @@ use crate::game::reflection::{
     self, BoolField, BoolFunction, Function, Parameters, SingleCall, put, take,
 };
 use crate::game::text::Text;
+use crate::game::ui_style::{Font, ThemeFonts};
 use crate::game::view_canvas::ViewCanvas;
 use crate::game::view_text::{self, Style};
 use crate::game::weak_object::WeakObject;
@@ -49,10 +52,13 @@ pub struct ViewEdits {
     /// `Font.OutlineSettings.OutlineColor` (`FLinearColor`).
     color: usize,
     size: usize,
-    /// Its font's `FontObject` (`UObject*`) and `TypefaceFontName` (`FName`), and those of a
-    /// `UTextBlock`'s `Font` with its `Size`.
-    font: [usize; 2],
-    label_font: [usize; 3],
+    /// Its font.
+    font: usize,
+    /// The colors (`FSlateColor`) of its letters, its selection's background and its cursor.
+    colors: [usize; 3],
+    /// Offsets in an `FSlateColor` of `SpecifiedColor` and `ColorUseRule`.
+    specified: usize,
+    rule: usize,
     outline: usize,
     outline_color: usize,
     /// `UCanvasPanelSlot::SetAlignment(FVector2D InAlignment)`, `SetAutoSize(bool InbAutoSize)`.
@@ -64,17 +70,36 @@ pub struct ViewEdits {
 unsafe impl Send for ViewEdits {}
 unsafe impl Sync for ViewEdits {}
 
+/// The look of a text box standing for one of the game's labels.
+#[derive(Clone, PartialEq)]
+pub struct BoxedLook {
+    pub font: Font,
+    pub color: [f32; 4],
+}
+
+/// How see-through the selection's background is, in the letters' color.
+const SELECTION_ALPHA: f32 = 0.35;
+/// `ESlateColorStylingMode::UseColor_Specified`: a color is the one it holds.
+const USE_SPECIFIED: u8 = 0;
+
 /// A text box of ours on the view's canvas.
 pub struct ViewEdit {
     widget: WeakObject,
     /// The box it's in, or itself: what's on the canvas.
     outer: WeakObject,
     slot: WeakObject,
+    /// How it was made to look, in a box.
+    look: Option<BoxedLook>,
     alignment: Option<[f32; 2]>,
     visible: bool,
 }
 
 impl ViewEdit {
+    /// Whether it was made to look like `look`.
+    pub fn looks_like(&self, look: Option<&BoxedLook>) -> bool {
+        self.look.as_ref() == look
+    }
+
     /// Its widget on the canvas, if it's still there.
     pub fn widget(&self) -> Option<*mut UObjectBase> {
         self.outer.get()
@@ -101,11 +126,11 @@ pub fn find() -> Result<ViewEdits, String> {
             .map_err(|reason| format!("EditableText: {reason}"))
     };
     let font_at = style_at + font_at;
-    // SAFETY: a live class found through reflection.
-    let text_block = unsafe { &(*class("TextBlock")?).ustruct } as *const UStruct;
-    let (label_at, _) = view_text::struct_field(text_block, "Font")?;
-    let font_object = field(font, "FontObject", "ObjectProperty", 8)?;
-    let typeface = field(font, "TypefaceFontName", "NameProperty", 8)?;
+    let tint = |brush: &'static str| {
+        let (brush_at, brush) = view_text::struct_field(style, brush)?;
+        let (tint_at, _) = view_text::struct_field(brush, "TintColor")?;
+        Ok::<_, String>(style_at + brush_at + tint_at)
+    };
     let font_size = field(font, "Size", "IntProperty", 4)?;
     Ok(ViewEdits {
         editable_text,
@@ -120,12 +145,14 @@ pub fn find() -> Result<ViewEdits, String> {
             .map_err(|reason| format!("EditableText: {reason}"))?,
         color: style_at + color_at + field(slate_color, "SpecifiedColor", "StructProperty", 16)?,
         size: font_at + font_size,
-        font: [font_at + font_object, font_at + typeface],
-        label_font: [
-            label_at + font_object,
-            label_at + typeface,
-            label_at + font_size,
+        font: font_at,
+        colors: [
+            style_at + color_at,
+            tint("BackgroundImageSelected")?,
+            tint("CaretImage")?,
         ],
+        specified: field(slate_color, "SpecifiedColor", "StructProperty", 16)?,
+        rule: field(slate_color, "ColorUseRule", "ByteProperty", 1)?,
         outline: font_at + outline_at + field(outline, "OutlineSize", "IntProperty", 4)?,
         outline_color: font_at + outline_at + field(outline, "OutlineColor", "StructProperty", 16)?,
         set_alignment: SingleCall::find(slot, "SetAlignment", "InAlignment", "StructProperty", 8)?,
@@ -135,8 +162,8 @@ pub fn find() -> Result<ViewEdits, String> {
 
 impl ViewEdits {
     /// A new, empty text box on `panel` (from [`ViewCanvas::panel`]) looking as `style` says,
-    /// hidden until shown; `boxed`: in a box like the game's panels, in the game's font (as
-    /// `ViewTexts::add_in_box`'s texts), with that padding around it.
+    /// hidden until shown; `boxed`: in a box like the game's panels with that padding around it,
+    /// looking like that instead (as `ViewTexts::add_in_box`'s texts).
     ///
     /// # Safety
     /// `panel` must be a live canvas panel of an editor widget. Game thread only.
@@ -145,7 +172,7 @@ impl ViewEdits {
         canvas: &ViewCanvas,
         panel: *mut UObjectBase,
         style: &Style,
-        boxed: Option<(&BrickBorders, [f32; 4])>,
+        boxed: Option<(&BrickBorders, [f32; 4], &ThemeFonts, &BoxedLook)>,
     ) -> Option<ViewEdit> {
         // SAFETY: per the contract. The new text box is live and not yet drawn; its fields are
         // plain data written at their reflected offsets, inside it.
@@ -179,10 +206,18 @@ impl ViewEdits {
                 .write_unaligned(style.outline_color);
             self.select_all.set(base, true);
             let outer = match boxed {
-                Some((borders, padding)) => {
-                    self.take_font(canvas, borders, panel, base);
-                    // The box sets it off from the bricks.
-                    base.add(self.outline).cast::<i32>().write_unaligned(0);
+                Some((borders, padding, fonts, look)) => {
+                    fonts.write(base.add(self.font), &look.font);
+                    let [red, green, blue, alpha] = look.color;
+                    let selection = [red, green, blue, alpha * SELECTION_ALPHA];
+                    let colors = [look.color, selection, look.color];
+                    for (at, color) in self.colors.into_iter().zip(colors) {
+                        let at = base.add(at);
+                        at.add(self.specified)
+                            .cast::<[f32; 4]>()
+                            .write_unaligned(color);
+                        at.add(self.rule).write(USE_SPECIFIED);
+                    }
                     borders.make_box(canvas, panel, widget, padding)?
                 }
                 None => widget,
@@ -193,43 +228,10 @@ impl ViewEdits {
                 widget: WeakObject::new(widget),
                 outer: WeakObject::new(outer),
                 slot: WeakObject::new(slot),
+                look: boxed.map(|(.., look)| look.clone()),
                 alignment: None,
                 visible: false,
             })
-        }
-    }
-
-    /// Gives the text box at `edit` the font of the game's texts in boxes, if that's known.
-    ///
-    /// # Safety
-    /// `panel` as for [`Self::add`], `edit` a live text box not drawn yet. Game thread only.
-    unsafe fn take_font(
-        &self,
-        canvas: &ViewCanvas,
-        borders: &BrickBorders,
-        panel: *mut UObjectBase,
-        edit: *mut u8,
-    ) {
-        // SAFETY: per the contract; the label made is live (nothing shows it: it's deleted with
-        // the next garbage collection). The fields are plain data at their reflected offsets: an
-        // object pointer the engine tracks as a property, a name and a number.
-        unsafe {
-            let Some((_, label)) = borders.make_label(canvas, panel, 0, [0.0; 4]) else {
-                return;
-            };
-            let label = label.cast::<u8>();
-            let [object, typeface, size] = self.label_font;
-            let font = label.add(object).cast::<*mut UObjectBase>().read();
-            let points = label.add(size).cast::<i32>().read();
-            if font.is_null() || points <= 0 {
-                return;
-            }
-            let [edit_object, edit_typeface] = self.font;
-            edit.add(edit_object).cast::<*mut UObjectBase>().write(font);
-            edit.add(edit_typeface)
-                .cast::<FName>()
-                .write_unaligned(label.add(typeface).cast::<FName>().read_unaligned());
-            edit.add(self.size).cast::<i32>().write_unaligned(points);
         }
     }
 

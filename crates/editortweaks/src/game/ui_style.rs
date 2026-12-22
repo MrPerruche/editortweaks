@@ -194,18 +194,13 @@ pub fn theme_colors() -> Result<ThemeColors, String> {
 }
 
 impl ThemeColors {
-    /// The color of `style` (an `EBrickUIColorStyle`) in the player's UI style (linear, with
-    /// alpha), if the style is known.
+    /// The UI style the player picked: its class's default object, a live `UBrickUIStyle`.
     ///
     /// # Safety
     /// Game thread only.
-    pub unsafe fn color(&self, style: u8) -> Option<[f32; 4]> {
-        let index = usize::from(style);
-        if index >= self.count {
-            return None;
-        }
+    unsafe fn picked(&self) -> Option<*mut UObjectBase> {
         // SAFETY: on the game thread; the settings and the style class's default object are live
-        // if not null, and the offsets come from reflection (the index checked against the array).
+        // if not null, and the offset comes from reflection.
         unsafe {
             let settings = self.settings.call(self.settings_object);
             if settings.is_null() {
@@ -221,7 +216,24 @@ impl ThemeColors {
             {
                 return None;
             }
-            let style = reflection::default_object(class)?;
+            reflection::default_object(class).map(|style| style.cast())
+        }
+    }
+
+    /// The color of `style` (an `EBrickUIColorStyle`) in the player's UI style (linear, with
+    /// alpha), if the style is known.
+    ///
+    /// # Safety
+    /// Game thread only.
+    pub unsafe fn color(&self, style: u8) -> Option<[f32; 4]> {
+        let index = usize::from(style);
+        if index >= self.count {
+            return None;
+        }
+        // SAFETY: per the contract; the offset comes from reflection, the index checked against the
+        // array.
+        unsafe {
+            let style = self.picked()?;
             Some(
                 style
                     .cast::<u8>()
@@ -229,6 +241,99 @@ impl ThemeColors {
                     .cast::<[f32; 4]>()
                     .read_unaligned(),
             )
+        }
+    }
+}
+
+/// The fonts of the UI style's texts: `UBrickUIStyle::TextStyles`, an `FTextBlockStyle` per
+/// `EBrickUITextStyle`. A `UBrickTextBlock` never holds its font or color in its own fields: it
+/// asks the style for them as it draws (BRMK `GetFont` 0x4300D0, `GetTextColor` 0x432FC0).
+pub struct ThemeFonts {
+    /// Offset of the array, its elements' size, and how many there are.
+    styles: usize,
+    stride: usize,
+    count: usize,
+    /// Offset of `Font` (an `FSlateFontInfo`) in an element.
+    font: usize,
+    /// The reflected fields of an `FSlateFontInfo` (offset and size): plain data all of them
+    /// (object pointers, a name, numbers, the outline's settings).
+    fields: Vec<(usize, usize)>,
+}
+
+/// A font's fields, as [`ThemeFonts`] copied them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Font(Vec<u8>);
+
+pub fn theme_fonts() -> Result<ThemeFonts, String> {
+    let class = reflection::find_class("BrickUIStyle").ok_or("class BrickUIStyle not found")?;
+    // SAFETY: a class found through reflection; its property records, and those of the structs
+    // they hold, live as long as it.
+    unsafe {
+        let styles = reflection::find_property(class.cast(), "TextStyles");
+        if styles.is_null() || !reflection::is_kind(styles, "StructProperty") {
+            return Err("BrickUIStyle: field 'TextStyles' not found".into());
+        }
+        let font = reflection::find_property(reflection::struct_type(styles), "Font");
+        if font.is_null() || !reflection::is_kind(font, "StructProperty") {
+            return Err("TextStyles: field 'Font' not found".into());
+        }
+        let fields = reflection::properties(reflection::struct_type(font))
+            .map(|field| {
+                (
+                    (*field).offset_internal as usize,
+                    ((*field).element_size * (*field).array_dim) as usize,
+                )
+            })
+            .collect();
+        Ok(ThemeFonts {
+            styles: (*styles).offset_internal as usize,
+            stride: (*styles).element_size as usize,
+            count: usize::try_from((*styles).array_dim).unwrap_or(0),
+            font: (*font).offset_internal as usize,
+            fields,
+        })
+    }
+}
+
+impl ThemeFonts {
+    /// The font of `style` (an `EBrickUITextStyle`) in the player's UI style, if it's known.
+    ///
+    /// # Safety
+    /// Game thread only.
+    pub unsafe fn font(&self, colors: &ThemeColors, style: u8) -> Option<Font> {
+        let index = usize::from(style);
+        if index >= self.count {
+            return None;
+        }
+        // SAFETY: per the contract; the picked style is live, the index within its array, and the
+        // fields within the font at their reflected offsets.
+        unsafe {
+            let font = colors
+                .picked()?
+                .cast::<u8>()
+                .add(self.styles + index * self.stride + self.font);
+            let mut bytes = Vec::new();
+            for &(offset, size) in &self.fields {
+                bytes.extend_from_slice(core::slice::from_raw_parts(font.add(offset), size));
+            }
+            Some(Font(bytes))
+        }
+    }
+
+    /// Makes the `FSlateFontInfo` at `info` that `font`. Its shared pointer to a font without an
+    /// object (not reflected) stays: a font with an object doesn't use it.
+    ///
+    /// # Safety
+    /// `info` must be a live `FSlateFontInfo` of an object not drawn yet, `font` just read by
+    /// [`Self::font`] (its objects are live). Game thread only.
+    pub unsafe fn write(&self, info: *mut u8, font: &Font) {
+        let mut bytes = font.0.as_slice();
+        for &(offset, size) in &self.fields {
+            let (field, rest) = bytes.split_at(size);
+            // SAFETY: per the contract; plain data written at its reflected offset. The object
+            // pointers in it are the engine's to track, as properties of the object.
+            unsafe { core::ptr::copy_nonoverlapping(field.as_ptr(), info.add(offset), size) };
+            bytes = rest;
         }
     }
 }

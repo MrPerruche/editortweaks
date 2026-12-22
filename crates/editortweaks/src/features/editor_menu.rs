@@ -54,6 +54,7 @@ pub fn on_click(keybind: &'static Keybind, handler: Handler) {
         handler,
         available: None,
         active: None,
+        switch: None,
         button: None,
     });
 }
@@ -68,23 +69,27 @@ pub fn on_click_when(keybind: &'static Keybind, handler: Handler, available: fn(
         handler,
         available: Some(available),
         active: None,
+        switch: None,
         button: None,
     });
 }
 
-/// [`on_click_when`] for a switch: its button in the bottom bar shows selected while `active`.
-/// Call [`refresh_bottom_bar`] when either answer changes. Before engine init (in `on_load`).
+/// [`on_click_when`] for a switch: its button in the bottom bar reads `name` and whether it's `on`
+/// ("Snap: On"). Call [`refresh_bottom_bar`] when either answer changes. Before engine init (in
+/// `on_load`).
 pub fn toggle_when(
     keybind: &'static Keybind,
+    name: &'static str,
     handler: Handler,
     available: fn() -> bool,
-    active: fn() -> bool,
+    on: fn() -> bool,
 ) {
     add_entry(Entry {
         keybind,
         handler,
         available: Some(available),
-        active: Some(active),
+        active: None,
+        switch: Some(Switch { name, on }),
         button: None,
     });
 }
@@ -116,6 +121,7 @@ pub fn set_mode_row(left: &[BarButton], right: &[BarButton]) {
                 handler: button.handler,
                 available: Some(button.available),
                 active: Some(button.active),
+                switch: None,
                 button: Some(Button {
                     side,
                     shown: button.shown,
@@ -157,8 +163,17 @@ struct Entry {
     available: Option<fn() -> bool>,
     /// Whether its button shows selected; `None`: never.
     active: Option<fn() -> bool>,
+    /// For a switch: what its button in the bottom bar reads.
+    switch: Option<Switch>,
     /// For a button of the modes' row.
     button: Option<Button>,
+}
+
+/// What a switch's button reads: its name and whether it's on.
+#[derive(Clone, Copy)]
+struct Switch {
+    name: &'static str,
+    on: fn() -> bool,
 }
 
 /// What a [`BarButton`] has that a menu entry doesn't.
@@ -317,12 +332,18 @@ fn entry_of(name: &FName) -> Option<Entry> {
 /// How many of the bottom bar's columns an entry takes: as many as each of the game's buttons.
 const BAR_ENTRY_SPAN: i32 = 1;
 
-/// The actions of the menu entries shown in the bottom bar now.
-fn bottom_bar_actions() -> Vec<FName> {
+/// The actions of the menu entries shown in the bottom bar now, with a switch's text.
+fn bottom_bar_actions() -> Vec<(FName, Option<String>)> {
     entries_of(|entry| entry.button.is_none() && entry.available.is_some())
         .iter()
         .filter(|entry| entry.is_available())
-        .filter_map(|entry| entry.keybind.action())
+        .filter_map(|entry| {
+            let text = entry.switch.map(|Switch { name, on }| {
+                let state = if on() { "On" } else { "Off" };
+                format!("{name}: {state}")
+            });
+            Some((entry.keybind.action()?, text))
+        })
         .collect()
 }
 
@@ -404,7 +425,7 @@ unsafe fn add_mode_row(game: &InputHelp, dashboard: *mut UObjectBase) {
             for cells in &rows {
                 let row = cells.iter().try_for_each(|&(cell, span)| match cell {
                     Cell::Button(index) => {
-                        game.add_bar_action(dashboard, input, actions[index], span)
+                        game.add_bar_action(dashboard, input, actions[index], span, None)
                     }
                     Cell::Blank => game.add_blank(dashboard, span),
                 });
@@ -436,9 +457,9 @@ unsafe fn add_available_entries(game: &InputHelp, bar: *mut UObjectBase) {
         static LOG: Once = Once::new();
         LOG.call_once(|| log!("the bottom bar's entries go on a row of their own: {reason}"));
     }
-    for action in actions {
+    for (action, text) in actions {
         // SAFETY: per the contract; the component is alive, the name is a table's row's.
-        match unsafe { game.add_bar_action(bar, input, action, BAR_ENTRY_SPAN) } {
+        match unsafe { game.add_bar_action(bar, input, action, BAR_ENTRY_SPAN, text.as_deref()) } {
             Ok(()) => LOG_BAR.call_once(|| log!("an entry added to the editor's bottom bar")),
             Err(reason) => LOG_BAR.call_once(|| log!("bottom bar entry not added: {reason}")),
         }

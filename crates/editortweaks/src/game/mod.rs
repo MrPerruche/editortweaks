@@ -49,6 +49,7 @@ pub mod entry_header;
 pub mod game_focus;
 pub mod garage;
 pub mod gravity;
+pub mod grid_snapping;
 pub mod guns;
 pub mod hidden_actors;
 pub mod hidden_components;

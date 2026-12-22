@@ -149,6 +149,7 @@ mod copies;
 mod draw;
 mod face_mesh;
 mod geometry;
+mod grid;
 mod hidden;
 mod hinge;
 mod key_mode;
@@ -377,12 +378,21 @@ impl Feature for BrickResize {
         // Snapping and models: buttons of the bottom bar too, in the mode.
         editor_menu::toggle_when(
             &keybinds::SNAP,
+            "Snap",
             || key_mode::set_snapping(!key_mode::snapping()),
             is_fast_editing,
             key_mode::snapping,
         );
         editor_menu::toggle_when(
+            &keybinds::GAME_SNAPPING,
+            "Grid",
+            || GAME_SNAPPING_ASKED.store(true, Ordering::Relaxed),
+            is_fast_editing,
+            grid::is_on,
+        );
+        editor_menu::toggle_when(
             &keybinds::USE_MODELS,
+            "Use models",
             || key_mode::set_models(!key_mode::models()),
             is_fast_editing,
             key_mode::models,
@@ -454,6 +464,9 @@ fn engine_init() -> Result<(), String> {
         ),
     };
     let _ = GAME.set(game);
+    if let Err(reason) = grid::install() {
+        log!("only moves go by the game's grid steps in Fast Edit: {reason}");
+    }
     if let Err(reason) = panel::install() {
         log!("the side panel keeps the editor's settings in Fast Edit: {reason}");
     }
@@ -573,6 +586,8 @@ struct Pressing {
 
 /// Whether the game snapping key was held at the last frame.
 static GAME_SNAPPING_HELD: AtomicBool = AtomicBool::new(false);
+/// Whether its button was clicked since.
+static GAME_SNAPPING_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// In Fast Edit, a press of [`keybinds::GAME_SNAPPING`] (Ctrl + Space) runs the game's own snapping
 /// toggle, as Space does in the other modes (Fast Edit takes Space for its own snapping).
@@ -582,8 +597,10 @@ static GAME_SNAPPING_HELD: AtomicBool = AtomicBool::new(false);
 /// game's action may tell the editor things.
 unsafe fn game_snapping_key(game: &Game, editor: *mut UObjectBase) {
     let held = is_fast_editing() && keybinds::GAME_SNAPPING.is_held();
-    if !held || GAME_SNAPPING_HELD.swap(held, Ordering::Relaxed) {
-        GAME_SNAPPING_HELD.store(held, Ordering::Relaxed);
+    let pressed = held && !GAME_SNAPPING_HELD.swap(held, Ordering::Relaxed);
+    GAME_SNAPPING_HELD.store(held, Ordering::Relaxed);
+    let clicked = GAME_SNAPPING_ASKED.swap(false, Ordering::Relaxed);
+    if !pressed && !clicked {
         return;
     }
     if let Some(toggle) = &game.game_snapping {
@@ -3745,6 +3762,10 @@ unsafe fn follow_resize(
         // SAFETY: per the contract.
         return unsafe { apply(game, resizing, grabbed, true) };
     }
+    let follow = |resize: &resize::Resize| {
+        let sides = resize.follow(&view.ray)?;
+        Some(resize.stepped(sides, grid::steps().distance))
+    };
     let sides = if let Some(snapper) = snapper {
         // The resized bricks are left out: they move.
         let counterpart = resizing
@@ -3770,7 +3791,7 @@ unsafe fn follow_resize(
                 normal: None,
             })),
             (None, Some(snapped)) => Some(resizing.resize.snap(&snapped.target)),
-            (None, None) => resizing.resize.follow(&view.ray),
+            (None, None) => follow(&resizing.resize),
         }
     } else {
         match constrained_target(&resizing.resize, None, &view.ray) {
@@ -3778,7 +3799,7 @@ unsafe fn follow_resize(
                 point,
                 normal: None,
             })),
-            None => resizing.resize.follow(&view.ray),
+            None => follow(&resizing.resize),
         }
     };
     let Some(sides) = sides else {
@@ -3819,7 +3840,15 @@ unsafe fn follow_swing(
     let target = constrained
         .or(snapped)
         .map(|point| resizing.resize.frame.local(point))
-        .or_else(|| resizing.resize.swing_target(&view.ray));
+        .or_else(|| {
+            let target = resizing.resize.swing_target(&view.ray)?;
+            let steps = grid::steps();
+            Some(
+                resizing
+                    .resize
+                    .swing_stepped(target, steps.distance, steps.angle),
+            )
+        });
     let Some(target) = target else {
         return true;
     };
@@ -3894,10 +3923,10 @@ unsafe fn follow_spinner(
             // A point it can't go through (the hub, for a side): it follows the mouse.
             _ => snapped
                 .and_then(|snapped| editing.dragging.snap(&snapped.target))
-                .or_else(|| editing.dragging.follow(view)),
+                .or_else(|| follow_stepped(&mut editing.dragging, view)),
         }
     } else {
-        editing.dragging.follow(view)
+        follow_stepped(&mut editing.dragging, view)
     };
     let Some(edit) = edit else {
         return true;
@@ -3908,6 +3937,17 @@ unsafe fn follow_spinner(
     editing.edit = Some(edit);
     // SAFETY: per the contract.
     unsafe { apply_spinner(game, editing, true) }
+}
+
+/// The change of a spinner following the mouse unsnapped: a cap by the grid's angle steps, if it
+/// has any (see [`grid`]).
+fn follow_stepped(dragging: &mut spinner::Dragging, view: &View) -> Option<spinner::Edit> {
+    let step = grid::steps().angle;
+    let stepped = (step > 0.0).then(|| dragging.stepped(view, step)).flatten();
+    match stepped {
+        Some((turned, _)) => dragging.turn_to(turned),
+        None => dragging.follow(view),
+    }
 }
 
 /// Takes the dragged control of a curve where the mouse is, snapped with a `snapper` (while

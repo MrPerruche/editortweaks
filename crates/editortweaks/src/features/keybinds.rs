@@ -84,12 +84,14 @@ pub static SNAP: Keybind = Keybind::bar_keys(
 );
 
 /// In Fast Edit, toggles the game's own snapping (its grid and angle steps when moving bricks), as
-/// its own key does in the other modes (`brick_resize`).
-pub static GAME_SNAPPING: Keybind = Keybind::new(
+/// its own key does in the other modes (`brick_resize`). Also a button of the editor's bottom bar
+/// there.
+pub static GAME_SNAPPING: Keybind = Keybind::bar_keys(
     "EditorTweaks_GameSnapping",
-    "Game snapping",
-    "In Fast Edit, turn the game's own snapping (grid steps while moving bricks) on or off, as Space does in the other modes.",
+    "Grid snapping",
+    "In Fast Edit, turn the game's own snapping on or off, as Space does in the other modes: while on, dragged sizes, distances and angles go by its grid and angle steps (the side panel has them); off, they take any value.",
     &["Ctrl+SpaceBar"],
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Snapping.T_Snapping"),
 );
 
 /// In Fast Edit, tapped, bricks' models replace their boxes (or not); held, flips that while held:

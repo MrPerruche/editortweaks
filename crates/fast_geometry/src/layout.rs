@@ -16,8 +16,21 @@ use crate::vector::{Vec3, add, cross, dot, length, normalized, scale, sub};
 /// The least a copy is from the one before (cm): closer ones would be the same brick twice.
 pub const LEAST_PITCH: f64 = 1.0;
 
-/// Dragged lengths and angles stop at whole ones of these (cm, degrees), unless snapped.
-const DRAG_STEP: f64 = 1.0;
+/// The steps dragged values go by (cm, degrees), unless snapped to a point; 0: any value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DragSteps {
+    pub distance: f64,
+    pub angle: f64,
+}
+
+/// The whole number of `step`s nearest `value`; `value` itself if `step` is 0.
+fn stepped(value: f64, step: f64) -> f64 {
+    if step > 0.0 {
+        (value / step).round() * step
+    } else {
+        value
+    }
+}
 
 /// Copies along a direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,17 +448,12 @@ impl HandleDrag {
     }
 
     /// The layout with the handle dragged to `to`: a point snapped to (`snapped`, what the handle
-    /// is for goes exactly there), or where the mouse is on its track (values then go by whole
-    /// steps). `keep`: what a row's or grid's end does.
-    pub fn to(&mut self, to: Vec3, snapped: bool, keep: Keep) -> Layout {
+    /// is for goes exactly there), or where the mouse is on its track (values then go by
+    /// `steps`). `keep`: what a row's or grid's end does.
+    pub fn to(&mut self, to: Vec3, snapped: bool, steps: DragSteps, keep: Keep) -> Layout {
         let start = self.start;
-        let whole = |value: f64| {
-            if snapped {
-                value
-            } else {
-                (value / DRAG_STEP).round() * DRAG_STEP
-            }
-        };
+        let steps = if snapped { DragSteps::default() } else { steps };
+        let whole = |value: f64| stepped(value, steps.distance);
         match (self.handle, start.pattern) {
             (Handle::End(0), Pattern::Ring(ring)) => {
                 let Some(turned) = self.turn_to(ring.pivot, ring.axis, to) else {
@@ -459,16 +467,10 @@ impl HandleDrag {
                 let Some(turned) = self.turn_to(ring.pivot, ring.axis, to) else {
                     return start;
                 };
-                let step = ring.step + turned;
+                let step = stepped(ring.step + turned, steps.angle);
                 if step == 0.0 {
                     return start;
                 }
-                // Steps going evenly round, unless snapped.
-                let step = if snapped {
-                    step
-                } else {
-                    (360.0 / array::ring_division(step) as f64).copysign(step)
-                };
                 start.set(self.handle, Value::Angle(step))
             }
             (Handle::End(index), _) => {
@@ -515,17 +517,23 @@ impl HandleDrag {
                 let moved = sub(to, self.from);
                 let across = sub(moved, scale(ring.axis, dot(moved, ring.axis)));
                 let pivot = add(ring.pivot, across);
-                Layout {
+                let moved = Layout {
                     pattern: Pattern::Ring(Ring { pivot, ..ring }),
                     ..start
+                };
+                match moved.value(Handle::Center) {
+                    Some(Value::Length(radius)) if steps.distance > 0.0 => {
+                        moved.set(Handle::Center, Value::Length(whole(radius)))
+                    }
+                    _ => moved,
                 }
             }
             (Handle::Center, _) => start,
             (Handle::Rise, _) => {
-                let Some(steps) = start.last().map(|copy| f64::from(copy.step)) else {
+                let Some(last) = start.last().map(|copy| f64::from(copy.step)) else {
                     return start;
                 };
-                let rise = start.steps.rise + dot(sub(to, self.from), start.rise) / steps;
+                let rise = start.steps.rise + dot(sub(to, self.from), start.rise) / last;
                 start.set(self.handle, Value::Length(whole(rise)))
             }
             (Handle::Twist, _) => {
@@ -537,7 +545,7 @@ impl HandleDrag {
                     return start;
                 };
                 let twist = start.steps.twist + turned / f64::from(last.step);
-                start.set(self.handle, Value::Angle(whole(twist)))
+                start.set(self.handle, Value::Angle(stepped(twist, steps.angle)))
             }
         }
     }
@@ -547,6 +555,10 @@ impl HandleDrag {
 mod tests {
     use super::*;
 
+    const FREE: DragSteps = DragSteps {
+        distance: 0.0,
+        angle: 0.0,
+    };
     const X: Vec3 = [1.0, 0.0, 0.0];
     const Y: Vec3 = [0.0, 1.0, 0.0];
     const Z: Vec3 = [0.0, 0.0, 1.0];
@@ -607,7 +619,7 @@ mod tests {
     fn dragged(layout: Layout, handle: Handle, by: Vec3, keep: Keep) -> Layout {
         let mut drag = HandleDrag::new(layout, handle, 0.0).unwrap();
         let to = add(drag.track().0, by);
-        drag.to(to, false, keep)
+        drag.to(to, false, FREE, keep)
     }
 
     #[test]
@@ -648,7 +660,7 @@ mod tests {
             for (handle, at) in start.handles(5.0) {
                 for keep in [Keep::Gap, Keep::Count] {
                     let mut drag = HandleDrag::new(start, handle, 5.0).unwrap();
-                    let kept = drag.to(at, false, keep);
+                    let kept = drag.to(at, false, FREE, keep);
                     for (before, after) in start.copies().iter().zip(kept.copies()) {
                         let point = [3.0, 4.0, 5.0];
                         assert!(
@@ -684,11 +696,17 @@ mod tests {
         let row = layout(Pattern::Row(run(X, 1)));
         let mut drag = HandleDrag::new(row, Handle::End(0), 0.0).unwrap();
         // Copies end at 40, 70, 100.
-        assert_eq!(count(&drag.to([99.0, 5.0, 0.0], true, Keep::Gap), 0), 2);
-        assert_eq!(count(&drag.to([100.0, 5.0, 0.0], true, Keep::Gap), 0), 3);
+        assert_eq!(
+            count(&drag.to([99.0, 5.0, 0.0], true, FREE, Keep::Gap), 0),
+            2
+        );
+        assert_eq!(
+            count(&drag.to([100.0, 5.0, 0.0], true, FREE, Keep::Gap), 0),
+            3
+        );
         let three = layout(Pattern::Row(run(X, 3)));
         let mut drag = HandleDrag::new(three, Handle::End(0), 0.0).unwrap();
-        let spread = drag.to([110.5, 5.0, 0.0], true, Keep::Count);
+        let spread = drag.to([110.5, 5.0, 0.0], true, FREE, Keep::Count);
         assert!(close(
             spread.place(Handle::End(0), 0.0).unwrap(),
             [110.5, 0.0, 0.0]
@@ -699,7 +717,8 @@ mod tests {
     fn dragging_the_gap_keeps_the_count() {
         let row = layout(Pattern::Row(run(X, 3)));
         let apart = dragged(row, Handle::Gap(0), [5.3, 0.0, 0.0], Keep::Gap);
-        assert_eq!((count(&apart, 0), gap(&apart, 0)), (3, 15.0));
+        assert_eq!(count(&apart, 0), 3);
+        assert!((gap(&apart, 0) - 15.3).abs() < 1e-9);
     }
 
     #[test]
@@ -734,12 +753,12 @@ mod tests {
         };
         let mut last = start;
         for degrees in (0..=270).step_by(30) {
-            last = drag.to(at(f64::from(degrees)), false, Keep::Gap);
+            last = drag.to(at(f64::from(degrees)), false, FREE, Keep::Gap);
         }
         assert_eq!(count(&last, 0), 7);
         // Never onto the original.
         for degrees in (270..=500).step_by(30) {
-            last = drag.to(at(f64::from(degrees)), false, Keep::Gap);
+            last = drag.to(at(f64::from(degrees)), false, FREE, Keep::Gap);
         }
         assert_eq!(count(&last, 0), 7);
     }
@@ -757,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dragged_ring_angle_divides_the_turn() {
+    fn a_dragged_ring_angle_goes_by_steps_or_freely() {
         let start = ring(3);
         let mut drag = HandleDrag::new(start, Handle::Gap(0), 0.0).unwrap();
         let pivot = [50.0, 0.0, 0.0];
@@ -767,8 +786,35 @@ mod tests {
                 array::rotate(array::about(Z, degrees), sub([0.0; 3], pivot)),
             )
         };
-        assert!((gap(&drag.to(to(58.0), false, Keep::Gap), 0) - 60.0).abs() < 1e-9);
-        assert!((gap(&drag.to(to(58.0), true, Keep::Gap), 0) - 58.0).abs() < 1e-6);
+        assert!((gap(&drag.to(to(58.0), false, FREE, Keep::Gap), 0) - 58.0).abs() < 1e-6);
+        let steps = DragSteps {
+            distance: 10.0,
+            angle: 15.0,
+        };
+        assert!((gap(&drag.to(to(58.0), false, steps, Keep::Gap), 0) - 60.0).abs() < 1e-9);
+        // A point snapped to is exact.
+        assert!((gap(&drag.to(to(58.0), true, steps, Keep::Gap), 0) - 58.0).abs() < 1e-6);
+        assert!((gap(&drag.to(to(58.0), true, FREE, Keep::Gap), 0) - 58.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lengths_go_by_steps_only_when_asked() {
+        let row = layout(Pattern::Row(run(X, 3)));
+        let steps = DragSteps {
+            distance: 5.0,
+            angle: 0.0,
+        };
+        let mut drag = HandleDrag::new(row, Handle::Gap(0), 0.0).unwrap();
+        let to = add(drag.track().0, [3.3, 0.0, 0.0]);
+        assert!((gap(&drag.to(to, false, FREE, Keep::Gap), 0) - 13.3).abs() < 1e-9);
+        assert!((gap(&drag.to(to, false, steps, Keep::Gap), 0) - 15.0).abs() < 1e-9);
+        let mut center = HandleDrag::new(ring(3), Handle::Center, 0.0).unwrap();
+        let to = add(center.track().0, [3.3, 0.0, 0.0]);
+        let moved = center.to(to, false, steps, Keep::Gap);
+        assert!(matches!(
+            moved.value(Handle::Center),
+            Some(Value::Length(radius)) if (radius - 55.0).abs() < 1e-9
+        ));
     }
 
     #[test]
@@ -806,8 +852,11 @@ mod tests {
                 array::rotate(array::about(X, degrees), sub(from, middle)),
             )
         };
-        let twisted = drag.to(turned(60.0), false, Keep::Gap);
-        assert_eq!(twisted.value(Handle::Twist), Some(Value::Angle(15.0)));
+        let twisted = drag.to(turned(60.0), false, FREE, Keep::Gap);
+        assert!(matches!(
+            twisted.value(Handle::Twist),
+            Some(Value::Angle(twist)) if (twist - 15.0).abs() < 1e-9
+        ));
         // The handle stays under the mouse.
         assert!(close(
             twisted.place(Handle::Twist, 0.0).unwrap(),

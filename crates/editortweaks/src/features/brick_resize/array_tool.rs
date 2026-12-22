@@ -32,11 +32,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::array::{self, MOST_COPIES, Placement, Steps};
-use fast_geometry::layout::{Handle, HandleDrag, Keep, Layout, Pattern, Ring, Run, Track, Value};
+use fast_geometry::layout::{
+    DragSteps, Handle, HandleDrag, Keep, Layout, Pattern, Ring, Run, Track, Value,
+};
 
 use super::copies::{Batch, Source, Target};
 use super::draw::{self, Drawing};
 use super::geometry::{self, Bounds, Frame, Ray, Vec3};
+use super::grid;
 use super::parts::Part;
 use super::scene::{Placed, Scene, View};
 use super::snap::Snapper;
@@ -575,7 +578,13 @@ impl ArrayTool {
                 if let Some(to) = to {
                     let spread = ways::current().array.face == FaceArray::Spread;
                     let keeps = if spread { Keep::Count } else { Keep::Gap };
-                    let layout = handle.to(geometry::add(to, off), target.is_some(), keeps);
+                    let steps = grid::steps();
+                    let steps = DragSteps {
+                        distance: steps.distance,
+                        angle: steps.angle,
+                    };
+                    let to = geometry::add(to, off);
+                    let layout = handle.to(to, target.is_some(), steps, keeps);
                     keep(Some(layout));
                 }
             }
