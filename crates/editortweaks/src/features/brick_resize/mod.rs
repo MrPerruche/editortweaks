@@ -1349,7 +1349,8 @@ impl State {
                 self.gathered = wanted;
                 self.find_chain(game);
             }
-            if self.on_models
+            // In Fast Edit too without models: lines are hidden by bricks' real shapes.
+            if (self.on_models || held)
                 && let (Some(scene), Some(reader)) = (&mut self.scene, &game.models)
                 && !scene.has_models()
             {
@@ -3395,13 +3396,9 @@ impl State {
         } = shown;
         // Lines over the view: where bricks hide them.
         let strokes = match (view, &self.scene) {
-            (Some(view), Some(scene)) if !strokes.is_empty() => hidden::resolve(
-                &strokes,
-                scene,
-                self.on_models,
-                &view.pixels,
-                &scene.vehicle,
-            ),
+            (Some(view), Some(scene)) if !strokes.is_empty() => {
+                hidden::resolve(&strokes, scene, &view.pixels, &scene.vehicle)
+            }
             _ => Vec::new(),
         };
         // SAFETY: per the contract.
@@ -3471,7 +3468,13 @@ impl State {
             }
         }
         let mut colors = [None; outline_cases::CASES];
-        colors[EDITED_CASE] = Some(draw::to_srgb(palette.accent));
+        let edited = if self.in_constraints() {
+            // The brick a point placed would be relative to.
+            palette.guide
+        } else {
+            palette.accent
+        };
+        colors[EDITED_CASE] = Some(draw::to_srgb(edited));
         colors[TARGET_CASE] = Some(draw::to_srgb(palette.positive));
         if wanted.is_empty() && self.highlights.is_none() {
             return;
@@ -3593,7 +3596,7 @@ impl State {
                 let placed = scene.get(hover.index);
                 let part = box_part(placed, hover.piece, hover.point);
                 drawing.outline(&placed.frame, &placed.bounds, box_pen);
-                drawing.part(&placed.frame, &placed.bounds, part, draw::PART);
+                drawing.part(&placed.frame, &placed.bounds, part, draw::CONSTRAINT_PIECE);
             }
         } else if let (Some((control, _)), Some(chain)) = (self.curve_hover, &self.chain) {
             chain.draw(&mut drawing, Some(control));
@@ -4676,8 +4679,14 @@ unsafe fn view(
     let camera = geometry::closest_on_line(&aside, ray.origin, ray.direction)
         .filter(|&along| (-MOST_NEAR_CM..=0.0).contains(&along))
         .map_or(ray.origin, |along| geometry::along(&ray, along));
-    // Into the screen: across its right and down, the way the mouse's ray goes.
-    let across = geometry::normalized(geometry::cross(step_down, step_right))?;
+    // Into the screen, the way the camera looks: across the near plane the rays start on. Not
+    // across the steps of the mouse's ray, which is the ray's own direction: how far in front of the
+    // camera things are went by where the mouse was, and lines on the other side of the view were
+    // taken as behind the camera.
+    let below = ray_at([mouse[0], mouse[1] + EYE_PIXELS])?;
+    let starts = [&aside, &below].map(|other| geometry::sub(other.origin, ray.origin));
+    let across = geometry::normalized(geometry::cross(starts[1], starts[0]))
+        .or_else(|| geometry::normalized(geometry::cross(step_down, step_right)))?;
     let forward = if geometry::dot(across, ray.direction) < 0.0 {
         geometry::scale(across, -1.0)
     } else {
@@ -5182,6 +5191,7 @@ unsafe fn palette(game: &Game) -> Palette {
             *role = [red, green, blue];
         }
     }
+    palette.guide = fast_geometry::guide_color::guide_color(palette.accent);
     palette
 }
 

@@ -1,5 +1,5 @@
 //! What Fast Edit shows as meshes in the world: the face under the mouse or dragged filled with a
-//! see-through tint of the accent color, and the push/pull arrow on a face that resizes (see
+//! see-through tint of the accent color (constraints' planes in theirs, fainter), and the push/pull arrow on a face that resizes (see
 //! [`super::draw::Drawing::fill`] and [`super::draw::Drawing::arrow`]).
 //!
 //! Both are procedural meshes (`game::procedural_mesh`) attached to the editor's root component
@@ -16,6 +16,7 @@ use std::sync::{Once, OnceLock};
 
 use brickrust::ue::coreuobject::UObjectBase;
 
+use super::draw::Fill;
 use super::geometry::{self, Vec3};
 use crate::features::view_modes::physics::arrows::{self, Arrow};
 use crate::game::editor_object::Transform;
@@ -29,6 +30,8 @@ use crate::prelude::*;
 
 /// How much the fill shows (its opacity).
 const FILL_OPACITY: f32 = 0.25;
+/// How much a constraint's plane shows: it's there all the time, over bricks.
+const GUIDE_OPACITY: f32 = 0.12;
 /// The see-through material and its parameters (as `features/references/looks.rs` uses them).
 const SEE_THROUGH: &str = "Widget3DPassThrough_Translucent_OneSided";
 const SEE_THROUGH_TEXTURE: &str = "SlateUI";
@@ -115,6 +118,8 @@ impl Shown {
 /// The fill's and the arrow's meshes, kept from one frame to the next.
 pub struct FaceMeshes {
     fill: Shown,
+    /// Fills in another color than the accent: constraints'.
+    guide: Shown,
     arrow: Shown,
     /// Making the meshes or the fill's material failed (logged): no more tries.
     failed: bool,
@@ -136,13 +141,14 @@ impl FaceMeshes {
     pub const fn new() -> Self {
         Self {
             fill: Shown::new(),
+            guide: Shown::new(),
             arrow: Shown::new(),
             failed: false,
         }
     }
 
-    /// Shows `fills` (polygons, in the world) and `arrows` (in the world) in the editor `editor`,
-    /// in `accent` (linear), and hides what isn't asked for.
+    /// Shows `fills` (in `accent` or one other color) and `arrows` (in the world, in `accent`,
+    /// linear) in the editor `editor`, and hides what isn't asked for.
     ///
     /// # Safety
     /// `editor` must be the live editor. Game thread only.
@@ -150,12 +156,16 @@ impl FaceMeshes {
         &mut self,
         editor: *mut UObjectBase,
         accent: [f32; 3],
-        fills: &[Vec<Vec3>],
+        fills: &[Fill],
         arrows: &[Arrow],
     ) {
-        if fills.is_empty() && arrows.is_empty() && !self.fill.visible && !self.arrow.visible {
+        let meshes = [&self.fill, &self.guide, &self.arrow];
+        if fills.is_empty() && arrows.is_empty() && !meshes.iter().any(|mesh| mesh.visible) {
             return;
         }
+        let (own, others): (Vec<&Fill>, Vec<&Fill>) =
+            fills.iter().partition(|fill| fill.color == accent);
+        let guide_color = others.first().map_or(accent, |fill| fill.color);
         let Some(kit) = kit() else { return };
         // SAFETY: per the contract; the marker and the root are live components if not null.
         unsafe {
@@ -171,27 +181,37 @@ impl FaceMeshes {
             }
             if parent.is_null() || self.failed {
                 hide(kit, &mut self.fill);
+                hide(kit, &mut self.guide);
                 hide(kit, &mut self.arrow);
                 return;
             }
             let to_local = local_space(kit, parent);
-            let fill = to_local
-                .as_ref()
-                .map(|to_local| fill_triangles(fills, to_local));
+            let filled = |fills: &[&Fill]| {
+                to_local
+                    .as_ref()
+                    .map(|to_local| fill_triangles(fills, to_local))
+                    .unwrap_or_default()
+            };
             let arrow = to_local
                 .as_ref()
                 .map(|to_local| arrow_triangles(arrows, to_local));
             let wanted = [
-                (Look::Fill, &mut self.fill, fill.unwrap_or_default()),
-                (Look::Arrow, &mut self.arrow, arrow.unwrap_or_default()),
+                (Look::Fill, accent, &mut self.fill, filled(&own)),
+                (Look::Guide, guide_color, &mut self.guide, filled(&others)),
+                (
+                    Look::Arrow,
+                    accent,
+                    &mut self.arrow,
+                    arrow.unwrap_or_default(),
+                ),
             ];
-            for (look, shown, triangles) in wanted {
+            for (look, color, shown, triangles) in wanted {
                 if triangles.corners.is_empty() {
                     hide(kit, shown);
                     continue;
                 }
-                let Some(material) = look.material(kit, editor, marker, accent, shown) else {
-                    if matches!(look, Look::Fill) {
+                let Some(material) = look.material(kit, editor, marker, color, shown) else {
+                    if !matches!(look, Look::Arrow) {
                         self.failed = true;
                     }
                     hide(kit, shown);
@@ -230,10 +250,11 @@ impl FaceMeshes {
     }
 }
 
-/// Which of the two meshes: they differ in material.
+/// Which of the meshes: they differ in material.
 #[derive(Clone, Copy)]
 enum Look {
     Fill,
+    Guide,
     Arrow,
 }
 
@@ -265,7 +286,7 @@ impl Look {
                 return Some(material);
             }
             let material = match self {
-                Look::Fill => fill_material(kit, editor),
+                Look::Fill | Look::Guide => fill_material(kit, editor),
                 Look::Arrow => arrow_material(kit, editor, marker),
             }?;
             self.color(kit, material, accent);
@@ -280,8 +301,12 @@ impl Look {
         // SAFETY: per the contract.
         unsafe {
             match self {
-                Look::Fill => {
-                    let tint = [r, g, b, FILL_OPACITY];
+                Look::Fill | Look::Guide => {
+                    let opacity = match self {
+                        Look::Guide => GUIDE_OPACITY,
+                        _ => FILL_OPACITY,
+                    };
+                    let tint = [r, g, b, opacity];
                     kit.textures.set_color(material, SEE_THROUGH_TINT, tint);
                 }
                 Look::Arrow => {
@@ -410,11 +435,12 @@ unsafe fn local_space(kit: &Kit, parent: *mut UObjectBase) -> Option<LocalSpace>
     })
 }
 
-/// `fills` (polygons in the world, each going round its face) as triangles, fanned from each one's
+/// `fills` as triangles, fanned from each one's
 /// first point, on both sides.
-fn fill_triangles(fills: &[Vec<Vec3>], to_local: &LocalSpace) -> Triangles {
+fn fill_triangles(fills: &[&Fill], to_local: &LocalSpace) -> Triangles {
     let mut triangles = Triangles::default();
-    for polygon in fills.iter().filter(|polygon| polygon.len() >= 3) {
+    let polygons = fills.iter().map(|fill| &fill.corners);
+    for polygon in polygons.filter(|polygon| polygon.len() >= 3) {
         let first = u32::try_from(triangles.positions.len()).unwrap_or(u32::MAX);
         let normal = geometry::normalized(geometry::cross(
             geometry::sub(polygon[1], polygon[0]),

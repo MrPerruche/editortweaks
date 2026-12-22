@@ -75,14 +75,14 @@ pub fn install() -> Result<(), String> {
         row(
             "FaceShape",
             "Faces",
-            "What clicking a face makes (Ctrl + wheel over one): its plane, or the brick's box (its surface).",
+            "What clicking a face makes (Ctrl + wheel over one): a point there, its whole plane, or the brick's box (its surface).",
             Value::List(&FACE_SHAPE),
         )?
         .when(in_constraints),
         row(
             "EdgeShape",
             "Edges",
-            "What clicking an edge makes (Ctrl + wheel over one): its line, or the cylinder about the brick's middle along it.",
+            "What clicking an edge makes (Ctrl + wheel over one): a point there, its whole line, or the cylinder about the brick's middle along it.",
             Value::List(&EDGE_SHAPE),
         )?
         .when(in_constraints),

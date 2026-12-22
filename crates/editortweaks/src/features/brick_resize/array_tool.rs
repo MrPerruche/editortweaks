@@ -733,10 +733,11 @@ impl ArrayTool {
         if let Some(drag) = &self.drag
             && let Some(snapped) = drag.snapper.snapped()
         {
-            drawing.mark(
-                draw::Mark::Circle,
+            drawing.snap_mark(
+                snapped.kind.mark(),
                 snapped.target.point,
-                draw::MARK_PIXELS,
+                snapped.target.normal,
+                drag.snapper.snapped_for().as_secs_f64(),
                 draw::SNAP_POINT,
             );
         }

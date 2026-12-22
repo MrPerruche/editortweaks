@@ -2,19 +2,25 @@
 //! widgets: smooth-edged and the same width however far they are, in the UI style's colors, with
 //! a soft shadow where they need to stand out ([`ScreenStroke`]). Each line is a border turned
 //! along it, showing a stretch of line ([`LinePicture`]) stretched to its length; a dashed line is
-//! a few borders, each showing [`chip_image::LINE_PERIODS`] dashes. Bricks in front of a line are
-//! taken into account before ([`super::hidden`]).
+//! a few borders, each showing some dashes. Bricks in front of a line are taken into account before
+//! ([`super::hidden`]).
+//!
+//! The canvas doesn't cut what's on it at its edges and is drawn after the panel on its left and the
+//! bar above: lines are cut to it here. They're under everything else on it.
 
 use brickrust::ue::coreuobject::UObjectBase;
 
-use super::chip_image::{self, LINE_PERIODS, LinePicture};
+use fast_geometry::screen;
+
+use super::chip_image::{self, LinePicture};
 use super::draw::ScreenStroke;
 use super::overlay::{self, Layer, Pictures};
 use super::snap_chip::PIXELS_PER_UNIT;
 use crate::game::viewport::Viewport;
 
-/// Draw order of lines among the canvas's children: under the lengths' texts and the chips.
-const Z_ORDER: i32 = crate::game::view_text::Z_ORDER - 10;
+/// Draw order of lines among the canvas's children: under the chips, the lengths' texts, and the
+/// game's own widgets there (at 0).
+const Z_ORDER: i32 = -30;
 /// A line's shadow on each side, where it has one (the canvas's units).
 const RIM_UNITS: f32 = 1.5;
 /// Lines shorter than this aren't drawn (the canvas's units).
@@ -57,6 +63,7 @@ impl ScreenLines {
             let Some((panel, space)) = self.layer.begin(kit, controller) else {
                 return;
             };
+            let canvas = kit.canvas.local_size(panel);
             let mut used = 0;
             for stroke in strokes {
                 let [Some(start), Some(end)] =
@@ -70,37 +77,52 @@ impl ScreenLines {
                 if length < SHORTEST_UNITS {
                     continue;
                 }
-                let picture = picture(stroke);
-                let key = format!("{picture:?}");
-                let Some(texture) = self
-                    .pictures
-                    .texture(kit, editor, key, || chip_image::draw_line(picture))
-                else {
+                // What's on the canvas of it.
+                let shown = match canvas {
+                    Some(size) => screen::inside([start, end], size),
+                    None => Some([0.0, 1.0]),
+                };
+                let Some(shown) = shown else {
                     continue;
                 };
-                let height = picture.size()[1] as f32 / PIXELS_PER_UNIT;
+                let [from, to] = shown.map(|share| (share * f64::from(length)) as f32);
                 let degrees = along[1].atan2(along[0]).to_degrees();
                 let direction = [along[0] / length, along[1] / length];
-                // Pieces along the line: one for a solid line (its ends square, half its width
-                // past them, so lines meeting at a corner close it), a few for a dashed one.
-                let (from, total, count) = match picture.dash {
-                    Some([dash, gap]) => {
-                        let period = (dash + gap) as f32 / PIXELS_PER_UNIT;
-                        let count = (length / (period * LINE_PERIODS as f32)).round().max(1.0);
-                        (0.0, length, count as usize)
-                    }
+                // Pieces along the line (where from, how long, how many dashes): one for a solid
+                // line, a few for a dashed one.
+                let pieces: Vec<(f32, f32, u32)> = match stroke.dash {
+                    Some([dash, gap]) => screen::dashes(
+                        length.into(),
+                        [from, to].map(f64::from),
+                        (dash + gap).into(),
+                    )
+                    .iter()
+                    .map(|piece| (piece.from as f32, piece.length as f32, piece.count))
+                    .collect(),
                     None => {
-                        let cap = stroke.units / 2.0;
-                        (-cap, length + 2.0 * cap, 1)
+                        // Its ends square, half its width past them, so lines meeting at a corner
+                        // close it; not where it's cut.
+                        let cap = |cut: bool| if cut { 0.0 } else { stroke.units / 2.0 };
+                        let from = from - cap(shown[0] > 0.0);
+                        let to = to + cap(shown[1] < 1.0);
+                        vec![(from, to - from, 0)]
                     }
                 };
-                let piece = total / count as f32;
-                for index in 0..count {
+                for (from, piece, dashes) in pieces {
+                    let picture = picture(stroke, dashes);
+                    let height = picture.size()[1] as f32 / PIXELS_PER_UNIT;
+                    let key = format!("{picture:?}");
+                    let Some(texture) = self
+                        .pictures
+                        .texture(kit, editor, key, || chip_image::draw_line(picture))
+                    else {
+                        break;
+                    };
                     let Some(slot) = self.layer.slot(kit, panel, used) else {
                         break;
                     };
                     used += 1;
-                    let middle_along = from + piece * (index as f32 + 0.5);
+                    let middle_along = from + piece / 2.0;
                     let middle = [0, 1].map(|axis| start[axis] + direction[axis] * middle_along);
                     let size = [piece, height];
                     let corner = [0, 1].map(|axis| middle[axis] - size[axis] / 2.0);
@@ -112,12 +134,13 @@ impl ScreenLines {
     }
 }
 
-/// The picture a stroke shows, in the texture's pixels.
-fn picture(stroke: &ScreenStroke) -> LinePicture {
+/// The picture a stroke shows, in the texture's pixels, with `dashes` dashes if it's dashed.
+fn picture(stroke: &ScreenStroke, dashes: u32) -> LinePicture {
     let pixels = |units: f32| (units * PIXELS_PER_UNIT).round().max(1.0) as u32;
     LinePicture {
         core: pixels(stroke.units),
         rim: if stroke.rim { pixels(RIM_UNITS) } else { 0 },
         dash: stroke.dash.map(|[dash, gap]| [pixels(dash), pixels(gap)]),
+        dashes,
     }
 }

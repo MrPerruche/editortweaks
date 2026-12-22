@@ -69,8 +69,8 @@ static CURRENT: Mutex<Ways> = Mutex::new(Ways {
         edge: EdgeArray::Grid,
     },
     shapes: ShapeWays {
-        face: FaceShape::Plane,
-        edge: EdgeShape::Line,
+        face: FaceShape::Point,
+        edge: EdgeShape::Point,
         corner: CornerShape::Point,
     },
 });

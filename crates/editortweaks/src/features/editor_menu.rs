@@ -75,7 +75,7 @@ pub fn on_click_when(keybind: &'static Keybind, handler: Handler, available: fn(
 }
 
 /// [`on_click_when`] for a switch: its button in the bottom bar reads `name` and whether it's `on`
-/// ("Snap: On"). Call [`refresh_bottom_bar`] when either answer changes. Before engine init (in
+/// ("Snap: On"), and is lit while it is. Call [`refresh_bottom_bar`] when either answer changes. Before engine init (in
 /// `on_load`).
 pub fn toggle_when(
     keybind: &'static Keybind,
@@ -88,7 +88,7 @@ pub fn toggle_when(
         keybind,
         handler,
         available: Some(available),
-        active: None,
+        active: Some(on),
         switch: Some(Switch { name, on }),
         button: None,
     });

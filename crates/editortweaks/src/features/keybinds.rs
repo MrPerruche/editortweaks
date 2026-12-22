@@ -476,7 +476,7 @@ pub static SUBMODE_ARRAY: Keybind = Keybind::bar(
 pub static SUBMODE_CONSTRAINTS: Keybind = Keybind::bar(
     "EditorTweaks_SubmodeConstraints",
     "Constraints",
-    "Click points one after another, then press Enter: two make a line, more a plane, one a point to turn about. Or click an edge or a face of a brick for its line or plane. Click and drag points to move them, Delete deletes them. Moving, resizing and copies go by them.",
+    "Click points one after another, then press Enter: two make a line, more a plane, one a point to turn about. Ctrl + wheel over an edge or a face has a click make its whole line or plane. Click and drag points, or a constraint's icon, to move them; Delete deletes them. Moving, resizing and copies go by them.",
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Lock.T_Lock"),
 );
 

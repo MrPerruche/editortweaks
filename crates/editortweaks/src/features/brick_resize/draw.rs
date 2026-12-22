@@ -15,7 +15,7 @@
 
 use core::f64::consts::TAU;
 
-use super::chip_image::Picture;
+use super::chip_image::{Icon, Picture};
 use super::geometry::{self, Bounds, Frame, Vec3, WidthRule};
 use super::model::{BrickModel, Element};
 use super::parts::Part;
@@ -35,6 +35,9 @@ pub enum Ink {
     Negative,
     /// `Foreground`, the text's color: boxes.
     Foreground,
+    /// Guides, what the tools go by (the line tool's line, constraints): purple, unless the accent is
+    /// (`fast_geometry::guide_color`).
+    Guide,
     Own([f32; 3]),
 }
 
@@ -48,6 +51,8 @@ pub struct Palette {
     pub foreground: [f32; 3],
     /// `Default`: the panels' color (chips' bodies).
     pub panel: [f32; 3],
+    /// Not the style's: picked to differ from its accent.
+    pub guide: [f32; 3],
 }
 
 impl Palette {
@@ -59,6 +64,7 @@ impl Palette {
         negative: [0.75, 0.06, 0.05],
         foreground: [0.847, 0.847, 0.847],
         panel: [0.065, 0.068, 0.082],
+        guide: fast_geometry::guide_color::PURPLE,
     };
 
     pub fn ink(&self, ink: Ink) -> [f32; 3] {
@@ -67,6 +73,7 @@ impl Palette {
             Ink::Positive => self.positive,
             Ink::Negative => self.negative,
             Ink::Foreground => self.foreground,
+            Ink::Guide => self.guide,
             Ink::Own(color) => color,
         }
     }
@@ -84,6 +91,8 @@ pub struct Pen {
     pub on_top: bool,
     pub halo: bool,
     pub dotted_behind: bool,
+    /// Whether it's dotted all along.
+    pub dotted: bool,
     /// Whether a face it draws is filled too, see-through (see [`Drawing::fill`]).
     pub fills: bool,
 }
@@ -97,6 +106,7 @@ impl Pen {
             on_top: true,
             halo: true,
             dotted_behind: false,
+            dotted: false,
             fills: false,
         }
     }
@@ -121,6 +131,13 @@ impl Pen {
     const fn dotted_behind(self) -> Self {
         Self {
             dotted_behind: true,
+            ..self
+        }
+    }
+
+    const fn dotted(self) -> Self {
+        Self {
+            dotted: true,
             ..self
         }
     }
@@ -158,32 +175,32 @@ pub const FAINT_BOX: Pen = Pen::new(Ink::Foreground, 0.0).in_world().faded(0.35)
 /// The box of a brick that can't be resized (no `BrickSize`).
 pub const FIXED_BOX: Pen = Pen::new(Ink::Own([0.15, 0.15, 0.15]), 0.0).in_world();
 /// The part being pointed at or dragged.
-pub const PART: Pen = Pen::new(Ink::Accent, 6.0).dotted_behind().filling();
+pub const PART: Pen = Pen::new(Ink::Accent, 3.5).dotted_behind().filling();
 /// The box a resized brick had when grabbed (dashed).
 pub const GHOST: Pen = Pen::new(Ink::Foreground, 1.0);
 /// The brick a Bridge click would make (its faces filled, see-through).
-pub const BRIDGE: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind().filling();
+pub const BRIDGE: Pen = Pen::new(Ink::Accent, 1.2).dotted_behind().filling();
 /// Copies an array would make, past the few whose faces are filled (`array_tool`).
-pub const COPY: Pen = Pen::new(Ink::Accent, 1.5).dotted_behind();
+pub const COPY: Pen = Pen::new(Ink::Accent, 1.2).dotted_behind();
 /// Many copies: the engine's thinnest lines, hidden by bricks in front.
 pub const COPY_FAR: Pen = Pen::new(Ink::Accent, 0.0).in_world();
 /// A part of a brick's model that can't drag its box (its brick can't be resized, or it's in the
 /// middle of the box).
-pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 5.0).dotted_behind();
+pub const FIXED_PART: Pen = Pen::new(Ink::Negative, 3.0).dotted_behind();
 /// The box and part snapped to, and the point (where it can't show as a chip, see
 /// [`Drawing::snap_mark`]).
 pub const TARGET_BOX: Pen = Pen::new(Ink::Positive, 1.0);
-pub const TARGET: Pen = Pen::new(Ink::Positive, 5.0).dotted_behind();
-pub const SNAP_POINT: Pen = Pen::new(Ink::Positive, 3.0);
+pub const TARGET: Pen = Pen::new(Ink::Positive, 3.0).dotted_behind();
+pub const SNAP_POINT: Pen = Pen::new(Ink::Positive, 2.0);
 /// The stretch of an edge a snap point is halfway along, between two crossings.
-pub const SPAN: Pen = Pen::new(Ink::Accent, 1.5);
+pub const SPAN: Pen = Pen::new(Ink::Accent, 1.2);
 /// From the dragged part to the point it snapped to, where they're apart (dashed): what it lines
 /// up with.
-pub const GUIDE: Pen = Pen::new(Ink::Accent, 1.5);
+pub const GUIDE: Pen = Pen::new(Ink::Accent, 1.2);
 /// The selected spinners' curve (`spinner_curve`): its centre line, its nodes and handles' tips,
 /// and its handles.
-pub const CURVE: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 1.5);
-pub const CURVE_CONTROL: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 2.5);
+pub const CURVE: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 1.2);
+pub const CURVE_CONTROL: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 2.0);
 pub const CURVE_HANDLE: Pen = Pen::new(Ink::Own([0.0, 0.8, 0.55]), 1.0).without_halo();
 /// From a curve's control the spinners hold back to where the mouse asks for it (dashed).
 pub const CURVE_HELD: Pen = Pen::new(Ink::Own([1.0, 0.35, 0.2]), 1.5);
@@ -192,21 +209,27 @@ pub const HUB: Pen = Pen::new(Ink::Own([0.55, 0.85, 1.0]), 1.5).in_world();
 /// Where the mouse points while resizing, when the engine hides the cursor.
 pub const POINTER: Pen = Pen::new(Ink::Own([1.0, 1.0, 1.0]), 2.0);
 
-/// A constraint (`constraints`), one that doesn't count, and the one a click would make: purple
-/// like the line tool's, both being guides the tools keep to; grey while it doesn't count.
-pub const CONSTRAINT: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.5).dotted_behind();
-pub const CONSTRAINT_OFF: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 1.0)
-    .faded(0.7)
-    .dotted_behind();
-pub const CONSTRAINT_PREVIEW: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.0).faded(0.6);
+/// A constraint (`constraints`), its plane filled see-through; one chosen or with the mouse on it;
+/// one that doesn't count (grey, dotted); the one a click would make, and the brick's piece it's of.
+/// All in the guides' color, like the line tool's, both being what the tools go by: nothing of a
+/// constraint is in the accent, which is for bricks.
+pub const CONSTRAINT: Pen = Pen::new(Ink::Guide, 1.4).dotted_behind().filling();
+pub const CONSTRAINT_LIT: Pen = Pen::new(Ink::Guide, 2.4).dotted_behind().filling();
+pub const CONSTRAINT_OFF: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 1.2)
+    .without_halo()
+    .faded(0.8)
+    .dotted_behind()
+    .dotted();
+pub const CONSTRAINT_PREVIEW: Pen = Pen::new(Ink::Guide, 1.4).faded(0.8).dotted();
+pub const CONSTRAINT_PIECE: Pen = Pen::new(Ink::Guide, 2.4).dotted_behind().filling();
 
 /// A line moved bricks turn about or slide along (see `hinge`), its points, and what a click would
 /// place: purple, the line tool's own.
-pub const LINE: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 2.5);
-/// The line past its points: the thinnest, hidden by bricks in front of it.
-pub const LINE_PAST: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 0.0).in_world();
+pub const LINE: Pen = Pen::new(Ink::Guide, 1.8);
+/// The line past its points: the thinnest, dotted, hidden by bricks in front of it.
+pub const LINE_PAST: Pen = Pen::new(Ink::Guide, 0.0).in_world().dotted();
 /// The circle a grabbed point goes round the line on.
-pub const CIRCLE: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.5);
+pub const CIRCLE: Pen = Pen::new(Ink::Guide, 1.2);
 
 /// How long a corner's marks along its edges are (pixels), and the pointer's cross.
 const CORNER_MARK_PIXELS: f32 = 22.0;
@@ -300,12 +323,17 @@ pub struct ScreenStroke {
 }
 
 /// The width over the view of a line of the thinnest pen (the canvas's units).
-const THINNEST_UNITS: f32 = 1.5;
+const THINNEST_UNITS: f32 = 1.1;
 /// How much wider than its pen's pixels a line shows over the view: the pens were sized for the
 /// engine's lines, which look heavier than the same width over the view.
 const WIDTH_SCALE: f32 = 1.6;
 /// How much longer than its pen's pixels a dash and its gap show over the view.
 const DASH_SCALE: f32 = 2.0;
+
+/// The dots of a dotted line `units` wide, and the gaps between them (the canvas's units).
+pub fn dots(units: f32) -> [f32; 2] {
+    [units, units * 2.2]
+}
 
 /// The normal (length 1) of the face going round `corners`, on the side away from `inside`.
 pub fn face_normal(corners: &[Vec3], inside: Vec3) -> Option<Vec3> {
@@ -385,9 +413,31 @@ pub struct Chip {
     pub size: f32,
 }
 
-/// How wide a snap point's chip and a corner's handle show (the canvas's units).
-pub const CHIP_UNITS: f32 = 36.0;
-pub const HANDLE_UNITS: f32 = 22.0;
+/// How a constraint's chip looks (see [`Drawing::icon`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconLook {
+    Normal,
+    /// Chosen: its colors the other way round.
+    Chosen,
+    /// Of a constraint that doesn't count: grey.
+    Off,
+}
+
+/// How much bigger a chip is with the mouse on it.
+const HOVERED_SIZE: f32 = 1.2;
+/// How much of the guides' color the light color of their chips has.
+const LIGHT_SHARE: f32 = 0.15;
+/// The color of chips that don't count (sRGB).
+const OFF_COLOR: [f32; 3] = [0.45, 0.45, 0.45];
+
+/// A see-through fill of a face (see [`Drawing::fill`]).
+#[derive(Clone, Debug)]
+pub struct Fill {
+    /// Going round it, in the world.
+    pub corners: Vec<Vec3>,
+    /// Linear.
+    pub color: [f32; 3],
+}
 
 /// What shows this frame, as [`Drawing`] made it: lines, chips over the view, and see-through face
 /// fills (polygons) and push/pull arrows as meshes (`face_mesh`), in the world.
@@ -397,7 +447,7 @@ pub struct Shown {
     /// Lines over the view, in the vehicle (see `hidden`).
     pub strokes: Vec<Stroke>,
     pub chips: Vec<Chip>,
-    pub fills: Vec<Vec<Vec3>>,
+    pub fills: Vec<Fill>,
     pub arrows: Vec<Arrow>,
 }
 
@@ -415,7 +465,7 @@ pub struct Drawing {
     /// Drawn first, under all the lines.
     halos: Vec<Line>,
     chips: Vec<Chip>,
-    fills: Vec<Vec<Vec3>>,
+    fills: Vec<Fill>,
     arrows: Vec<Arrow>,
     pixels: PixelSize,
     /// Where the vehicle is in the world.
@@ -455,8 +505,8 @@ impl Drawing {
     }
 
     /// A see-through fill of the face going round `corners` (in the vehicle), `outward` its side
-    /// out of the brick: just out of it, so the face doesn't hide it.
-    pub fn fill(&mut self, corners: &[Vec3], outward: Vec3) {
+    /// out of the brick: just out of it, so the face doesn't hide it. In `pen`'s color.
+    pub fn fill(&mut self, corners: &[Vec3], outward: Vec3, pen: Pen) {
         if corners.len() < 3 {
             return;
         }
@@ -467,11 +517,12 @@ impl Drawing {
             1.0 / corners.len() as f64,
         );
         let out = geometry::scale(outward, self.pixels.of(FILL_OUT_PIXELS, middle));
-        let polygon = corners
+        let corners = corners
             .iter()
             .map(|&corner| self.vehicle.point(geometry::add(corner, out)))
             .collect();
-        self.fills.push(polygon);
+        let color = self.palette.ink(pen.color);
+        self.fills.push(Fill { corners, color });
     }
 
     /// A push/pull arrow from `from` (a face's middle, in the vehicle) along `direction` (out of
@@ -493,6 +544,14 @@ impl Drawing {
     /// faces don't hide it), and on top thin and dotted in the same color, which only shows where
     /// the solid one is hidden (it's inside it elsewhere).
     pub fn segment(&mut self, start: Vec3, end: Vec3, pen: Pen) {
+        if pen.dotted && !self.chips_show {
+            let pen = Pen {
+                dotted: false,
+                ..pen
+            };
+            self.dashes(start, end, pen, DOT_PIXELS, DOT_GAP_PIXELS);
+            return;
+        }
         if self.chips_show {
             self.strokes.push(self.screen_stroke(start, end, pen, None));
             return;
@@ -526,12 +585,13 @@ impl Drawing {
     /// A line over the view from `start` to `end`, dashed as `dash` says (the canvas's units).
     fn screen_stroke(&self, start: Vec3, end: Vec3, pen: Pen, dash: Option<[f32; 2]>) -> Stroke {
         let [red, green, blue] = self.palette.ink(pen.color);
+        let units = pen.pixels.max(THINNEST_UNITS) * WIDTH_SCALE;
         Stroke {
             ends: [start, end],
             color: [red, green, blue, pen.opacity],
-            units: pen.pixels.max(THINNEST_UNITS) * WIDTH_SCALE,
+            units,
             rim: pen.halo,
-            dash,
+            dash: dash.or_else(|| pen.dotted.then(|| dots(units))),
             behind: pen.behind(),
         }
     }
@@ -660,7 +720,7 @@ impl Drawing {
                 let outward =
                     geometry::sub(frame.point(sides.map(f64::from)), frame.point([0.0; 3]));
                 if let Some(outward) = geometry::normalized(outward) {
-                    self.fill(&corners, outward);
+                    self.fill(&corners, outward, pen);
                 }
             }
         }
@@ -700,7 +760,7 @@ impl Drawing {
                     if let Some(outward) = geometry::normalized(outward) {
                         let shown: Vec<Vec3> =
                             corners.iter().map(|&corner| frame.point(corner)).collect();
-                        self.fill(&shown, outward);
+                        self.fill(&shown, outward, pen);
                     }
                 }
             }
@@ -730,7 +790,7 @@ impl Drawing {
                         .collect();
                     // Out of the brick: away from its middle.
                     if let Some(outward) = face_normal(&corners, frame.point([0.0; 3])) {
-                        self.fill(&corners, outward);
+                        self.fill(&corners, outward, pen);
                     }
                 }
             }
@@ -852,14 +912,15 @@ impl Drawing {
         pen: Pen,
     ) {
         if self.chips_show {
+            let picture = Picture::Snap {
+                mark,
+                ring: to_srgb(self.palette.ink(pen.color)),
+                body: to_srgb(self.palette.panel),
+            };
             self.chips.push(Chip {
                 at: math::narrow(self.vehicle.point(point)),
-                picture: Picture::Snap {
-                    mark,
-                    ring: to_srgb(self.palette.ink(pen.color)),
-                    body: to_srgb(self.palette.panel),
-                },
-                size: popped(CHIP_UNITS, seconds),
+                picture,
+                size: popped(picture.units(), seconds),
             });
             return;
         }
@@ -873,13 +934,62 @@ impl Drawing {
 
     /// A corner's handle at `point` (in the vehicle), over the view, in `pen`'s color.
     fn handle(&mut self, point: Vec3, pen: Pen) {
+        let picture = Picture::Handle {
+            fill: to_srgb(self.palette.ink(pen.color)),
+        };
         self.chips.push(Chip {
             at: math::narrow(self.vehicle.point(point)),
-            picture: Picture::Handle {
-                fill: to_srgb(self.palette.ink(pen.color)),
-            },
-            size: HANDLE_UNITS,
+            picture,
+            size: picture.units(),
         });
+    }
+
+    /// A constraint's `icon` in a round chip at `point` (in the vehicle), over the view: a point's,
+    /// or what the constraint is; bigger while `hovered`. Where chips can't show, a point's cross
+    /// or circle as lines.
+    pub fn icon(&mut self, icon: Icon, point: Vec3, look: IconLook, hovered: bool) {
+        if !self.chips_show {
+            let pen = match look {
+                IconLook::Off => CONSTRAINT_OFF,
+                IconLook::Normal if !hovered => CONSTRAINT,
+                _ => CONSTRAINT_LIT,
+            };
+            match icon {
+                Icon::Relative => self.mark(Mark::Cross, point, END_MARK_PIXELS, pen),
+                Icon::Global => self.mark(Mark::Circle, point, END_MARK_PIXELS, pen),
+                _ => {}
+            }
+            return;
+        }
+        let color = match look {
+            IconLook::Off => OFF_COLOR,
+            _ => to_srgb(self.palette.guide),
+        };
+        let light = color.map(|value| 1.0 - (1.0 - value) * LIGHT_SHARE);
+        let is_point = matches!(icon, Icon::Relative | Icon::Global);
+        let (ring, body, shape) = match (look, is_point) {
+            (IconLook::Chosen, true) => (light, light, color),
+            (IconLook::Chosen, false) => (light, color, light),
+            (_, true) => (color, color, light),
+            (_, false) => (color, to_srgb(self.palette.panel), light),
+        };
+        let picture = Picture::Round {
+            icon,
+            ring,
+            body,
+            shape,
+        };
+        let bigger = if hovered { HOVERED_SIZE } else { 1.0 };
+        self.chips.push(Chip {
+            at: math::narrow(self.vehicle.point(point)),
+            picture,
+            size: picture.units() * bigger,
+        });
+    }
+
+    /// Where the camera is, in the vehicle.
+    pub fn camera(&self) -> Vec3 {
+        self.pixels.camera
     }
 
     /// The size of a pixel at `point`, in centimeters.

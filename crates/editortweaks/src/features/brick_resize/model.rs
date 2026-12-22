@@ -525,6 +525,11 @@ impl BrickModel {
             .map(|(element, point)| Pointing::Beside { element, point })
     }
 
+    /// How many triangles [`Self::hit`] tries.
+    pub fn triangle_count(&self) -> usize {
+        self.model.triangles.len()
+    }
+
     /// Where `ray` (in the brick) first meets the model (either side of a triangle; facing it first
     /// where two are as far), and the face there.
     pub fn hit(&self, ray: &Ray) -> Option<(f64, u32)> {

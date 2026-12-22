@@ -5,9 +5,10 @@
 //!   adds a point, on a brick (relative to it) or in empty space (global). The type key (Enter), or
 //!   a click on its first or last point, finishes it; Escape drops it, the Cancel key takes its last
 //!   point back.
-//! - A click on an edge or a face makes its line or plane at once (or what the submode's ways say).
-//! - Constraints are handled like bricks: a click on a point chooses it, on what's between points all
-//!   of them (Shift adds, or takes out); dragging moves what's chosen, onto snap points while
+//! - With the submode's ways, a click on an edge or a face makes its line or plane at once instead.
+//! - Constraints are handled like bricks, by their chips: a click on a point's chooses it, on the one
+//!   saying what the constraint is, all of them (Shift adds, or takes out). What's between them
+//!   isn't clicked: points go anywhere on it. dragging moves what's chosen, onto snap points while
 //!   snapping; Delete deletes it, Hide switches its constraints on or off, Cancel lets it go.
 //! - [`keybinds::POINT_KIND`] switches the chosen points between relative and global.
 
@@ -17,10 +18,10 @@ use fast_geometry::constraint::{Bricks, Form, Measure, Point};
 use fast_geometry::shape::Shape;
 
 use super::constraints::{self, Chosen, Made, MadePoint};
-use super::draw::{self, Drawing};
+use super::draw::{self, Drawing, IconLook};
 use super::geometry::{self, Vec3};
 use super::hinge;
-use super::line_label::{self, Segment, Spot};
+use super::line_label::{self, Segment};
 use super::motion::Grab;
 use super::parts::Part;
 use super::scene::{Placed, Scene, View};
@@ -32,15 +33,15 @@ use crate::features::mouse_moves::Pointer;
 use crate::game::weak_object::WeakObject;
 use crate::prelude::*;
 
-/// How near the mouse must be to a point, or to what's between points, to be on it (pixels).
+/// How near the mouse must be to a point, or to a constraint's own chip, to be on it (pixels).
 const POINT_REACH: f32 = 10.0;
-const STRETCH_REACH: f32 = 6.0;
+const CHIP_REACH: f32 = 14.0;
 /// How far the mouse goes (pixels) before a press is a drag.
 const DRAG_PIXELS: f32 = 4.0;
 /// The smallest cosine between the mouse's ray and the plane points are moved or placed in.
 const MIN_PLANE_COSINE: f64 = 0.05;
-/// How far behind a brick (cm) what's between points may be and still be clicked.
-const BEHIND: f64 = 1.0;
+/// How much further than usual a measure stands off the chip at its middle (the canvas's units).
+const CHIP_CLEARS: f32 = 14.0;
 
 /// What the panel's rows ask for, done at the editor's next tick: they can't reach the bricks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +62,18 @@ pub struct Under<'a> {
     pub part: Part,
     /// The point of the brick under the mouse.
     pub at: Vec3,
+}
+
+impl Under<'_> {
+    /// Placing a point where the mouse is on it, or on the corner it's on.
+    fn place(&self, bricks: &VehicleBricks) -> Target {
+        let placed = self.placed;
+        let at = match self.part.dimensions_fixed() {
+            3 => placed.frame.point(placed.bounds.point(self.part.sides)),
+            _ => self.at,
+        };
+        place_on(bricks, Some(placed.object), at)
+    }
 }
 
 /// What a click would do now.
@@ -205,11 +218,7 @@ impl ConstraintTool {
             return Some(place_on(bricks, brick, at));
         }
         if let Some(under) = under {
-            let at = match under.part.dimensions_fixed() {
-                3 => corner(&under),
-                _ => under.at,
-            };
-            return Some(place_on(bricks, Some(under.placed.object), at));
+            return Some(under.place(bricks));
         }
         let last = self.pending.last()?.at;
         let plane = Made::new(Form::Points, self.pending.clone()).shape();
@@ -231,24 +240,24 @@ impl ConstraintTool {
         models: bool,
         under: Option<Under>,
     ) -> Option<Target> {
-        let depth =
-            |at: Vec3| geometry::dot(geometry::sub(at, view.ray.origin), view.ray.direction);
-        let on_brick = under.as_ref().map(|under| depth(under.at));
-        if let Some(target) = made_under(view, on_brick) {
+        if let Some(target) = made_under(view) {
             if let Some(snapper) = &mut self.snapper {
                 snapper.stop();
             }
             return Some(target);
         }
-        if let Some((at, brick, true)) = self.snap(scene, view, models) {
+        let ways = ways::current().shapes;
+        let places_point = under
+            .as_ref()
+            .is_none_or(|under| ways.places_point(under.part.dimensions_fixed()));
+        if let Some((at, brick, is_point)) = self.snap(scene, view, models)
+            && (is_point || places_point)
+        {
             return Some(place_on(bricks, brick, at));
         }
-        let ways = ways::current().shapes;
         if let Some(under) = under {
-            let is_point = under.part.dimensions_fixed() == 3
-                && ways.corner == constraints::CornerShape::Point;
-            if is_point {
-                return Some(place_on(bricks, Some(under.placed.object), corner(&under)));
+            if places_point {
+                return Some(under.place(bricks));
             }
             let class = bricks.class_of(&under.placed.object)?;
             return constraints::of_part(under.placed, &class, under.part, ways).map(Target::Make);
@@ -480,33 +489,31 @@ impl ConstraintTool {
         });
     }
 
-    /// Draws the constraints; `editing`, in the submode: with their points, and what a click would
-    /// do.
+    /// Draws the constraints; `editing`, in the submode: with the chips to handle them by, and what
+    /// a click would do.
     pub fn draw(&self, drawing: &mut Drawing, editing: bool) {
         let chosen = constraints::chosen();
         for (of, made) in constraints::made().iter().enumerate() {
-            let pen = constraints::pen(made);
             let hovered = matches!(self.target, Some(Target::Whole(on, _)) if on == of);
             let all = constraints::whole(of, made).all(|point| chosen.contains(&point));
-            let shown = if editing && (hovered || all) {
-                draw::PART
-            } else {
-                pen
-            };
-            constraints::draw_shape(drawing, made, shown);
-            let alone = matches!(made.shape(), Some(Shape::Point(_)));
-            if !editing && !alone {
+            let pen = constraints::pen(made);
+            let lit = editing && (hovered || all) && pen.color == draw::CONSTRAINT.color;
+            let pen = if lit { draw::CONSTRAINT_LIT } else { pen };
+            constraints::draw_shape(drawing, made, pen);
+            let icon = constraints::icon(made);
+            // Elsewhere, only a point's: nothing else shows it.
+            if !editing && icon.is_some() {
                 continue;
             }
             for (index, point) in made.points.iter().enumerate() {
                 let hovered = matches!(self.target, Some(Target::Point(on, at))
                     if (on, at) == (of, index));
-                let pen = if editing && (hovered || chosen.contains(&(of, index))) {
-                    draw::PART
-                } else {
-                    pen
-                };
-                constraints::draw_point(drawing, point, pen);
+                let look = constraints::look(made, chosen.contains(&(of, index)));
+                drawing.icon(constraints::point_icon(point), point.at, look, hovered);
+            }
+            if let Some(icon) = icon {
+                let look = constraints::look(made, all);
+                drawing.icon(icon, made.middle(), look, hovered);
             }
         }
         if !editing {
@@ -524,16 +531,20 @@ impl ConstraintTool {
         for pair in self.pending.windows(2) {
             drawing.segment(pair[0].at, pair[1].at, draw::CONSTRAINT);
         }
-        for point in &self.pending {
-            constraints::draw_point(drawing, point, draw::CONSTRAINT);
-        }
         if let (Some(last), Some(next)) = (self.pending.last(), &next) {
-            drawing.dashed(last.at, next.at, draw::CONSTRAINT_PREVIEW);
+            drawing.segment(last.at, next.at, draw::CONSTRAINT_PREVIEW);
+        }
+        let finishes = matches!(self.target, Some(Target::Finish));
+        for (index, point) in self.pending.iter().enumerate() {
+            let is_end = index == 0 || index + 1 == self.pending.len();
+            let icon = constraints::point_icon(point);
+            drawing.icon(icon, point.at, IconLook::Normal, finishes && is_end);
         }
         if let Some(Target::Place(point, open)) = &self.target {
             // Nothing says that a click beside everything only lets go: it places nothing then.
             if !*open || self.is_making() || chosen.is_empty() {
-                constraints::draw_point(drawing, point, draw::PART);
+                let icon = constraints::point_icon(point);
+                drawing.icon(icon, point.at, IconLook::Chosen, false);
             }
         }
     }
@@ -553,11 +564,13 @@ impl ConstraintTool {
                     // SAFETY: per the contract.
                     let text = unsafe { line_label::measure_text(measure) };
                     let at = made.middle();
-                    let mut label = Segment::line([at, at], text);
-                    label.spot = Spot::Beside;
-                    shown.push(label);
+                    shown.push(Segment::line([at, at], text));
                 }
-                None => {}
+                None => continue,
+            }
+            // Beside the constraint's chip.
+            if let Some(label) = shown.last_mut() {
+                label.clear = CHIP_CLEARS;
             }
         }
         if let (Some(last), Some(Target::Place(next, _))) = (self.pending.last(), &self.target) {
@@ -572,48 +585,35 @@ fn is_on(view: &View, at: Vec3, pixels: f32) -> bool {
     snap::from_mouse(view, at).is_some_and(|away| away <= pixels)
 }
 
-/// The constraint's point under the mouse, else the constraint whose stretch between points is (not
-/// one behind the brick under the mouse, `on_brick` away from the camera).
-fn made_under(view: &View, on_brick: Option<f64>) -> Option<Target> {
-    let list = constraints::made();
-    let nearest = list
-        .iter()
-        .enumerate()
-        .flat_map(|(of, made)| {
-            let points = made.points.iter().enumerate();
-            points.map(move |(index, point)| (of, index, point.at))
-        })
-        .filter_map(|(of, index, at)| Some((snap::from_mouse(view, at)?, of, index)))
-        .filter(|&(away, ..)| away <= POINT_REACH)
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    if let Some((_, of, index)) = nearest {
-        return Some(Target::Point(of, index));
+/// The constraint's point under the mouse, else the constraint whose own chip is.
+fn made_under(view: &View) -> Option<Target> {
+    /// Which of `chips` (each with where it is) the mouse is nearest, within `reach`.
+    fn nearest<T>(view: &View, reach: f32, chips: impl Iterator<Item = (Vec3, T)>) -> Option<T> {
+        chips
+            .filter_map(|(at, chip)| Some((snap::from_mouse(view, at)?, chip)))
+            .filter(|&(away, _)| away <= reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, chip)| chip)
     }
-    list.iter()
-        .enumerate()
-        .flat_map(|(of, made)| made.stretches().into_iter().map(move |ends| (of, ends)))
-        .filter_map(|(of, [start, end])| {
-            let at = geometry::closest_on_segment(&view.ray, start, end);
-            let depth = geometry::dot(geometry::sub(at, view.ray.origin), view.ray.direction);
-            let hidden = on_brick.is_some_and(|brick| depth > brick + BEHIND);
-            let away = snap::from_mouse(view, at).filter(|_| !hidden)?;
-            Some((away, of, at))
-        })
-        .filter(|&(away, ..)| away <= STRETCH_REACH)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, of, at)| Target::Whole(of, at))
+    let list = constraints::made();
+    let points = list.iter().enumerate().flat_map(|(of, made)| {
+        let points = made.points.iter().enumerate();
+        points.map(move |(index, point)| (point.at, Target::Point(of, index)))
+    });
+    nearest(view, POINT_REACH, points).or_else(|| {
+        let wholes = list
+            .iter()
+            .enumerate()
+            .filter(|(_, made)| constraints::icon(made).is_some())
+            .map(|(of, made)| (made.middle(), Target::Whole(of, made.middle())));
+        nearest(view, CHIP_REACH, wholes)
+    })
 }
 
 /// Placing a point `at`, relative to `brick` if there's one.
 fn place_on(bricks: &VehicleBricks, brick: Option<WeakObject>, at: Vec3) -> Target {
     let point = brick.and_then(|brick| bricks.point_on(&brick, at));
     Target::Place(point.unwrap_or_else(|| Point::global(at)), false)
-}
-
-/// The corner under the mouse.
-fn corner(under: &Under) -> Vec3 {
-    let placed = under.placed;
-    placed.frame.point(placed.bounds.point(under.part.sides))
 }
 
 /// Where the mouse is in the plane through `through` that faces the camera the most of the vehicle's,

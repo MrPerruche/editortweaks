@@ -27,7 +27,8 @@ use fast_geometry::shape::{self, Shape};
 use file_compat::Unknown;
 use model_io::sidecar::{self, ConstraintForm, ConstraintPoint, PointBrick};
 
-use super::draw::{self, Drawing, Mark, Pen};
+use super::chip_image::Icon;
+use super::draw::{self, Drawing, IconLook, Pen};
 use super::geometry::{self, Bounds, Ray, Vec3};
 use super::key_mode;
 use super::parts::Part;
@@ -48,8 +49,6 @@ pub type Chosen = BTreeSet<(usize, usize)>;
 const LINE_REACH: f64 = 5000.0;
 /// Segments of a drawn circle.
 const CIRCLE_SEGMENTS: usize = 32;
-/// How wide points' marks are (pixels).
-const POINT_PIXELS: f32 = 12.0;
 /// How near the mouse must be to a line or point for a drag to snap to it (pixels).
 pub const SNAP_PIXELS: f64 = 12.0;
 /// How often bricks not found are looked for again.
@@ -58,16 +57,19 @@ const RETRY: Duration = Duration::from_secs(1);
 /// What a face makes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FaceShape {
+    /// A point where the mouse is, as anywhere else.
     #[default]
+    Point,
     Plane,
     Box,
 }
 
 impl FaceShape {
-    pub const ALL: [Self; 2] = [Self::Plane, Self::Box];
+    pub const ALL: [Self; 3] = [Self::Point, Self::Plane, Self::Box];
 
     pub fn name(self) -> &'static str {
         match self {
+            FaceShape::Point => "point",
             FaceShape::Plane => "plane",
             FaceShape::Box => "box surface",
         }
@@ -77,16 +79,19 @@ impl FaceShape {
 /// What an edge makes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum EdgeShape {
+    /// A point where the mouse is, as anywhere else.
     #[default]
+    Point,
     Line,
     Cylinder,
 }
 
 impl EdgeShape {
-    pub const ALL: [Self; 2] = [Self::Line, Self::Cylinder];
+    pub const ALL: [Self; 3] = [Self::Point, Self::Line, Self::Cylinder];
 
     pub fn name(self) -> &'static str {
         match self {
+            EdgeShape::Point => "point",
             EdgeShape::Line => "line",
             EdgeShape::Cylinder => "cylinder",
         }
@@ -118,6 +123,18 @@ pub struct ShapeWays {
     pub face: FaceShape,
     pub edge: EdgeShape,
     pub corner: CornerShape,
+}
+
+impl ShapeWays {
+    /// Whether clicking a piece fixing `fixed` axes (1: a face, 2: an edge, 3: a corner) places a
+    /// point, rather than making a constraint of the piece.
+    pub fn places_point(&self, fixed: usize) -> bool {
+        match fixed {
+            1 => self.face == FaceShape::Point,
+            2 => self.edge == EdgeShape::Point,
+            _ => self.corner == CornerShape::Point,
+        }
+    }
 }
 
 /// The constraints, and what's kept about them.
@@ -508,7 +525,8 @@ pub fn brick_place(frame: &geometry::Frame, bounds: &Bounds) -> BrickPlace {
 }
 
 /// The constraint clicking `part` of `placed` (a brick of `class`) makes, by the submode's `ways`,
-/// its points relative to the brick.
+/// its points relative to the brick; `None` where it only places a point (see
+/// [`ShapeWays::places_point`]).
 pub fn of_part(placed: &Placed, class: &str, part: Part, ways: ShapeWays) -> Option<Made> {
     let bounds = &placed.bounds;
     let middle = bounds.point([0; 3]);
@@ -524,6 +542,7 @@ pub fn of_part(placed: &Placed, class: &str, part: Part, ways: ShapeWays) -> Opt
     let fixed: Vec<usize> = part.axes().collect();
     let (form, places) = match *fixed.as_slice() {
         [axis] => match ways.face {
+            FaceShape::Point => return None,
             FaceShape::Plane => {
                 let mut corners = part.corners(bounds);
                 // Round so that the plane faces out of the brick.
@@ -544,6 +563,7 @@ pub fn of_part(placed: &Placed, class: &str, part: Part, ways: ShapeWays) -> Opt
         [first, second] => {
             let along = 3 - first - second;
             match ways.edge {
+                EdgeShape::Point => return None,
                 EdgeShape::Line => (Form::Points, part.corners(bounds)),
                 EdgeShape::Cylinder => {
                     let thin = if half[first] <= half[second] {
@@ -560,7 +580,7 @@ pub fn of_part(placed: &Placed, class: &str, part: Part, ways: ShapeWays) -> Opt
             }
         }
         _ => match ways.corner {
-            CornerShape::Point => (Form::Points, vec![bounds.point(part.sides)]),
+            CornerShape::Point => return None,
             CornerShape::Sphere => {
                 let thin = (0..3).min_by(|&a, &b| half[a].total_cmp(&half[b]))?;
                 (Form::Ball, vec![middle, out(thin, half[thin])])
@@ -606,9 +626,13 @@ pub fn draw_shape(drawing: &mut Drawing, made: &Made, pen: Pen) {
             drawing.segment(at(low - LINE_REACH), at(low), past);
             drawing.segment(at(high), at(high + LINE_REACH), past);
         }
-        Some(Shape::Plane { point, .. }) => {
-            for made in &made.points {
-                drawing.segment(point, made.at, faint);
+        Some(Shape::Plane { point, normal }) => {
+            // Filled, from the side it's seen from.
+            if pen.fills {
+                let corners: Vec<Vec3> = made.points.iter().map(|point| point.at).collect();
+                let away = geometry::dot(normal, geometry::sub(drawing.camera(), point));
+                let toward = geometry::scale(normal, away.signum());
+                drawing.fill(&corners, toward, pen);
             }
         }
         Some(Shape::Sphere { center, radius }) => {
@@ -659,19 +683,47 @@ pub fn draw_shape(drawing: &mut Drawing, made: &Made, pen: Pen) {
     }
 }
 
-/// Draws a point's mark with `pen`: a cross for a relative one, a circle for a global one.
-pub fn draw_point(drawing: &mut Drawing, point: &MadePoint, pen: Pen) {
-    let mark = if point.is_relative() {
-        Mark::Cross
+/// The icon of a point: a cross for a relative one, a circle for a global one.
+pub fn point_icon(point: &MadePoint) -> Icon {
+    if point.is_relative() {
+        Icon::Relative
     } else {
-        Mark::Circle
-    };
-    drawing.mark(mark, point.at, POINT_PIXELS, pen);
+        Icon::Global
+    }
+}
+
+/// The icon saying what `made` is, beside its points'; `None` for a point.
+pub fn icon(made: &Made) -> Option<Icon> {
+    Some(match made.shape() {
+        Some(Shape::Point(_)) => return None,
+        Some(Shape::Line { .. } | Shape::Path(_)) => Icon::Line,
+        Some(Shape::Plane { .. }) => Icon::Plane,
+        Some(Shape::Box { .. }) => Icon::Box,
+        Some(Shape::Cylinder { .. }) => Icon::Cylinder,
+        Some(Shape::Sphere { .. }) => Icon::Ball,
+        None => Icon::Nothing,
+    })
+}
+
+/// How chips of `made` look, `chosen` or not.
+pub fn look(made: &Made, chosen: bool) -> IconLook {
+    if chosen {
+        IconLook::Chosen
+    } else if counts(made) {
+        IconLook::Normal
+    } else {
+        IconLook::Off
+    }
+}
+
+/// Whether `made` counts now.
+fn counts(made: &Made) -> bool {
+    made.enabled && key_mode::constraints()
 }
 
 /// The pen of the constraint `made`: grey while it doesn't count.
 pub fn pen(made: &Made) -> Pen {
-    if made.enabled && key_mode::constraints() {
+    if counts(made) {
         draw::CONSTRAINT
     } else {
         draw::CONSTRAINT_OFF

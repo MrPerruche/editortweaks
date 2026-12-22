@@ -27,6 +27,8 @@ use crate::game::weak_object::WeakObject;
 /// Draw order of our texts among the canvas's other children: over the mode widgets, as our
 /// borders, under the tooltip.
 pub(crate) const Z_ORDER: i32 = 1000;
+/// And of texts: under the game's own widgets there (at 0).
+const TEXT_Z_ORDER: i32 = -10;
 
 /// How a text looks.
 pub struct Style {
@@ -216,7 +218,7 @@ impl ViewTexts {
     ) -> Option<ViewText> {
         // SAFETY: per the contract.
         unsafe {
-            let slot = canvas.add_widget(panel, widget, Z_ORDER)?;
+            let slot = canvas.add_widget(panel, widget, TEXT_Z_ORDER)?;
             self.set_auto_size.call(slot, true);
             Some(ViewText {
                 widget: WeakObject::new(widget),

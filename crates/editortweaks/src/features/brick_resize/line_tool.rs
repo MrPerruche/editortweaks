@@ -25,7 +25,8 @@
 
 use std::sync::Once;
 
-use super::draw::{self, Drawing, Mark};
+use super::chip_image::Icon;
+use super::draw::{self, Drawing, IconLook};
 use super::geometry::{self, Frame, Vec3};
 use super::hinge::Line;
 use super::scene::{Scene, View};
@@ -90,10 +91,6 @@ const SAME_POINT: f64 = 1e-3;
 
 /// How far past its points the line shows (cm each way).
 const SHOWN_PAST: f64 = 5000.0;
-
-/// How wide its points' marks are (pixels), and the first point's while the second is awaited.
-const END_MARK_PIXELS: f32 = 12.0;
-const FIRST_MARK_PIXELS: f32 = 16.0;
 
 /// The line, its points, and the line key's clicks.
 pub struct LineTool {
@@ -396,25 +393,25 @@ impl LineTool {
             );
             drawing.segment(start, end, draw::LINE);
             for point in [start, end] {
-                drawing.mark(Mark::Circle, point, END_MARK_PIXELS, draw::LINE);
+                drawing.icon(Icon::Global, point, IconLook::Normal, false);
             }
         }
         let shown = self.snapper.as_ref().and_then(Snapper::snapped);
         if let Some(first) = &self.first {
-            drawing.mark(Mark::Circle, first.at, FIRST_MARK_PIXELS, draw::LINE);
+            drawing.icon(Icon::Global, first.at, IconLook::Normal, false);
             if let Some(shown) = shown {
                 drawing.dashed(first.at, shown.target.point, draw::LINE);
             }
         }
         if let Some(shown) = shown {
             let point = shown.target.point;
-            match (shown.kind.mark(), shown.target.normal) {
-                (Some(mark), _) => drawing.mark(mark, point, draw::MARK_PIXELS, draw::LINE),
-                (None, Some(normal)) => {
-                    drawing.flat_mark(point, normal, draw::MARK_PIXELS, draw::LINE)
-                }
-                (None, None) => drawing.mark(Mark::Square, point, draw::MARK_PIXELS, draw::LINE),
-            }
+            drawing.snap_mark(
+                shown.kind.mark(),
+                point,
+                shown.target.normal,
+                f64::MAX,
+                draw::LINE,
+            );
         }
     }
 }

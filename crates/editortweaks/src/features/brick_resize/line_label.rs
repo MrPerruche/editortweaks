@@ -88,6 +88,8 @@ const GAP: f32 = 8.0;
 const DECIMALS: i32 = 3;
 /// The shortest length written (cm).
 pub const SHORTEST: f64 = 1e-3;
+/// Lengths below this (cm) are 0.
+const ZERO: f64 = 1e-6;
 /// How often the editor's canvas is looked for while it can't be found.
 const PANEL_RETRY: Duration = Duration::from_secs(1);
 /// How long a text box opened may take to get the keyboard before typing gives up.
@@ -221,6 +223,8 @@ pub struct Segment {
     pub spot: Spot,
     /// While its length is typed: what the text box opens with (see [`edit_text`]).
     pub edit: Option<String>,
+    /// How much further than usual it stands off its anchor (the canvas's units), for a chip there.
+    pub clear: f32,
 }
 
 impl Segment {
@@ -232,6 +236,7 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Beside,
             edit: None,
+            clear: 0.0,
         }
     }
 
@@ -244,6 +249,7 @@ impl Segment {
             tint: Tint::Line,
             spot: Spot::Past,
             edit,
+            clear: 0.0,
         }
     }
 
@@ -255,6 +261,7 @@ impl Segment {
             tint: Tint::Face,
             spot: Spot::Past,
             edit,
+            clear: 0.0,
         }
     }
 
@@ -267,6 +274,7 @@ impl Segment {
             tint: Tint::OldSize,
             spot: Spot::Across,
             edit: None,
+            clear: 0.0,
         }
     }
 
@@ -278,6 +286,7 @@ impl Segment {
             tint: Tint::Refusal,
             spot: Spot::Beside,
             edit: None,
+            clear: 0.0,
         }
     }
 }
@@ -329,6 +338,8 @@ unsafe fn typed_in_unit(
 /// # Safety
 /// Game thread only.
 pub unsafe fn edit_text(now: f64) -> String {
+    // What's left of sums meant to be 0 would show as -0.0000000001.
+    let now = if now.abs() < ZERO { 0.0 } else { now };
     let Some(kit) = kit() else {
         return format!("{now}");
     };
@@ -531,6 +542,7 @@ impl LineLabels {
             // Where the lengths shown so far are.
             let mut taken: Vec<Rect> = Vec::new();
             let mut edit_asked: Option<EditAsked> = None;
+            let canvas = kit.canvas.local_size(panel);
             for &(segment, length) in &wanted {
                 let place = spot(viewport, controller, vehicle, &space, segment);
                 if let Some(opens_with) = &segment.edit {
@@ -541,6 +553,10 @@ impl LineLabels {
                     // Behind the camera.
                     continue;
                 };
+                if canvas.is_some_and(|size| !view_canvas::is_on(position, size)) {
+                    // Over the panels beside the view.
+                    continue;
+                }
                 let tint = segment.tint.index();
                 if used[tint] == self.labels[tint].len() {
                     match self.add(kit, panel, segment.tint) {
@@ -927,7 +943,11 @@ unsafe fn spot(
         Spot::Beside => {
             let middle = on_screen(geometry::lerp(ends, 0.5))?;
             let shown_ends = on_screen(ends[0]).zip(on_screen(ends[1]));
-            Some(beside(middle, shown_ends))
+            let (position, alignment) = beside(middle, shown_ends);
+            let further = segment.clear / GAP;
+            let position =
+                [0, 1].map(|axis| position[axis] + (position[axis] - middle[axis]) * further);
+            Some((position, alignment))
         }
         Spot::Across => {
             let end = on_screen(ends[1])?;

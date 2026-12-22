@@ -32,6 +32,11 @@ fn stepped(value: f64, step: f64) -> f64 {
     }
 }
 
+/// `value`, what's left of sums meant to be 0 being 0 (not -0 either).
+fn tidy(value: f64) -> f64 {
+    if value.abs() < 1e-9 { 0.0 } else { value }
+}
+
 /// Copies along a direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Run {
@@ -53,7 +58,7 @@ impl Run {
     /// With the copies `pitch` apart (at least [`LEAST_PITCH`]).
     fn with_pitch(self, pitch: f64) -> Self {
         Self {
-            gap: pitch.max(LEAST_PITCH) - self.length,
+            gap: tidy(pitch.max(LEAST_PITCH) - self.length),
             ..self
         }
     }
@@ -343,13 +348,13 @@ impl Layout {
             (Handle::End(0), Pattern::Ring(ring)) => Value::Count(ring.count),
             (Handle::Gap(0), Pattern::Ring(ring)) => Value::Angle(ring.step),
             (Handle::End(index), _) => Value::Count(self.run(index)?.count),
-            (Handle::Gap(index), _) => Value::Length(self.run(index)?.gap),
+            (Handle::Gap(index), _) => Value::Length(tidy(self.run(index)?.gap)),
             (Handle::Center, Pattern::Ring(_)) => {
                 Value::Length(length(sub(self.center, self.place(handle, 0.0)?)))
             }
             (Handle::Center, _) => return None,
-            (Handle::Rise, _) => Value::Length(self.steps.rise),
-            (Handle::Twist, _) => Value::Angle(self.steps.twist),
+            (Handle::Rise, _) => Value::Length(tidy(self.steps.rise)),
+            (Handle::Twist, _) => Value::Angle(tidy(self.steps.twist)),
         })
     }
 
@@ -640,6 +645,24 @@ mod tests {
         assert!(row.place(Handle::Center, 0.0).is_none());
         assert!(row.place(Handle::End(1), 0.0).is_none());
         assert_eq!(row.handles(0.0).len(), 4);
+    }
+
+    #[test]
+    fn no_gap_is_exactly_none() {
+        // Lengths whose sums with a gap round: what was left showed as -0.0000000000000004.
+        for length in [1.1, 10.3, 33.333_333, 110.000_545, 1e5 / 3.0] {
+            let from = Run {
+                length,
+                ..run(X, 3)
+            };
+            for start in [0.1, 0.7, -0.3, 1234.567] {
+                let row = layout(Pattern::Row(from));
+                let row = row.set(Handle::Gap(0), Value::Length(start));
+                let row = row.set(Handle::Gap(0), Value::Length(-0.0));
+                assert_eq!(gap(&row, 0).to_bits(), 0.0_f64.to_bits());
+                assert_eq!(row.run(0).unwrap().gap.to_bits(), 0.0_f64.to_bits());
+            }
+        }
     }
 
     #[test]

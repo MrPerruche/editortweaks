@@ -8,26 +8,35 @@
 //! if the ray meets it a few pixels before the point. The camera inside a brick's box sees through
 //! it (as the mouse points through it, see `Scene::pick`). In the orthographic view (no camera
 //! point), nothing is hidden.
+//!
+//! The points tried are evenly spaced on the screen: evenly along the line, one passing the camera
+//! had a few steps for all that shows of it, and whole stretches came and went.
 
-use super::draw::{Behind, PixelSize, ScreenStroke, Stroke};
+use std::cell::Cell;
+
+use fast_geometry::screen::Lens;
+
+use super::draw::{self, Behind, PixelSize, ScreenStroke, Stroke};
 use super::geometry::{self, Frame, Ray, Vec3};
 use super::scene::Scene;
 use crate::math;
 
 /// How close to the camera a line may come (cm): nearer, it's cut off (it would show from behind).
-const NEAREST: f64 = 12.0;
+const NEAREST: f64 = 1.0;
 /// How far a brick must be in front of a point to hide it: pixels at the point, and a share of
 /// its distance.
 const AHEAD_PIXELS: f64 = 3.0;
 const AHEAD_SHARE: f64 = 0.002;
 /// How many pixels apart the points tried along a line are, and the most tried on one line.
 const STEP_PIXELS: f64 = 8.0;
-const MOST_STEPS: usize = 48;
+const MOST_STEPS: usize = 96;
 /// How many halvings find where a line goes behind a brick.
 const HALVINGS: u32 = 6;
 /// A faint stretch's width (the canvas's units, at most) and how much of its color shows.
-const FAINT_UNITS: f32 = 4.0;
-const FAINT_OPACITY: f32 = 0.4;
+const FAINT_UNITS: f32 = 2.5;
+const FAINT_OPACITY: f32 = 0.5;
+/// The most triangles of bricks' models tried in a frame: past that, bricks hide by their boxes.
+const MOST_TRIANGLES: usize = 200_000;
 
 /// A brick that may hide lines: its box, its model if it shows by it, and a ball round it.
 struct Occluder<'a> {
@@ -43,7 +52,6 @@ struct Occluder<'a> {
 pub fn resolve(
     strokes: &[Stroke],
     scene: &Scene,
-    models: bool,
     pixels: &PixelSize,
     vehicle: &Frame,
 ) -> Vec<ScreenStroke> {
@@ -61,7 +69,9 @@ pub fn resolve(
                 Occluder {
                     frame: &placed.frame,
                     bounds: &placed.bounds,
-                    model: placed.shown_model(models),
+                    // Its real shape, whatever the mouse points at: an empty corner of its
+                    // box hides nothing.
+                    model: placed.model.as_ref(),
                     center,
                     radius,
                 }
@@ -80,7 +90,7 @@ pub fn resolve(
                 color,
                 units: stroke.units.min(FAINT_UNITS),
                 rim: false,
-                dash: stroke.dash,
+                dash: Some(draw::dots(stroke.units.min(FAINT_UNITS))),
             }
         } else {
             ScreenStroke {
@@ -92,21 +102,31 @@ pub fn resolve(
             }
         }
     };
+    let lens = perspective
+        .then(|| Lens::new(pixels.camera, pixels.forward, pixels.right))
+        .flatten();
+    let triangles = Cell::new(0);
     let mut faint = Vec::new();
     let mut seen = Vec::new();
     for stroke in strokes {
-        let Some(ends) = in_front(stroke.ends, pixels) else {
-            continue;
+        let ends = match &lens {
+            Some(lens) => match lens.clip(stroke.ends, NEAREST) {
+                Some(ends) => ends,
+                None => continue,
+            },
+            None => stroke.ends,
         };
-        if !perspective || stroke.behind == Behind::Shows {
+        let Some(lens) = lens.filter(|_| stroke.behind != Behind::Shows) else {
             seen.push(world(stroke, ends, false));
             continue;
-        }
+        };
         let near: Vec<&Occluder> = occluders
             .iter()
             .filter(|occluder| may_hide(occluder, ends, pixels.camera))
             .collect();
-        for (piece, hidden) in pieces(ends, pixels, |point| is_hidden(point, &near, pixels)) {
+        for (piece, hidden) in pieces(ends, &lens, pixels, |point| {
+            is_hidden(point, &near, pixels, &triangles)
+        }) {
             match (hidden, stroke.behind) {
                 (false, _) => seen.push(world(stroke, piece, false)),
                 (true, Behind::Fades) => faint.push(world(stroke, piece, true)),
@@ -118,31 +138,18 @@ pub fn resolve(
     faint
 }
 
-/// The part of the line between `ends` at least [`NEAREST`] in front of the camera.
-fn in_front(ends: [Vec3; 2], pixels: &PixelSize) -> Option<[Vec3; 2]> {
-    let depth = |point: Vec3| geometry::dot(geometry::sub(point, pixels.camera), pixels.forward);
-    let [start, end] = ends;
-    let (from, to) = (depth(start) - NEAREST, depth(end) - NEAREST);
-    match (from >= 0.0, to >= 0.0) {
-        (true, true) => Some(ends),
-        (false, false) => None,
-        (true, false) => Some([start, geometry::lerp(ends, from / (from - to))]),
-        (false, true) => Some([geometry::lerp(ends, from / (from - to)), end]),
-    }
-}
-
 /// The line between `ends` cut where `hidden` changes along it, each piece with whether it's
 /// hidden.
 fn pieces(
     ends: [Vec3; 2],
+    lens: &Lens,
     pixels: &PixelSize,
     hidden: impl Fn(Vec3) -> bool,
 ) -> Vec<([Vec3; 2], bool)> {
-    let middle = geometry::lerp(ends, 0.5);
-    let length = geometry::length(geometry::sub(ends[1], ends[0]));
-    let shown_pixels = length / pixels.at(middle).max(1e-9);
+    let shown_pixels = lens.shown_length(ends) / pixels.per_distance;
     let steps = ((shown_pixels / STEP_PIXELS).ceil() as usize).clamp(1, MOST_STEPS);
-    let at = |share: f64| geometry::lerp(ends, share);
+    let depths = ends.map(|end| lens.depth(end));
+    let at = |share: f64| geometry::lerp(ends, Lens::share_along(depths, share));
     let mut cuts = vec![(0.0, hidden(ends[0]))];
     let mut before = cuts[0];
     for step in 1..=steps {
@@ -186,8 +193,9 @@ fn may_hide(occluder: &Occluder, ends: [Vec3; 2], camera: Vec3) -> bool {
     geometry::length(geometry::sub(closest, occluder.center)) <= occluder.radius
 }
 
-/// Whether a brick of `near` is in front of `point`, seen from the camera.
-fn is_hidden(point: Vec3, near: &[&Occluder], pixels: &PixelSize) -> bool {
+/// Whether a brick of `near` is in front of `point`, seen from the camera. `triangles`: how many of
+/// models were tried this frame.
+fn is_hidden(point: Vec3, near: &[&Occluder], pixels: &PixelSize, triangles: &Cell<usize>) -> bool {
     let between = geometry::sub(point, pixels.camera);
     let distance = geometry::length(between);
     let Some(direction) = geometry::normalized(between) else {
@@ -208,8 +216,12 @@ fn is_hidden(point: Vec3, near: &[&Occluder], pixels: &PixelSize) -> bool {
         if enter >= limit {
             return false;
         }
-        match occluder.model {
-            Some(model) => model.hit(&local).is_some_and(|(at, _)| at < limit),
+        let model = occluder.model.filter(|_| triangles.get() < MOST_TRIANGLES);
+        match model {
+            Some(model) => {
+                triangles.set(triangles.get() + model.triangle_count());
+                model.hit(&local).is_some_and(|(at, _)| at < limit)
+            }
             None => true,
         }
     })

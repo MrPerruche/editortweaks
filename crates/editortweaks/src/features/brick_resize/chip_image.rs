@@ -1,11 +1,12 @@
 //! The pictures of the chips shown over the 3D view (see [`super::snap_chip`]), drawn here with
 //! smooth edges (each pixel covered by a shape as much as it is: no jagged steps), as PNGs for the
-//! engine's texture import. Two kinds:
+//! engine's texture import:
 //!
 //! - a snap point's chip: a rounded box, a thin black rim (so it stands out on light bricks), a
 //!   ring in the color of what it snaps to, the body in the UI style's panel color, and the
 //!   snap's kind as a white shape inside ([`Mark`]; a dot for a point on a face);
 //! - a handle on a corner: a small rounded box in the accent color, with a black rim;
+//! - an icon in a round chip ([`Icon`]): a point of a constraint, or what a constraint is;
 //! - a stretch of line ([`LinePicture`]), white (tinted by its border) with a soft shadow.
 //!
 //! Colors are sRGB here (the texture is read as sRGB).
@@ -25,6 +26,118 @@ pub enum Picture {
     Handle {
         fill: [f32; 3],
     },
+    Round {
+        icon: Icon,
+        ring: [f32; 3],
+        body: [f32; 3],
+        shape: [f32; 3],
+    },
+}
+
+impl Picture {
+    /// How wide it shows (the canvas's units).
+    pub fn units(&self) -> f32 {
+        match self {
+            Picture::Snap { .. } => 36.0,
+            Picture::Handle { .. } => 18.0,
+            Picture::Round { icon, .. } => icon.units(),
+        }
+    }
+}
+
+/// An icon's strokes (each from one point to another), and its dots (their middles and radius).
+type Shape = (Vec<[[f32; 2]; 2]>, Vec<([f32; 2], f32)>);
+
+/// What's in a round chip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icon {
+    /// A point that follows a brick: a cross.
+    Relative,
+    /// A point that stays where it is: a circle.
+    Global,
+    /// What constraints are.
+    Line,
+    Plane,
+    Box,
+    Cylinder,
+    Ball,
+    /// Points that make nothing (not in one plane): an exclamation mark.
+    Nothing,
+}
+
+impl Icon {
+    /// How wide its chip shows (the canvas's units): points small, what a constraint is bigger.
+    pub fn units(self) -> f32 {
+        match self {
+            Icon::Relative | Icon::Global => 22.0,
+            _ => 34.0,
+        }
+    }
+
+    /// Its strokes and its dots (their middles and radius): x going right and y down, from -1 to 1.
+    fn shape(self) -> Shape {
+        /// Points on an ellipse, from `from` to `to` (turns, clockwise from the right).
+        fn arc(middle: [f32; 2], radii: [f32; 2], from: f32, to: f32) -> Vec<[f32; 2]> {
+            const STEPS: usize = 24;
+            (0..=STEPS)
+                .map(|step| {
+                    let turns = from + (to - from) * step as f32 / STEPS as f32;
+                    let (sin, cos) = (turns * core::f32::consts::TAU).sin_cos();
+                    [middle[0] + radii[0] * cos, middle[1] + radii[1] * sin]
+                })
+                .collect()
+        }
+        fn joined(points: &[[f32; 2]]) -> Vec<[[f32; 2]; 2]> {
+            points.windows(2).map(|pair| [pair[0], pair[1]]).collect()
+        }
+        match self {
+            Icon::Relative => (
+                vec![[[-0.7, -0.7], [0.7, 0.7]], [[-0.7, 0.7], [0.7, -0.7]]],
+                Vec::new(),
+            ),
+            Icon::Global => (joined(&arc([0.0; 2], [0.8; 2], 0.0, 1.0)), Vec::new()),
+            Icon::Line => {
+                let ends = [[-0.75, 0.6], [0.75, -0.6]];
+                (vec![ends], ends.map(|end| (end, 0.3)).to_vec())
+            }
+            Icon::Plane => (
+                joined(&[
+                    [-1.0, 0.55],
+                    [-0.35, -0.55],
+                    [1.0, -0.55],
+                    [0.35, 0.55],
+                    [-1.0, 0.55],
+                ]),
+                Vec::new(),
+            ),
+            Icon::Box => {
+                let mut strokes = joined(&[
+                    [0.0, -1.0],
+                    [0.87, -0.5],
+                    [0.87, 0.5],
+                    [0.0, 1.0],
+                    [-0.87, 0.5],
+                    [-0.87, -0.5],
+                    [0.0, -1.0],
+                ]);
+                let corners = [[0.0, 1.0], [0.87, -0.5], [-0.87, -0.5]];
+                strokes.extend(corners.map(|corner| [[0.0, 0.0], corner]));
+                (strokes, Vec::new())
+            }
+            Icon::Cylinder => {
+                let mut strokes = joined(&arc([0.0, -0.65], [0.7, 0.3], 0.0, 1.0));
+                strokes.extend(joined(&arc([0.0, 0.65], [0.7, 0.3], 0.0, 0.5)));
+                strokes.extend([-0.7, 0.7].map(|x| [[x, -0.65], [x, 0.65]]));
+                (strokes, Vec::new())
+            }
+            Icon::Ball => {
+                let mut strokes = joined(&arc([0.0; 2], [0.95; 2], 0.0, 1.0));
+                strokes.extend(joined(&arc([0.0; 2], [0.95, 0.35], 0.0, 0.5)));
+                (strokes, Vec::new())
+            }
+            Icon::Nothing => (vec![[[0.0, -0.9], [0.0, 0.2]]], vec![([0.0, 0.8], 0.2)]),
+        }
+    }
 }
 
 /// A stretch of line over the view (see `screen_lines`), along the picture: a white core (the
@@ -37,13 +150,13 @@ pub struct LinePicture {
     pub core: u32,
     /// The shadow's width on each side (0: none).
     pub rim: u32,
-    /// Dashes and the gaps between them, [`LINE_PERIODS`] of each along the picture; `None`:
-    /// solid, the same all along.
+    /// Dashes (their ends round: dots, if they're as long as wide) and the gaps between them;
+    /// `None`: solid, the same all along.
     pub dash: Option<[u32; 2]>,
+    /// How many dashes the picture has, if it's dashed.
+    pub dashes: u32,
 }
 
-/// How many dashes a dashed line's picture has.
-pub const LINE_PERIODS: u32 = 4;
 /// How dark a line's shadow is next to its core (its opacity), fading out over its width.
 const LINE_RIM_OPACITY: f32 = 0.45;
 /// How long a solid line's picture is (it's the same all along).
@@ -53,7 +166,7 @@ impl LinePicture {
     /// The picture's size: along the line, across it.
     pub fn size(&self) -> [u32; 2] {
         let length = match self.dash {
-            Some([dash, gap]) => LINE_PERIODS * (dash + gap),
+            Some([dash, gap]) => self.dashes.max(1) * (dash + gap),
             None => SOLID_LENGTH,
         };
         [length, self.core + 2 * self.rim + 2]
@@ -68,19 +181,20 @@ pub fn draw_line(picture: LinePicture) -> Image {
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for row in 0..height {
         for column in 0..width {
-            let across = (row as f32 + 0.5 - height as f32 / 2.0).abs() - half_core;
-            // How far outside its dash the pixel is along the line (the dash in the middle of each
-            // period); negative inside.
+            let across = (row as f32 + 0.5 - height as f32 / 2.0).abs();
+            // How far the pixel is past the straight part of its dash along the line (the dash in
+            // the middle of each period, its ends round).
             let along = match picture.dash {
                 Some([dash, gap]) => {
                     let period = (dash + gap) as f32;
                     let within = (column as f32 + 0.5).rem_euclid(period);
-                    (within - period / 2.0).abs() - dash as f32 / 2.0
+                    let straight = (dash as f32 / 2.0 - half_core).max(0.0);
+                    ((within - period / 2.0).abs() - straight).max(0.0)
                 }
-                None => f32::NEG_INFINITY,
+                None => 0.0,
             };
-            // The signed distance to the dash's rectangle.
-            let outside = across.max(0.0).hypot(along.max(0.0)) + across.max(along).min(0.0);
+            // The signed distance to the dash.
+            let outside = across.hypot(along) - half_core;
             let mut color = [0.0; 4];
             if rim > 0.0 {
                 let fade = (1.0 - outside / rim).clamp(0.0, 1.0);
@@ -108,6 +222,11 @@ const DOT: f32 = 0.11;
 /// A handle's: its corners' radius and black rim.
 const HANDLE_RADIUS: f32 = 0.3;
 const HANDLE_RIM: f32 = 0.14;
+/// A round chip's: its black rim and its ring, and its icon's half size and strokes' width.
+const ROUND_RIM: f32 = 0.05;
+const ROUND_RING: f32 = 0.08;
+const ICON_HALF: f32 = 0.27;
+const ICON_STROKE: f32 = 0.085;
 /// The shape's color.
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 const BLACK: [f32; 3] = [0.0, 0.0, 0.0];
@@ -191,6 +310,10 @@ fn blend(under: [f32; 4], over: [f32; 3], share: f32) -> [f32; 4] {
 pub fn draw(picture: Picture, size: u32) -> Image {
     let pixels = size as f32;
     let half = pixels / 2.0;
+    let icon = match picture {
+        Picture::Round { icon, .. } => icon.shape(),
+        _ => Default::default(),
+    };
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for row in 0..size {
         for column in 0..size {
@@ -199,6 +322,9 @@ pub fn draw(picture: Picture, size: u32) -> Image {
             let color = match picture {
                 Picture::Snap { mark, ring, body } => snap_pixel(point, pixels, mark, ring, body),
                 Picture::Handle { fill } => handle_pixel(point, pixels, fill),
+                Picture::Round {
+                    ring, body, shape, ..
+                } => round_pixel(point, pixels, &icon, [ring, body, shape]),
             };
             rgba.extend(color.map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
         }
@@ -241,6 +367,31 @@ fn snap_pixel(
         }
     };
     blend(color, WHITE, coverage(shape))
+}
+
+/// A pixel of a round chip with an icon's strokes and dots, in the colors of its ring, its body and
+/// the icon.
+fn round_pixel(
+    point: [f32; 2],
+    pixels: f32,
+    (strokes, dots): &Shape,
+    [ring, body, shape]: [[f32; 3]; 3],
+) -> [f32; 4] {
+    let outer = point[0].hypot(point[1]) - pixels / 2.0;
+    let rim = ROUND_RIM * pixels;
+    let mut color = blend([0.0; 4], BLACK, coverage(outer));
+    color = blend(color, ring, coverage(outer + rim));
+    color = blend(color, body, coverage(outer + rim + ROUND_RING * pixels));
+    let scale = ICON_HALF * pixels;
+    let lines = strokes
+        .iter()
+        .map(|stroke| to_segment(point, stroke.map(|p| p.map(|v| v * scale))))
+        .map(|away| away - ICON_STROKE * pixels / 2.0);
+    let dots = dots.iter().map(|&([x, y], radius)| {
+        (point[0] - x * scale).hypot(point[1] - y * scale) - radius * scale
+    });
+    let nearest = lines.chain(dots).fold(f32::INFINITY, f32::min);
+    blend(color, shape, coverage(nearest))
 }
 
 fn handle_pixel(point: [f32; 2], pixels: f32, fill: [f32; 3]) -> [f32; 4] {
@@ -297,6 +448,7 @@ mod tests {
             core: 5,
             rim: 3,
             dash: None,
+            dashes: 0,
         };
         let image = draw_line(picture);
         let [width, height] = picture.size();
@@ -314,6 +466,7 @@ mod tests {
             core: 4,
             rim: 0,
             dash: Some([6, 4]),
+            dashes: 4,
         };
         let image = draw_line(picture);
         let [width, height] = picture.size();
@@ -334,6 +487,58 @@ mod tests {
             alpha > 0 && alpha < 255
         });
         assert!(partly);
+    }
+
+    #[test]
+    fn dots_are_round() {
+        let image = draw_line(LinePicture {
+            core: 8,
+            rim: 0,
+            dash: Some([8, 12]),
+            dashes: 1,
+        });
+        // The dot is in the middle, clear at its corners.
+        let middle = image.height / 2;
+        assert_eq!(pixel(&image, 10, middle)[3], 255);
+        assert_eq!(pixel(&image, 6, 1)[3], 0);
+        assert!(pixel(&image, 10, 1)[3] > 200);
+        assert_eq!(pixel(&image, 1, middle)[3], 0);
+    }
+
+    #[test]
+    fn every_icon_shows_and_stays_in_its_body() {
+        let picture = |icon| Picture::Round {
+            icon,
+            ring: GREEN,
+            body: DARK,
+            shape: WHITE,
+        };
+        for icon in [
+            Icon::Relative,
+            Icon::Global,
+            Icon::Line,
+            Icon::Plane,
+            Icon::Box,
+            Icon::Cylinder,
+            Icon::Ball,
+            Icon::Nothing,
+        ] {
+            let size = (picture(icon).units() * 2.0) as u32;
+            let image = draw(picture(icon), size);
+            let white = |x: u32, y: u32| pixel(&image, x, y) == [255; 4];
+            let points = (0..size).flat_map(|y| (0..size).map(move |x| (x, y)));
+            let shown: Vec<_> = points.filter(|&(x, y)| white(x, y)).collect();
+            assert!(shown.len() > 20, "{icon:?}");
+            let half = size as f32 / 2.0;
+            let farthest = shown
+                .iter()
+                .map(|&(x, y)| (x as f32 + 0.5 - half).hypot(y as f32 + 0.5 - half))
+                .fold(0.0, f32::max);
+            assert!(
+                farthest < half * 0.74,
+                "{icon:?} reaches {farthest} of {half}"
+            );
+        }
     }
 
     #[test]

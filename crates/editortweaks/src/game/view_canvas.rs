@@ -120,6 +120,11 @@ impl PanelSpace {
     }
 }
 
+/// Whether `point` (a panel's units) is on the panel, `size` big.
+pub fn is_on(point: [f32; 2], size: [f32; 2]) -> bool {
+    (0..2).all(|axis| (0.0..=size[axis]).contains(&point[axis]))
+}
+
 pub fn find() -> Result<ViewCanvas, String> {
     let class = |name| reflection::find_class(name).ok_or(format!("class {name} not found"));
     let user_widget = class("UserWidget")?;
