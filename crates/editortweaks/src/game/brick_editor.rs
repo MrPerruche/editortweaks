@@ -16,6 +16,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use crate::framework::hook;
 use crate::framework::sig::{FunctionSig, SigMatch};
 use crate::framework::timings;
+use crate::game::after_camera;
 use crate::game::reflection;
 
 /// `void ABrickEditor::Tick(float DeltaSeconds)` (BRMK 0xEFA30, game RVA 0xD0B0C0): every frame
@@ -42,11 +43,7 @@ static AFTER_TICK: Mutex<Vec<(AfterTick, &'static str)>> = Mutex::new(Vec::new()
 /// one hook per function, so features share this one; the first call installs it.
 #[track_caller]
 pub fn after_tick(callback: AfterTick) -> Result<(), String> {
-    if ORIGINAL_TICK.get().is_none() {
-        let tick = TICK.resolve()?;
-        // SAFETY: `tick` is the start of ABrickEditor::Tick, and the detour has its signature.
-        unsafe { hook::install_typed(TICK.name, tick, tick_detour as TickFn, &ORIGINAL_TICK)? };
-    }
+    hook_tick()?;
     AFTER_TICK
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -54,9 +51,19 @@ pub fn after_tick(callback: AfterTick) -> Result<(), String> {
     Ok(())
 }
 
+/// Hooks the editor's tick, if it isn't yet.
+pub(super) fn hook_tick() -> Result<(), String> {
+    if ORIGINAL_TICK.get().is_none() {
+        let tick = TICK.resolve()?;
+        // SAFETY: `tick` is the start of ABrickEditor::Tick, and the detour has its signature.
+        unsafe { hook::install_typed(TICK.name, tick, tick_detour as TickFn, &ORIGINAL_TICK)? };
+    }
+    Ok(())
+}
+
 /// Where a callback was asked for, as timings name it: `brick_resize/mod.rs:236`. Made once per
 /// callback, so kept for good.
-fn caller_name(caller: &'static Location<'static>) -> &'static str {
+pub(super) fn caller_name(caller: &'static Location<'static>) -> &'static str {
     let file = caller.file().replace('\\', "/");
     let file = file
         .rsplit_once("features/")
@@ -78,6 +85,7 @@ unsafe extern "C" fn tick_detour(editor: *mut UObjectBase, delta: f32) {
         let _span = timings::span(name);
         callback(editor, delta);
     }
+    after_camera::editor_ticked(editor, delta);
 }
 
 /// `void ABrickEditor::EndPlay(EEndPlayReason::Type)` (BRMK 0x9D8C0, game RVA 0xCD8F70, vtable slot

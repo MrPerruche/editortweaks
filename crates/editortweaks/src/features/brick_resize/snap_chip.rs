@@ -1,7 +1,7 @@
 //! Pictures over the 3D view at points ([`Chip`]s): snap points' chips and corners' handles (see
 //! [`super::chip_image`]), drawn over the view ([`super::overlay`]) where the point shows on the
-//! screen, on the canvas between the editor's panels: over the bricks and every line, the same size however far the point is, so they read
-//! on light and dark bricks alike. A new snap point's chip pops up from bigger, then holds still.
+//! screen, under the editor's panels: over the bricks and every line, the same size however far the
+//! point is, so they read on light and dark bricks alike. A new snap point's chip pops up from bigger, then holds still.
 //!
 //! Each picture is drawn at twice the size it shows ([`PIXELS_PER_UNIT`]), sharp on screens scaling
 //! the UI up.
@@ -67,7 +67,7 @@ impl SnapChips {
                 };
                 let middle = space.units(pixel);
                 if canvas.is_some_and(|size| !view_canvas::is_on(middle, size)) {
-                    // Over the panels beside the view.
+                    // Off the canvas.
                     continue;
                 }
                 let pixels = (chip.picture.units() * PIXELS_PER_UNIT).round() as u32;

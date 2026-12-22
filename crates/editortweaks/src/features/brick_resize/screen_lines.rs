@@ -5,8 +5,8 @@
 //! a few borders, each showing some dashes. Bricks in front of a line are taken into account before
 //! ([`super::hidden`]).
 //!
-//! The canvas doesn't cut what's on it at its edges and is drawn after the panel on its left and the
-//! bar above: lines are cut to it here. They're under everything else on it.
+//! They go under the editor's panels, showing through them as the view does, and are cut to the
+//! canvas here (it doesn't, and long ones go far past it). They're under everything else on it.
 
 use brickrust::ue::coreuobject::UObjectBase;
 

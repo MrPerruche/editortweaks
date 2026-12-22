@@ -196,6 +196,7 @@ use super::keybinds;
 use super::mouse_moves::{self, Handling, Movement, Pointer};
 use super::precise_moves::{self, Place};
 use crate::framework::settings::{Section, Setting};
+use crate::game::after_camera;
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::brick_model::BrickModels;
 use crate::game::editor_actions::EditorAction;
@@ -213,6 +214,7 @@ use crate::game::scalable_brick::BrickSizes;
 use crate::game::spinner::{Spinners, Values};
 use crate::game::spinner_profiles::SpinnerProfiles;
 use crate::game::ui_style::{self, ColorStyleValues, ThemeColors};
+use crate::game::under_ui;
 use crate::game::vehicle_archive::{self, VehicleArchive};
 use crate::game::viewport::{self, Viewport};
 use crate::game::weak_object::WeakObject;
@@ -417,7 +419,8 @@ impl Feature for BrickResize {
             || is_fast_editing() && constraints::count() > 0,
             key_mode::constraints,
         );
-        brick_editor::after_tick(after_tick)
+        brick_editor::after_tick(after_tick)?;
+        after_camera::after_camera(show)
     }
 
     fn on_engine_init(&self) {
@@ -490,6 +493,11 @@ fn engine_init() -> Result<(), String> {
     if let Err(reason) = panel::install() {
         log!("the side panel keeps the editor's settings in Fast Edit: {reason}");
     }
+    // What's drawn over the view isn't on the editor's widget: it goes with the editor.
+    after_camera::without_editor(under_ui::hide);
+    if let Err(reason) = brick_editor::before_end_play(|_| under_ui::hide()) {
+        log!("what's drawn over the view may stay a frame past the editor: {reason}");
+    }
     mouse_moves::listen(take_movement)?;
     editor_buttons::listen(on_button)
 }
@@ -503,6 +511,16 @@ fn optional<T>(found: Result<T, String>, without: &str) -> Option<T> {
             None
         }
     }
+}
+
+/// Shows Fast Edit over the view as the frame's camera sees it (see `game::after_camera`).
+fn show(editor: *mut UObjectBase, _delta: f32) {
+    let Some(game) = GAME.get() else {
+        return;
+    };
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `editor` is the live editor, on the game thread.
+    unsafe { state.show(game, editor) };
 }
 
 fn after_tick(editor: *mut UObjectBase, _delta: f32) {
@@ -1044,6 +1062,20 @@ enum Gathered {
     Moving { mode: *mut UObjectBase, now: Move },
 }
 
+/// What a tick leaves to [`State::show`].
+struct ToShow {
+    /// Where the vehicle is, if anything's in it.
+    vehicle: Option<Frame>,
+    /// Where the mouse is taken to be on the screen, if there's something to show.
+    mouse: Option<[f32; 2]>,
+    /// Whether the line tool's lines show.
+    line: bool,
+    palette: Palette,
+    /// Whether bricks were gathered: if they no longer are, they changed since, and what shows
+    /// stays for a frame.
+    gathered: bool,
+}
+
 struct State {
     /// The bricks' boxes while fast editing or a brick is resized or moved.
     scene: Option<Scene>,
@@ -1072,6 +1104,8 @@ struct State {
     line_tool: LineTool,
     /// The lengths of the line and of the dashed one to a second point (see [`line_label`]).
     line_labels: LineLabels,
+    /// What the last tick left to show, once the camera is where it is this frame.
+    to_show: Option<ToShow>,
     /// The last press of the type key that couldn't type a length (see [`typed_length`]).
     refused: Option<Refusal>,
     /// The face whose size can be typed, and whether it was chosen for the box open (once open,
@@ -1230,6 +1264,7 @@ impl State {
             spinner_models: None,
             line_tool: LineTool::new(),
             line_labels: LineLabels::new(),
+            to_show: None,
             refused: None,
             face: None,
             face_open: false,
@@ -1474,14 +1509,56 @@ impl State {
             }
             self.place_line(game, view.as_ref(), held);
             self.type_value(game, editor);
+            let palette = palette(game);
+            self.outline(game, editor, &palette, view.is_some());
+            self.to_show = Some(ToShow {
+                vehicle,
+                mouse: view.map(|view| view.mouse),
+                line: show_line,
+                palette,
+                gathered: self.scene.is_some(),
+            });
+        }
+    }
+
+    /// Shows what the last tick left to show, where the camera sees it now: the tick's view is the
+    /// last frame's camera's, and what's shown by it would trail the view while the camera moves.
+    ///
+    /// # Safety
+    /// `editor` must be the live editor. Game thread only.
+    unsafe fn show(&mut self, game: &Game, editor: *mut UObjectBase) {
+        let Some(to_show) = self.to_show.take() else {
+            return;
+        };
+        if to_show.gathered && self.scene.is_none() {
+            return;
+        }
+        let vehicle = to_show.vehicle.as_ref();
+        // SAFETY: per the contract; the controller is live if not null.
+        unsafe {
+            let controller = game.editor.player_controller(editor);
+            let view = match (vehicle, to_show.mouse) {
+                (Some(vehicle), Some(mouse)) if !controller.is_null() => {
+                    view(game, controller, mouse, vehicle)
+                }
+                _ => None,
+            };
+            let view = view.as_ref();
             self.label(
                 game,
                 controller,
-                vehicle.as_ref(),
-                view.as_ref(),
-                show_line && view.is_some(),
+                vehicle,
+                view,
+                to_show.line && view.is_some(),
             );
-            self.draw(game, editor, controller, view.as_ref(), show_line);
+            self.draw(
+                game,
+                editor,
+                controller,
+                view,
+                to_show.line,
+                to_show.palette,
+            );
         }
     }
 
@@ -2526,6 +2603,11 @@ impl State {
             return false;
         }
         match button {
+            // The one being made as a whole, first.
+            Button::Delete if self.constraint_tool.is_making() => {
+                self.constraint_tool.drop_pending();
+                true
+            }
             Button::Delete => constraints::remove_chosen(),
             Button::Hide => constraints::chosen_enabled()
                 .is_some_and(|enabled| constraints::set_chosen_enabled(!enabled)),
@@ -3365,8 +3447,8 @@ impl State {
         }
     }
 
-    /// Shows what's going on, or nothing: the outline of the bricks it's on (see [`Outlined`]),
-    /// lines, and snap points' chips over the view of `controller` (a player controller, or null).
+    /// Shows what's going on, or nothing: lines, and snap points' chips over the view of
+    /// `controller` (a player controller, or null).
     ///
     /// # Safety
     /// `editor` must be the live editor ticking, `controller` a live player controller or null.
@@ -3378,11 +3460,8 @@ impl State {
         controller: *mut UObjectBase,
         view: Option<&View>,
         show_line: bool,
+        palette: Palette,
     ) {
-        // SAFETY: per the contract.
-        let palette = unsafe { palette(game) };
-        // SAFETY: per the contract.
-        unsafe { self.outline(game, editor, &palette, view.is_some()) };
         let shown = view
             .and_then(|view| self.lines(view, show_line, palette))
             .map(Drawing::into_shown)

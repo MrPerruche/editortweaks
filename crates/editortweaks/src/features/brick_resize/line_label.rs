@@ -23,7 +23,9 @@
 //! as snapping finds and loses points isn't made again each time.
 //!
 //! The game keeps the editor's widget for the next editor and hides it while a menu shows over the
-//! editor, so the texts are taken off a canvas they leave (as `game::view_tooltip` does).
+//! editor, so the texts are taken off a canvas they leave (as `game::view_tooltip` does). They're
+//! under the editor's panels (`game::under_ui`), the text box on the editor's own canvas, which takes
+//! the mouse.
 //!
 //! A text can also be why a length can't be typed, or an angle ([`Segment::text`]). While a length is typed
 //! (see [`super::typed_length`]), a text box (`game::view_edit`) shows instead of its text, holding
@@ -49,6 +51,7 @@ use crate::game::game_focus::{self, ViewKeyboard};
 use crate::game::slider_text::ExactText;
 use crate::game::ui_library::{self, NumberText, UnitConversion};
 use crate::game::ui_style::{self, ColorStyleValues, ThemeColors, ThemeFonts};
+use crate::game::under_ui;
 use crate::game::view_canvas::{self, PanelSpace, ViewCanvas};
 use crate::game::view_edit::{self, BoxedLook, ViewEdit, ViewEdits};
 use crate::game::view_text::{self, Style, ViewText, ViewTexts};
@@ -452,10 +455,12 @@ type EditAsked<'a> = (Tint, &'a str, Option<([f32; 2], [f32; 2])>);
 
 /// The lengths showing.
 pub struct LineLabels {
-    /// The canvas they're on, and our texts there (for each [`Tint`], one per length, in order).
+    /// The editor's canvas, the one our texts are on (under the game's UI, else the same), and the
+    /// texts (for each [`Tint`], one per length, in order).
     panel: Option<WeakObject>,
+    drawn_on: Option<WeakObject>,
     labels: [Vec<ViewText>; TINTS],
-    /// Our text boxes there (for each [`Tint`]), and the one being typed into.
+    /// Our text boxes on the editor's canvas (for each [`Tint`]), and the one being typed into.
     edits: [Option<ViewEdit>; TINTS],
     editing: Option<Editing>,
     /// When the canvas was last looked for in vain.
@@ -472,6 +477,7 @@ impl LineLabels {
     pub const fn new() -> Self {
         Self {
             panel: None,
+            drawn_on: None,
             labels: [const { Vec::new() }; TINTS],
             edits: [const { None }; TINTS],
             editing: None,
@@ -526,10 +532,18 @@ impl LineLabels {
                 self.hide_all(kit);
                 return cancelled;
             };
-            let Some(panel) = self.panel(kit, controller) else {
+            let Some(editor_canvas) = self.panel(kit, controller) else {
                 return cancelled;
             };
-            let Some(space) = kit.canvas.space(panel, controller) else {
+            let panel = under_ui::canvas(editor_canvas, controller).unwrap_or(editor_canvas);
+            if !self.drawn_on.as_ref().is_some_and(|on| on.is(panel)) {
+                self.remove_labels(kit);
+                self.drawn_on = Some(WeakObject::new(panel));
+            }
+            let (Some(space), Some(editor_space)) = (
+                kit.canvas.space(panel, controller),
+                kit.canvas.space(editor_canvas, controller),
+            ) else {
                 // Not laid out yet.
                 self.hide_all(kit);
                 return cancelled;
@@ -544,17 +558,18 @@ impl LineLabels {
             let mut edit_asked: Option<EditAsked> = None;
             let canvas = kit.canvas.local_size(panel);
             for &(segment, length) in &wanted {
-                let place = spot(viewport, controller, vehicle, &space, segment);
                 if let Some(opens_with) = &segment.edit {
+                    let place = spot(viewport, controller, vehicle, &editor_space, segment);
                     edit_asked.get_or_insert((segment.tint, opens_with, place));
                     continue;
                 }
+                let place = spot(viewport, controller, vehicle, &space, segment);
                 let Some((position, alignment)) = place else {
                     // Behind the camera.
                     continue;
                 };
                 if canvas.is_some_and(|size| !view_canvas::is_on(position, size)) {
-                    // Over the panels beside the view.
+                    // Off the canvas.
                     continue;
                 }
                 let tint = segment.tint.index();
@@ -586,7 +601,7 @@ impl LineLabels {
                 }
             }
             match edit_asked {
-                Some(asked) => self.edit(kit, panel, asked, escape),
+                Some(asked) => self.edit(kit, editor_canvas, asked, escape),
                 None => {
                     // The box was open for something no longer shown (a face forgotten): it
                     // closes as cancelled, or the keys would go on being taken for it.
@@ -777,8 +792,21 @@ impl LineLabels {
         }
     }
 
+    /// Takes every length off the canvas they're on.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn remove_labels(&mut self, kit: &Kit) {
+        for label in self.labels.iter_mut().flat_map(|labels| labels.drain(..)) {
+            if let Some(widget) = label.widget() {
+                // SAFETY: per the contract; the widget is live (`ViewText::widget`).
+                unsafe { kit.canvas.remove_widget(widget) };
+            }
+        }
+    }
+
     /// The editor's canvas: found again (looking through every object, at most every
-    /// [`PANEL_RETRY`]) if it changed or is hidden, our widgets taken off the old one.
+    /// [`PANEL_RETRY`]) if it changed or is hidden, our text boxes taken off the old one.
     ///
     /// # Safety
     /// `controller` must be a live player controller. Game thread only.
@@ -788,7 +816,7 @@ impl LineLabels {
         controller: *mut UObjectBase,
     ) -> Option<*mut UObjectBase> {
         // SAFETY: per the contract; the panels are live (`WeakObject::get`), and so are the
-        // widgets removed (`ViewText::widget`, `ViewEdit::widget`).
+        // widgets removed (`ViewEdit::widget`).
         unsafe {
             let known = self.panel.as_ref().and_then(WeakObject::get);
             if let Some(panel) = known
@@ -809,14 +837,8 @@ impl LineLabels {
             };
             self.missed = None;
             if known != Some(panel) {
-                let labels = self.labels.iter_mut().flat_map(|labels| labels.drain(..));
-                let widgets: Vec<_> = labels
-                    .filter_map(|label| label.widget())
-                    .chain(
-                        self.edits
-                            .iter_mut()
-                            .filter_map(|edit| edit.take()?.widget()),
-                    )
+                let widgets: Vec<_> = (self.edits.iter_mut())
+                    .filter_map(|edit| edit.take()?.widget())
                     .collect();
                 for widget in widgets {
                     kit.canvas.remove_widget(widget);

@@ -17,6 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use fast_geometry::constraint::{Bricks, Form, Measure, Point};
 use fast_geometry::shape::Shape;
 
+use super::chip_image::Icon;
 use super::constraints::{self, Chosen, Made, MadePoint};
 use super::draw::{self, Drawing, IconLook};
 use super::geometry::{self, Vec3};
@@ -27,21 +28,22 @@ use super::parts::Part;
 use super::scene::{Placed, Scene, View};
 use super::snap::{self, Snapper};
 use super::vehicle_bricks::VehicleBricks;
-use super::{grid, key_mode, ways};
+use super::{grid, key_mode, overlay, ways};
 use crate::features::keybinds;
 use crate::features::mouse_moves::Pointer;
 use crate::game::weak_object::WeakObject;
 use crate::prelude::*;
 
-/// How near the mouse must be to a point, or to a constraint's own chip, to be on it (pixels).
-const POINT_REACH: f32 = 10.0;
-const CHIP_REACH: f32 = 14.0;
+/// How near the mouse must be to the middle of a chip to be on it, at least (pixels), and how far
+/// past the chip's edge it still is.
+const LEAST_REACH: f32 = 9.0;
+const PAST_EDGE: f32 = 2.0;
 /// How far the mouse goes (pixels) before a press is a drag.
 const DRAG_PIXELS: f32 = 4.0;
 /// The smallest cosine between the mouse's ray and the plane points are moved or placed in.
 const MIN_PLANE_COSINE: f64 = 0.05;
 /// How much further than usual a measure stands off the chip at its middle (the canvas's units).
-const CHIP_CLEARS: f32 = 14.0;
+const CHIP_CLEARS: f32 = 19.0;
 
 /// What the panel's rows ask for, done at the editor's next tick: they can't reach the bricks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,7 +209,10 @@ impl ConstraintTool {
         under: Option<Under>,
     ) -> Option<Target> {
         let ends = [self.pending.first()?, self.pending.last()?];
-        if ends.iter().any(|point| is_on(view, point.at, POINT_REACH)) {
+        if ends
+            .iter()
+            .any(|point| is_on(view, point.at, reach(Icon::Global)))
+        {
             if let Some(snapper) = &mut self.snapper {
                 snapper.stop();
             }
@@ -580,6 +585,11 @@ impl ConstraintTool {
     }
 }
 
+/// How near the mouse must be to the middle of `icon`'s chip to be on it (pixels).
+fn reach(icon: Icon) -> f32 {
+    (icon.units() / 2.0 * overlay::pixels_per_unit() + PAST_EDGE).max(LEAST_REACH)
+}
+
 /// Whether `at` shows within `pixels` of the mouse.
 fn is_on(view: &View, at: Vec3, pixels: f32) -> bool {
     snap::from_mouse(view, at).is_some_and(|away| away <= pixels)
@@ -600,13 +610,13 @@ fn made_under(view: &View) -> Option<Target> {
         let points = made.points.iter().enumerate();
         points.map(move |(index, point)| (point.at, Target::Point(of, index)))
     });
-    nearest(view, POINT_REACH, points).or_else(|| {
+    nearest(view, reach(Icon::Global), points).or_else(|| {
         let wholes = list
             .iter()
             .enumerate()
             .filter(|(_, made)| constraints::icon(made).is_some())
             .map(|(of, made)| (made.middle(), Target::Whole(of, made.middle())));
-        nearest(view, CHIP_REACH, wholes)
+        nearest(view, reach(Icon::Line), wholes)
     })
 }
 

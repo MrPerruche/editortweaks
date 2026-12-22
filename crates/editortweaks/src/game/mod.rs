@@ -5,6 +5,7 @@
 
 pub mod actor;
 pub mod actuator;
+pub mod after_camera;
 pub mod air_density;
 pub mod assets;
 pub mod axle;
@@ -130,6 +131,7 @@ pub mod ugc_picker;
 pub mod ugc_thumbnail;
 pub mod ui_library;
 pub mod ui_style;
+pub mod under_ui;
 pub mod undo_redo;
 pub mod vehicle_archive;
 pub mod vehicle_box;

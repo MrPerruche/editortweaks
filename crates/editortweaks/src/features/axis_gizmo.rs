@@ -37,6 +37,7 @@ use brickrust::ue::uclass::UClass;
 use super::editor_buttons::{self, Button, Click, Press};
 use super::{editor_frame, ortho_view};
 use crate::framework::settings::{Alternative, Choice};
+use crate::game::after_camera;
 use crate::game::brick_border::{self, BrickBorders, Look};
 use crate::game::brick_editor::{self, BrickEditor};
 use crate::game::editor_camera::{self, EditorCamera};
@@ -228,7 +229,8 @@ impl Feature for AxisGizmo {
     }
 
     fn on_load(&self) -> LoadResult {
-        brick_editor::after_tick(after_tick)
+        brick_editor::after_tick(after_tick)?;
+        after_camera::after_camera(show)
     }
 
     fn on_engine_init(&self) {
@@ -293,13 +295,21 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     let Some(game) = GAME.get() else {
         return;
     };
+    let clicked = CLICKED.swap(NONE, Ordering::Relaxed);
+    if clicked != NONE {
+        // SAFETY: the live editor ticking, on the game thread.
+        unsafe { look_along(game, editor, clicked) };
+    }
+}
+
+/// Shows the gizmo as the frame's camera sees it.
+fn show(editor: *mut UObjectBase, _delta: f32) {
+    let Some(game) = GAME.get() else {
+        return;
+    };
     let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: the live editor ticking, on the game thread.
+    // SAFETY: the live editor, on the game thread.
     unsafe {
-        let clicked = CLICKED.swap(NONE, Ordering::Relaxed);
-        if clicked != NONE {
-            look_along(game, editor, clicked);
-        }
         let shown = match Shows::chosen() {
             Shows::Off => false,
             shows => draw(game, editor, &mut drawn, shows == Shows::On),

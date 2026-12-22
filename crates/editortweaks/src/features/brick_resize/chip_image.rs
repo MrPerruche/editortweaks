@@ -66,11 +66,12 @@ pub enum Icon {
 }
 
 impl Icon {
-    /// How wide its chip shows (the canvas's units): points small, what a constraint is bigger.
+    /// How wide its chip shows (the canvas's units): points as big as snap points' chips, what a
+    /// constraint is bigger.
     pub fn units(self) -> f32 {
         match self {
-            Icon::Relative | Icon::Global => 22.0,
-            _ => 34.0,
+            Icon::Relative | Icon::Global => 36.0,
+            _ => 44.0,
         }
     }
 

@@ -114,6 +114,11 @@ impl PanelSpace {
         [0, 1].map(|axis| (pixel[axis] - self.origin[axis]) / self.scale[axis])
     }
 
+    /// How many of the viewport's pixels a unit of the panel is.
+    pub fn pixels_per_unit(&self) -> f32 {
+        self.scale[0]
+    }
+
     /// `units` (the panel's) in viewport pixels.
     pub fn pixel(&self, units: [f32; 2]) -> [f32; 2] {
         [0, 1].map(|axis| self.origin[axis] + units[axis] * self.scale[axis])
@@ -346,6 +351,16 @@ impl ViewCanvas {
             self.set_position.call(slot, position);
             self.set_visibility.call(widget, self.shown);
         }
+    }
+
+    /// Gives the canvas slot `slot` the size `size`; with anchors apart, how far its far edges are
+    /// from them.
+    ///
+    /// # Safety
+    /// `slot` must be a live canvas slot. Game thread only.
+    pub unsafe fn set_slot_size(&self, slot: *mut UObjectBase, size: [f32; 2]) {
+        // SAFETY: per the contract.
+        unsafe { self.set_size.call(slot, size) };
     }
 
     /// Shows `widget` like [`Self::show_widget`], taking the mouse (a text box being clicked into).

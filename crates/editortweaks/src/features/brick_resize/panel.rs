@@ -106,7 +106,7 @@ pub fn install() -> Result<(), String> {
         row(
             "Constraints",
             "Constraints",
-            "Delete the chosen points (Delete), or every constraint.",
+            "Delete the chosen points (Delete, which also drops a constraint you're making), or every constraint.",
             Value::List(&CONSTRAINT_BUTTONS),
         )?
         .when(shows_constraints),

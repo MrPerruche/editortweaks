@@ -26,6 +26,20 @@ pub const APPLY_CAMERA_MODIFIERS: FunctionSig = FunctionSig {
 pub type ApplyCameraModifiersFn =
     unsafe extern "C" fn(manager: *mut UObjectBase, delta: f32, view: *mut u8);
 
+/// `void ABrickCameraManager::DoUpdateCamera(float DeltaTime)` (BRMK 0x2A2530, game RVA 0xE1B7F0):
+/// the frame's whole camera update, once the actors ticked. The engine's
+/// `APlayerCameraManager::DoUpdateCamera` in it makes the view and puts it in the camera's cache,
+/// which the screen's projection reads (`ULocalPlayer::GetProjectionData`); then the HUD fades.
+pub const DO_UPDATE_CAMERA: FunctionSig = FunctionSig {
+    name: "ABrickCameraManager::DoUpdateCamera",
+    // A time as a double back to a float field, the engine's update called, then the fade amount
+    // compared with what it was.
+    pattern: "66 0f 5a c2 f3 0f 11 83 ?? ?? 00 00 e8 ?? ?? ?? ?? 0f 2e b3",
+};
+
+/// [`DO_UPDATE_CAMERA`]'s signature.
+pub type DoUpdateCameraFn = unsafe extern "C" fn(manager: *mut UObjectBase, delta: f32);
+
 /// Where the fields of `FMinimalViewInfo` (engine, reflected) are: the view a camera makes.
 pub struct ViewInfo {
     location: usize,

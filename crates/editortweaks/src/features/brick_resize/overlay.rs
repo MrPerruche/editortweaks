@@ -1,5 +1,5 @@
-//! What Fast Edit draws over the 3D view with the game's UI, on the editor's widget
-//! (`game::view_canvas`, as the lengths are, see [`super::line_label`]): snap points' chips and
+//! What Fast Edit draws over the 3D view with the game's UI, under the editor's own
+//! (`game::under_ui`, as the lengths are, see [`super::line_label`]): snap points' chips and
 //! corners' handles ([`super::snap_chip`]) and the lines ([`super::screen_lines`]). Each is a
 //! border showing a texture of ours, drawn with smooth edges in Rust (`chip_image`) and imported by
 //! the engine as a PNG (`game::textures`).
@@ -9,12 +9,14 @@
 //! made again if the engine let it go).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use brickrust::ue::coreuobject::UObjectBase;
 use model_io::image::Image;
 
 use crate::game::textures::Textures;
+use crate::game::under_ui;
 use crate::game::view_canvas::{self, Border, PanelSpace, ViewCanvas};
 use crate::game::weak_object::WeakObject;
 use crate::prelude::*;
@@ -58,6 +60,15 @@ pub fn kit() -> Option<&'static Kit> {
 /// lines in the world.
 pub fn available() -> bool {
     kit().is_some()
+}
+
+/// [`pixels_per_unit`]'s bits.
+static PIXELS_PER_UNIT: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// How many pixels a unit of the canvas is (the screen's size and the UI's scale), as last drawn:
+/// how big what's drawn over the view is under the mouse.
+pub fn pixels_per_unit() -> f32 {
+    f32::from_bits(PIXELS_PER_UNIT.load(Ordering::Relaxed))
 }
 
 /// One of a layer's borders, with what it was last given (so only changes are passed on).
@@ -108,8 +119,10 @@ pub struct Layer {
     /// What it shows, for the log.
     what: &'static str,
     order: i32,
-    /// The canvas they're on, and our borders there.
+    /// The editor's canvas, the one they're on (under the game's UI, else the same), and our
+    /// borders there.
     panel: Option<WeakObject>,
+    drawn_on: Option<WeakObject>,
     slots: Vec<Slot>,
     /// How many show.
     shown: usize,
@@ -128,6 +141,7 @@ impl Layer {
             what,
             order,
             panel: None,
+            drawn_on: None,
             slots: Vec::new(),
             shown: 0,
             missed: None,
@@ -157,12 +171,21 @@ impl Layer {
                 self.end(kit, 0);
                 return None;
             }
-            let panel = self.panel(kit, controller)?;
+            let editor_canvas = self.panel(kit, controller)?;
+            let panel = under_ui::canvas(editor_canvas, controller).unwrap_or(editor_canvas);
+            if !self.drawn_on.as_ref().is_some_and(|on| on.is(panel)) {
+                for slot in self.slots.drain(..) {
+                    kit.canvas.remove(&slot.border);
+                }
+                self.shown = 0;
+                self.drawn_on = Some(WeakObject::new(panel));
+            }
             let Some(space) = kit.canvas.space(panel, controller) else {
                 // Not laid out yet.
                 self.end(kit, 0);
                 return None;
             };
+            PIXELS_PER_UNIT.store(space.pixels_per_unit().to_bits(), Ordering::Relaxed);
             self.slots.retain(|slot| kit.canvas.is_alive(&slot.border));
             self.shown = self.shown.min(self.slots.len());
             Some((panel, space))
@@ -216,7 +239,7 @@ impl Layer {
     }
 
     /// The editor's canvas: found again (looking through every object, at most every
-    /// [`PANEL_RETRY`]) if it changed or is hidden, our borders taken off the old one.
+    /// [`PANEL_RETRY`]) if it changed or is hidden.
     ///
     /// # Safety
     /// `controller` must be a live player controller. Game thread only.
@@ -245,13 +268,7 @@ impl Layer {
                 return None;
             };
             self.missed = None;
-            if known != Some(panel) {
-                for slot in self.slots.drain(..) {
-                    kit.canvas.remove(&slot.border);
-                }
-                self.shown = 0;
-                self.panel = Some(WeakObject::new(panel));
-            }
+            self.panel = Some(WeakObject::new(panel));
             Some(panel)
         }
     }
