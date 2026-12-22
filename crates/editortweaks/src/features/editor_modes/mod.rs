@@ -423,13 +423,6 @@ pub fn submode() -> Submode {
         .unwrap_or(Submode::Resize)
 }
 
-/// Goes to Fast Edit's `submode` (the Fast Edit panel), as its button does.
-pub fn set_submode(submode: Submode) {
-    if SUBMODE.swap(submode as u8, Ordering::Relaxed) != submode as u8 {
-        log!("Fast Edit submode: {submode:?} (panel)");
-    }
-}
-
 /// Has the side panel list its rows again at the editor's next tick.
 pub fn refresh_panel() {
     request(Request::RefreshPanel);

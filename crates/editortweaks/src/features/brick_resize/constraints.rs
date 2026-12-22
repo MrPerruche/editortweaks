@@ -13,7 +13,7 @@
 //! - **Move**: the grabbed point goes where the mouse ray meets them (or the snap point, held on
 //!   them);
 //! - **Resize**: the dragged piece goes there too;
-//! - **Copy/Array**: copies are kept on the surfaces among them (plane, box, cylinder, ball), turned
+//! - **Copy**: copies are kept on the surfaces among them (plane, box, cylinder, ball), turned
 //!   with them, and a ring goes round the last line instead of the brick's edge.
 //!
 //! Shapes are in the vehicle, kept while the game runs (another editor clears them).
@@ -220,7 +220,7 @@ fn same(a: &Shape, b: &Shape) -> bool {
     }
 }
 
-/// The ring a Copy/Array ring goes round instead of the brick's edge: the last line made, as a point
+/// The ring a Copy ring goes round instead of the brick's edge: the last line made, as a point
 /// on it and its direction.
 pub fn ring_line() -> Option<(Vec3, Vec3)> {
     active().iter().rev().find_map(|shape| match *shape {

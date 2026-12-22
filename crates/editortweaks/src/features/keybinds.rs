@@ -73,12 +73,14 @@ pub static FAST_EDIT_MODE: Keybind = Keybind::new(
 
 /// In Fast Edit, tapped, turns snapping to other bricks on or off; held, flips it while held
 /// (`brick_resize`). The game doesn't get the key meanwhile (its own snapping, and the camera pivot on
-/// Space). Replaces `EditorTweaks_SnapResize` (Ctrl held, until 1.0).
-pub static SNAP: Keybind = Keybind::new(
+/// Space). Also a button of the editor's bottom bar there. Replaces `EditorTweaks_SnapResize` (Ctrl
+/// held, until 1.0).
+pub static SNAP: Keybind = Keybind::bar_keys(
     "EditorTweaks_Snap",
     "Snap",
     "In Fast Edit, tap to turn snapping to other bricks on or off (corners, middles, intersections, edges and faces; moved bricks also turn to match faces and edges), or hold to snap only while held.",
     &["SpaceBar"],
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Snapping.T_Snapping"),
 );
 
 /// In Fast Edit, toggles the game's own snapping (its grid and angle steps when moving bricks), as
@@ -92,13 +94,14 @@ pub static GAME_SNAPPING: Keybind = Keybind::new(
 
 /// In Fast Edit, tapped, bricks' models replace their boxes (or not); held, flips that while held:
 /// what the mouse points at, drags and snaps to are the faces, edges and vertices of the models
-/// (`brick_resize`). Replaces `EditorTweaks_ModelEditing` (held, on the middle and thumb mouse
-/// buttons, until 1.0).
-pub static USE_MODELS: Keybind = Keybind::new(
+/// (`brick_resize`). Also a button of the editor's bottom bar there. Replaces
+/// `EditorTweaks_ModelEditing` (held, on the middle and thumb mouse buttons, until 1.0).
+pub static USE_MODELS: Keybind = Keybind::bar_keys(
     "EditorTweaks_UseModels",
     "Use models",
     "In Fast Edit, tap to use the faces, edges and vertices of bricks' models instead of their boxes (for spinners, their model's facets instead of their own corners, lines and sides), or hold to use them only while held.",
     &["Tab"],
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Show.T_Show"),
 );
 
 /// In Fast Edit, over a piece of a brick, switches how dragging that kind of piece acts to the next
@@ -442,7 +445,7 @@ pub static SUBMODE_BRIDGE: Keybind = Keybind::bar(
 /// in a row, a grid or a ring (`brick_resize::array_tool`).
 pub static SUBMODE_ARRAY: Keybind = Keybind::bar(
     "EditorTweaks_SubmodeArray",
-    "Copy/Array",
+    "Copy",
     "Drag a face of a brick for a row of copies, an edge for a grid, a corner for a grid facing you (Ctrl + wheel over a piece: spread, ring). The wheel during the drag: the gap or the count. Copies the selection if the brick is selected.",
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Copy.T_Copy"),
 );
@@ -715,6 +718,25 @@ impl Keybind {
             label,
             description,
             keys: &[],
+            button: Some((Place::Bar, icon)),
+            action: OnceLock::new(),
+        }
+    }
+
+    /// [`Self::bar`] with default keys: a key that's also a button of the editor's bottom bar
+    /// (`editor_menu::toggle_when`).
+    const fn bar_keys(
+        name: &'static str,
+        label: &'static str,
+        description: &'static str,
+        keys: &'static [&'static str],
+        icon: Icon,
+    ) -> Self {
+        Self {
+            name,
+            label,
+            description,
+            keys,
             button: Some((Place::Bar, icon)),
             action: OnceLock::new(),
         }

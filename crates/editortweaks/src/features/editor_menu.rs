@@ -17,7 +17,7 @@
 //!
 //! The bottom bar also has the row of the editor's modes ([`set_mode_row`], for `editor_modes`)
 //! under the game's: narrower buttons, the modes from the left and what the current one offers from
-//! the right, run the same way. The bar's grid gets more columns for it (`::editor_modes::bar`), and
+//! the right (on a row of its own above when they don't all fit), run the same way. The bar's grid gets more columns for it (`::editor_modes::bar`), and
 //! what the game listed is spread over them.
 //!
 //! Entries made for the game's File menu ([`keybinds::file_menu_keybinds`]) go there instead: the
@@ -53,6 +53,7 @@ pub fn on_click(keybind: &'static Keybind, handler: Handler) {
         keybind,
         handler,
         available: None,
+        active: None,
         button: None,
     });
 }
@@ -66,6 +67,24 @@ pub fn on_click_when(keybind: &'static Keybind, handler: Handler, available: fn(
         keybind,
         handler,
         available: Some(available),
+        active: None,
+        button: None,
+    });
+}
+
+/// [`on_click_when`] for a switch: its button in the bottom bar shows selected while `active`.
+/// Call [`refresh_bottom_bar`] when either answer changes. Before engine init (in `on_load`).
+pub fn toggle_when(
+    keybind: &'static Keybind,
+    handler: Handler,
+    available: fn() -> bool,
+    active: fn() -> bool,
+) {
+    add_entry(Entry {
+        keybind,
+        handler,
+        available: Some(available),
+        active: Some(active),
         button: None,
     });
 }
@@ -96,10 +115,10 @@ pub fn set_mode_row(left: &[BarButton], right: &[BarButton]) {
                 keybind: button.keybind,
                 handler: button.handler,
                 available: Some(button.available),
+                active: Some(button.active),
                 button: Some(Button {
                     side,
                     shown: button.shown,
-                    active: button.active,
                 }),
             });
         }
@@ -136,6 +155,8 @@ struct Entry {
     handler: Handler,
     /// `None`: always.
     available: Option<fn() -> bool>,
+    /// Whether its button shows selected; `None`: never.
+    active: Option<fn() -> bool>,
     /// For a button of the modes' row.
     button: Option<Button>,
 }
@@ -145,7 +166,6 @@ struct Entry {
 struct Button {
     side: Side,
     shown: fn() -> bool,
-    active: fn() -> bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,17 +397,23 @@ unsafe fn add_mode_row(game: &InputHelp, dashboard: *mut UObjectBase) {
             game.end_row(dashboard, true)?;
             let columns = game.columns(dashboard)?;
             let times = bar::finer(columns, BUTTON_SHARE);
-            let cells = bar::row(columns * times, BUTTON_SHARE, left, actions.len() - left);
+            let rows = bar::rows(columns * times, BUTTON_SHARE, left, actions.len() - left);
             game.widen_columns(dashboard, times)?;
             game.set_columns(dashboard, columns * times)?;
-            let row = cells.iter().try_for_each(|&(cell, span)| match cell {
-                Cell::Button(index) => game.add_bar_action(dashboard, input, actions[index], span),
-                Cell::Blank => game.add_blank(dashboard, span),
-            });
-            // Even with a button missing: the bar's next listing counts in the game's columns.
-            let ended = game.end_row(dashboard, false);
+            let mut added = Ok(());
+            for cells in &rows {
+                let row = cells.iter().try_for_each(|&(cell, span)| match cell {
+                    Cell::Button(index) => {
+                        game.add_bar_action(dashboard, input, actions[index], span)
+                    }
+                    Cell::Blank => game.add_blank(dashboard, span),
+                });
+                // Even with a button missing: the bar's next listing counts in the game's columns.
+                let ended = game.end_row(dashboard, false);
+                added = added.and(row).and(ended);
+            }
             game.set_columns(dashboard, columns)?;
-            row.and(ended)
+            added
         })()
     };
     LOG_ROW.call_once(|| match added {
@@ -628,7 +654,7 @@ unsafe extern "C" fn execute_action(
     // SAFETY: the caller's name and parameters, valid for the call.
     let (entry, run) = unsafe { (entry_of(&*name), game.params(params)) };
     if let Some(entry) = entry.filter(Entry::is_available) {
-        let active = entry.button.is_some_and(|button| (button.active)());
+        let active = entry.active.is_some_and(|active| active());
         // SAFETY: the result the original just made.
         unsafe { game.enable(returned, active) };
         // A click: not a held widget's run each frame.

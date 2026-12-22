@@ -1,4 +1,4 @@
-//! Making copies of bricks, for Bridge and Copy/Array (`docs/fast-edit-mode.md`): as coop receives
+//! Making copies of bricks, for Bridge and Copy (`docs/fast-edit-mode.md`): as coop receives
 //! bricks, the bricks to copy are saved once as a vehicle of their own, then loaded back once per
 //! copy, added to the vehicle, then each new brick resized and placed where it was asked, all one
 //! editor operation (one undo step; in a coop session, sent as any new bricks). With mirror mode on,

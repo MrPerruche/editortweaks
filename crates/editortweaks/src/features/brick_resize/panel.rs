@@ -1,11 +1,10 @@
 //! The Fast Edit panel (`docs/fast-edit-mode.md`, "The Fast Edit panel"): in the Fast Edit mode the
 //! editor's side panel is the mode's own, whatever is selected. Nothing of the editor's settings or
-//! the selection's properties shows there; the panel holds the mode's switches:
+//! the selection's properties shows there; the panel holds the mode's switches (the tool, snapping,
+//! models and mirroring are the bottom bar's):
 //!
-//! - **Fast Edit**: the tool (the submode, as the bar's right side), snapping and models (as Space
-//!   and Tab switch them), and mirroring (the editor's, which fast editing follows);
 //! - **Ways**: how each kind of piece drags in the tool chosen (as Ctrl + the wheel over it);
-//! - **Copies** (Copy/Array): the gap between copies (as the wheel during a drag), and how copies
+//! - **Copies** (Copy): the gap between copies (as the wheel during a drag), and how copies
 //!   change step by step: rising, twisting, growing;
 //! - **Constraints** (in that tool, or while there are some): whether they count, how many, taking
 //!   the last one or all away;
@@ -27,75 +26,25 @@ use super::array_tool::{self, EdgeArray, FaceArray};
 use super::constraints::{self, CornerShape, EdgeShape, FaceShape};
 use super::ways::{self, EdgeWay, Ways};
 use super::{SETTINGS, is_fast_editing, key_mode};
+use crate::features::editor_menu;
 use crate::features::editor_modes::{self, Submode};
 use crate::features::settings_list;
 use crate::framework::settings::Setting;
 use crate::game::editor_panel::{self, EditorPanel};
-use crate::game::editor_settings::{self, EditorSettings};
 use crate::game::property_reflection::{Check, List, Number, Unit, Value};
 use crate::game::weak_object::WeakObject;
-use crate::prelude::*;
 
 /// What the side panel asks the settings list for when it shows the editor's settings.
 const EDITOR_SETTINGS: &str = "Properties.Editor";
 
-/// The tools of the panel's list, in the bar's order.
-const TOOLS: [(Submode, &str); 5] = [
-    (Submode::Resize, "Resize"),
-    (Submode::Move, "Move"),
-    (Submode::Bridge, "Bridge"),
-    (Submode::Array, "Copy/Array"),
-    (Submode::Constraints, "Constraints"),
-];
-
-struct Kit {
-    panel: EditorPanel,
-    settings: Option<EditorSettings>,
-}
-
-static KIT: OnceLock<Kit> = OnceLock::new();
+static PANEL: OnceLock<EditorPanel> = OnceLock::new();
 
 /// Lists the panel's rows in the mode (see the module's doc). After engine init.
 pub fn install() -> Result<(), String> {
-    let kit = Kit {
-        panel: editor_panel::find()?,
-        settings: editor_settings::find()
-            .inspect_err(|reason| log!("the Fast Edit panel has no mirroring row: {reason}"))
-            .ok(),
-    };
-    let mirroring = kit.settings.is_some();
-    let _ = KIT.set(kit);
+    let _ = PANEL.set(editor_panel::find()?);
     let row = |key: &str, name: &str, description: &str, value: Value| {
         settings_list::row(&format!("FastEdit{key}"), name, description, value)
     };
-    let mut fast_edit = vec![
-        row(
-            "Tool",
-            "Tool",
-            "What dragging a brick does in Fast Edit (also the bar's right side).",
-            Value::List(&TOOL),
-        )?,
-        row(
-            "Snapping",
-            "Snapping",
-            "Snap to other bricks' corners, edges and faces (Space).",
-            Value::Check(&SNAPPING),
-        )?,
-        row(
-            "Models",
-            "Use models",
-            "Point at and snap to bricks' models instead of their boxes (Tab).",
-            Value::Check(&MODELS),
-        )?,
-    ];
-    if mirroring {
-        fast_edit.push(settings_list::row_named(
-            "EditorMirrorAxis",
-            "Mirroring",
-            "The editor's automatic mirroring: off, or across the X, Y or Z axis. Fast Edit's changes reach the mirrored bricks.",
-            Value::List(&MIRRORING),
-        )?);
-    }
     let ways = vec![
         row(
             "EdgeWay",
@@ -196,7 +145,6 @@ pub fn install() -> Result<(), String> {
     settings_list::replace(
         EDITOR_SETTINGS,
         vec![
-            ("Fast Edit", fast_edit),
             ("Ways", ways),
             ("Copies", copies),
             ("Constraints", constraint_rows),
@@ -274,7 +222,7 @@ fn changed_by_panel() {
 /// `editor` must be the live editor ticking. Game thread only, holding no lock of fast editing's:
 /// the rows' functions run during the update.
 pub unsafe fn after_tick(editor: *mut UObjectBase) {
-    let Some(kit) = KIT.get() else {
+    let Some(game_panel) = PANEL.get() else {
         return;
     };
     let now = look();
@@ -298,6 +246,10 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     if before == now {
         return;
     }
+    // The bottom bar's buttons show them.
+    if (before.snapping, before.models) != (now.snapping, now.models) {
+        editor_menu::refresh_bottom_bar();
+    }
     // Rows that show or not: listed again.
     let constraints_shown = |look: &Look| look.constraints > 0;
     if before.submode != now.submode || constraints_shown(&before) != constraints_shown(&now) {
@@ -306,7 +258,7 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     }
     // SAFETY: per the contract.
     let panel = panel.or_else(|| unsafe {
-        let found = kit.panel.of(editor)?;
+        let found = game_panel.of(editor)?;
         let found = WeakObject::new(found);
         SHOWN.lock().unwrap_or_else(PoisonError::into_inner).panel =
             Some((WeakObject::new(editor), found));
@@ -314,54 +266,15 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     });
     if let Some(panel) = panel.and_then(|panel| panel.get_live()) {
         // SAFETY: per the contract; a live panel, no lock held.
-        unsafe { kit.panel.refresh(panel) };
+        unsafe { game_panel.refresh(panel) };
     }
 }
 
-/// The Fast Edit tool.
-struct Tool;
-
-static TOOL: Tool = Tool;
-
-impl List for Tool {
-    fn items(&self) -> Vec<String> {
-        TOOLS.map(|(_, name)| name.to_owned()).to_vec()
-    }
-
-    fn chosen(&self) -> usize {
-        let now = editor_modes::submode();
-        TOOLS.iter().position(|&(tool, _)| tool == now).unwrap_or(0)
-    }
-
-    fn choose(&self, index: usize) -> bool {
-        let Some(&(tool, _)) = TOOLS.get(index) else {
-            return false;
-        };
-        editor_modes::set_submode(tool);
-        // Its own rows: listed again at the next tick, as for a change by the bar.
-        true
-    }
-
-    fn dropdown(&self) -> bool {
-        true
-    }
-}
-
-/// Snapping or models: Fast Edit's switches on keys.
+/// A switch of fast editing's, on or off.
 struct Switch {
     get: fn() -> bool,
     set: fn(bool),
 }
-
-static SNAPPING: Switch = Switch {
-    get: key_mode::snapping,
-    set: key_mode::set_snapping,
-};
-
-static MODELS: Switch = Switch {
-    get: key_mode::models,
-    set: key_mode::set_models,
-};
 
 impl Check for Switch {
     fn checked(&self) -> bool {
@@ -371,39 +284,6 @@ impl Check for Switch {
     fn set_checked(&self, checked: bool) {
         (self.set)(checked);
         changed_by_panel();
-    }
-}
-
-/// The editor's automatic mirroring, as the game's row (and `compact_panel`'s) shows it.
-struct Mirroring;
-
-static MIRRORING: Mirroring = Mirroring;
-
-impl List for Mirroring {
-    fn items(&self) -> Vec<String> {
-        ["Off", "X", "Y", "Z"].map(str::to_owned).to_vec()
-    }
-
-    fn chosen(&self) -> usize {
-        // SAFETY: the panel lists rows on the game thread.
-        KIT.get()
-            .and_then(|kit| kit.settings.as_ref())
-            .and_then(|settings| unsafe { settings.mirror() })
-            .map_or(0, usize::from)
-    }
-
-    fn choose(&self, index: usize) -> bool {
-        let Some(settings) = KIT.get().and_then(|kit| kit.settings.as_ref()) else {
-            return false;
-        };
-        let axis = match index {
-            0 => None,
-            1..=3 => Some(index as u8),
-            _ => return false,
-        };
-        // SAFETY: the panel changes rows on the game thread.
-        unsafe { settings.set_mirror(axis) };
-        true
     }
 }
 

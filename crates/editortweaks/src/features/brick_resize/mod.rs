@@ -180,6 +180,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use brickrust::ue::fname::FName;
 
 use super::editor_buttons::{self, Button, Click, Press};
+use super::editor_menu;
 use super::editor_modes::{self, Request, Submode};
 use super::keybinds;
 use super::mouse_moves::{self, Handling, Movement, Pointer};
@@ -373,6 +374,19 @@ impl Feature for BrickResize {
     }
 
     fn on_load(&self) -> LoadResult {
+        // Snapping and models: buttons of the bottom bar too, in the mode.
+        editor_menu::toggle_when(
+            &keybinds::SNAP,
+            || key_mode::set_snapping(!key_mode::snapping()),
+            is_fast_editing,
+            key_mode::snapping,
+        );
+        editor_menu::toggle_when(
+            &keybinds::USE_MODELS,
+            || key_mode::set_models(!key_mode::models()),
+            is_fast_editing,
+            key_mode::models,
+        );
         brick_editor::after_tick(after_tick)
     }
 
@@ -665,7 +679,7 @@ pub unsafe fn keeps_from_game(key: &FName, event: i32) -> bool {
     key_mode::keeps_from_game(&name, event)
 }
 
-/// Whether the wheel's keys lay copies out now (Copy/Array, see [`array_tool`]).
+/// Whether the wheel's keys lay copies out now (Copy, see [`array_tool`]).
 pub fn takes_array_wheel() -> bool {
     array_tool::takes_wheel()
 }
@@ -1056,7 +1070,7 @@ struct State {
     /// taken (then so is its release).
     bridge: BridgeTool,
     tool_pressed: bool,
-    /// The Copy/Array submode (see [`array_tool`]).
+    /// The Copy submode (see [`array_tool`]).
     array: ArrayTool,
     /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
     select_held: bool,
@@ -2143,7 +2157,7 @@ impl State {
         });
     }
 
-    /// In the Copy/Array submode, a press on the hovered brick's piece starts laying copies out from
+    /// In the Copy submode, a press on the hovered brick's piece starts laying copies out from
     /// it (see [`array_tool`]): of the brick, or of the selection if it's selected. Whether it did.
     ///
     /// # Safety
@@ -2196,7 +2210,7 @@ impl State {
             .array
             .press(editor, grabbed, part, hover.point, group, &hover.view);
         if started {
-            LOG_ARRAY_DRAG.call_once(|| log!("laying copies out (Copy/Array)"));
+            LOG_ARRAY_DRAG.call_once(|| log!("laying copies out (Copy)"));
             self.face = None;
         }
         started

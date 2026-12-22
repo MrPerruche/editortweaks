@@ -2,7 +2,8 @@
 //!
 //! A bar of the game's is a grid of columns all as wide. Its own rows use few (6); the modes' row
 //! has narrower buttons, so the grid gets more columns, and the game's widgets span several each:
-//! they keep their place and width.
+//! they keep their place and width. When the modes and what the current one offers don't all fit
+//! in one row at that width, what it offers gets a row of its own above the modes ([`rows`]).
 
 /// What's in a part of the modes' row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,10 +48,71 @@ pub fn row(columns: i32, share: i32, left: usize, right: usize) -> Vec<(Cell, i3
     cells
 }
 
+/// The modes' rows, top to bottom: [`row`] if `left` and `right` buttons all fit at a `share`th of
+/// the width, else the `right` ones up to the right end of a row of their own, above the `left`
+/// ones from the left end. A button's index counts the left ones first, in both cases.
+pub fn rows(columns: i32, share: i32, left: usize, right: usize) -> Vec<Vec<(Cell, i32)>> {
+    let fits = i32::try_from(left + right).is_ok_and(|count| count <= share.max(1));
+    if fits || left == 0 || right == 0 {
+        return vec![row(columns, share, left, right)];
+    }
+    let mut offered = row(columns, share, 0, right);
+    for (cell, _) in &mut offered {
+        if let Cell::Button(index) = cell {
+            *index += left;
+        }
+    }
+    vec![offered, row(columns, share, left, 0)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Cell::{Blank, Button};
+
+    #[test]
+    fn what_fits_stays_on_one_row() {
+        assert_eq!(rows(24, 8, 4, 2), [row(24, 8, 4, 2)]);
+        assert_eq!(rows(24, 8, 4, 4), [row(24, 8, 4, 4)]);
+        assert_eq!(rows(24, 8, 9, 0), [row(24, 8, 9, 0)]);
+    }
+
+    #[test]
+    fn too_many_put_the_submodes_on_a_row_above_at_full_width() {
+        assert_eq!(
+            rows(24, 8, 4, 5),
+            [
+                vec![
+                    (Blank, 9),
+                    (Button(4), 3),
+                    (Button(5), 3),
+                    (Button(6), 3),
+                    (Button(7), 3),
+                    (Button(8), 3),
+                ],
+                vec![
+                    (Button(0), 3),
+                    (Button(1), 3),
+                    (Button(2), 3),
+                    (Button(3), 3),
+                    (Blank, 12),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_of_its_own_still_narrows_when_full() {
+        let rows = rows(24, 8, 4, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], (Blank, 4));
+        assert!(
+            rows[0][1..]
+                .iter()
+                .all(|&(cell, width)| cell != Blank && width == 2)
+        );
+        assert_eq!(rows[0][1], (Button(4), 2));
+    }
 
     #[test]
     fn a_grid_fits_both_shares() {

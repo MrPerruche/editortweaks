@@ -1,4 +1,4 @@
-//! The Copy/Array submode of Fast Edit (`docs/fast-edit-mode.md`, "Round 3: Copy/Array"): dragging a
+//! The Copy submode of Fast Edit (`docs/fast-edit-mode.md`, "Round 3: Copy"): dragging a
 //! piece of a brick's box lays copies out from it, made on release (one undo step, see
 //! [`super::copies`]). What's copied: the brick, or the whole selection if it's selected (the
 //! selection's box then counts). After, the copies and what was copied are selected, so another
@@ -72,7 +72,7 @@ pub enum EdgeArray {
     Ring,
 }
 
-/// The ways of the Copy/Array submode, by kind of piece (corners only make grids), kept in
+/// The ways of the Copy submode, by kind of piece (corners only make grids), kept in
 /// [`ways::current`].
 #[derive(Clone, Copy, Default)]
 pub struct ArrayWays {

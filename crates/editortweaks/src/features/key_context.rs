@@ -163,17 +163,7 @@ static CONDITIONS: &[Condition] = &[
         holds: |now| now.moving.is_none(),
     },
     Condition {
-        keybind: &keybinds::SNAP,
-        when: "in Fast Edit",
-        holds: |_| brick_resize::is_fast_editing(),
-    },
-    Condition {
         keybind: &keybinds::GAME_SNAPPING,
-        when: "in Fast Edit",
-        holds: |_| brick_resize::is_fast_editing(),
-    },
-    Condition {
-        keybind: &keybinds::USE_MODELS,
         when: "in Fast Edit",
         holds: |_| brick_resize::is_fast_editing(),
     },
