@@ -43,7 +43,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use super::geometry::{self, Frame, Vec3};
 use super::typed_length::Closed;
 use crate::game::brick_border::{self, BrickBorders};
-use crate::game::game_focus;
+use crate::game::game_focus::{self, ViewKeyboard};
 use crate::game::slider_text::ExactText;
 use crate::game::ui_library::{self, NumberText, UnitConversion};
 use crate::game::ui_style::{self, ColorStyleValues};
@@ -395,6 +395,7 @@ pub struct LineLabels {
     missed: Option<Instant>,
     /// Making one failed (logged): no more tries.
     failed: bool,
+    keyboard: ViewKeyboard,
 }
 
 // SAFETY: weak pointers to game objects, only used on the game thread.
@@ -409,6 +410,7 @@ impl LineLabels {
             editing: None,
             missed: None,
             failed: false,
+            keyboard: ViewKeyboard::new(),
         }
     }
 
@@ -647,6 +649,31 @@ impl LineLabels {
             if self.panel(kit, controller).is_some() {
                 game_focus::give_to_view();
             }
+        }
+    }
+
+    /// Keeps the keyboard with the 3D view while the mouse is over it (see [`ViewKeyboard`]), so
+    /// that Enter and Space don't press the button clicked last. Every frame.
+    ///
+    /// # Safety
+    /// `controller` must be a live player controller or null. Game thread only.
+    pub unsafe fn keep_keyboard_in_view(&mut self, controller: *mut UObjectBase) {
+        if controller.is_null() || self.editing.is_some() || keyboard::is_mouse_button_down() {
+            return;
+        }
+        let Some(kit) = kit() else { return };
+        // SAFETY: per the contract; the canvas is live, and it's in the widget tree of the
+        // editor's widget, so both outers are live objects.
+        unsafe {
+            let Some(panel) = self.panel(kit, controller) else {
+                return;
+            };
+            let tree = (*panel).outer_private;
+            if tree.is_null() || (*tree).outer_private.is_null() {
+                return;
+            }
+            let editor_widget = (*tree).outer_private.cast_mut().cast();
+            self.keyboard.keep(editor_widget, panel);
         }
     }
 

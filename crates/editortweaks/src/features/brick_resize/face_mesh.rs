@@ -62,6 +62,7 @@ unsafe impl Sync for Kit {}
 
 static KIT: OnceLock<Option<Kit>> = OnceLock::new();
 static LOG_NO_ROOT: Once = Once::new();
+static LOG_NO_ARROW: Once = Once::new();
 
 /// What the meshes need, looked for once (after engine init).
 fn kit() -> Option<&'static Kit> {
@@ -93,20 +94,29 @@ fn kit() -> Option<&'static Kit> {
     .as_ref()
 }
 
-/// One of our meshes: its component and whether it shows.
+/// One of our meshes: its component, whether it shows, and its material with the color it has.
 #[derive(Default)]
 struct Shown {
     component: Option<WeakObject>,
     visible: bool,
+    material: Option<(WeakObject, [f32; 3])>,
 }
 
-/// The fill's and the arrow's meshes, and their materials, kept from one frame to the next.
+impl Shown {
+    const fn new() -> Self {
+        Self {
+            component: None,
+            visible: false,
+            material: None,
+        }
+    }
+}
+
+/// The fill's and the arrow's meshes, kept from one frame to the next.
 pub struct FaceMeshes {
     fill: Shown,
     arrow: Shown,
-    /// The fill's material, the arrow's (if it could be made), and the color they have.
-    materials: Option<(WeakObject, Option<WeakObject>, [f32; 3])>,
-    /// Making something failed (logged): no more tries.
+    /// Making the meshes or the fill's material failed (logged): no more tries.
     failed: bool,
 }
 
@@ -125,15 +135,8 @@ struct Triangles {
 impl FaceMeshes {
     pub const fn new() -> Self {
         Self {
-            fill: Shown {
-                component: None,
-                visible: false,
-            },
-            arrow: Shown {
-                component: None,
-                visible: false,
-            },
-            materials: None,
+            fill: Shown::new(),
+            arrow: Shown::new(),
             failed: false,
         }
     }
@@ -166,16 +169,11 @@ impl FaceMeshes {
                 LOG_NO_ROOT
                     .call_once(|| log!("faces show without a fill or an arrow: no editor root"));
             }
-            let materials = if parent.is_null() || self.failed {
-                None
-            } else {
-                self.materials(kit, editor, marker, accent)
-            };
-            let Some((fill_material, arrow_material)) = materials else {
+            if parent.is_null() || self.failed {
                 hide(kit, &mut self.fill);
                 hide(kit, &mut self.arrow);
                 return;
-            };
+            }
             let to_local = local_space(kit, parent);
             let fill = to_local
                 .as_ref()
@@ -184,13 +182,18 @@ impl FaceMeshes {
                 .as_ref()
                 .map(|to_local| arrow_triangles(arrows, to_local));
             let wanted = [
-                (fill.unwrap_or_default(), Some(fill_material)),
-                (arrow.unwrap_or_default(), arrow_material),
+                (Look::Fill, &mut self.fill, fill.unwrap_or_default()),
+                (Look::Arrow, &mut self.arrow, arrow.unwrap_or_default()),
             ];
-            for (shown, (triangles, material)) in
-                [&mut self.fill, &mut self.arrow].into_iter().zip(wanted)
-            {
-                let Some(material) = material.filter(|_| !triangles.corners.is_empty()) else {
+            for (look, shown, triangles) in wanted {
+                if triangles.corners.is_empty() {
+                    hide(kit, shown);
+                    continue;
+                }
+                let Some(material) = look.material(kit, editor, marker, accent, shown) else {
+                    if matches!(look, Look::Fill) {
+                        self.failed = true;
+                    }
                     hide(kit, shown);
                     continue;
                 };
@@ -225,85 +228,135 @@ impl FaceMeshes {
             }
         }
     }
+}
 
-    /// The fill's and the arrow's materials in `accent`: made the first time (the arrow's an
-    /// instance of the marker's, `None` if it can't be found), recolored when it changes; `None`
-    /// if the fill's can't be made.
+/// Which of the two meshes: they differ in material.
+#[derive(Clone, Copy)]
+enum Look {
+    Fill,
+    Arrow,
+}
+
+impl Look {
+    /// `shown`'s material in `accent`: recolored when that changes. Made when it's about to show,
+    /// again if it's gone: the engine deletes a material no mesh uses, so one made ahead (as the
+    /// arrow's was, with the fill's) is gone by the time it's wanted. `None` if it can't be made
+    /// (logged).
     ///
     /// # Safety
     /// `editor` must be the live editor, `marker` null or its live marker. Game thread only.
-    unsafe fn materials(
-        &mut self,
+    unsafe fn material(
+        self,
         kit: &Kit,
         editor: *mut UObjectBase,
         marker: *mut UObjectBase,
         accent: [f32; 3],
-    ) -> Option<(*mut UObjectBase, Option<*mut UObjectBase>)> {
-        let [r, g, b] = accent;
-        // SAFETY: per the contract; the instances are live once made.
+        shown: &mut Shown,
+    ) -> Option<*mut UObjectBase> {
+        // SAFETY: per the contract; the materials are live (just checked or made).
         unsafe {
-            if let Some((fill, arrow, color)) = &mut self.materials
-                && let Some(fill) = fill.get_live()
+            if let Some((material, color)) = &mut shown.material
+                && let Some(material) = material.get_live()
             {
-                let arrow = arrow.as_ref().and_then(WeakObject::get_live);
                 if *color != accent {
                     *color = accent;
-                    kit.textures
-                        .set_color(fill, SEE_THROUGH_TINT, [r, g, b, FILL_OPACITY]);
-                    if let Some(arrow) = arrow {
-                        for name in MARKER_COLORS {
-                            kit.textures.set_color(arrow, name, [r, g, b, 1.0]);
-                        }
-                    }
+                    self.color(kit, material, accent);
                 }
-                return Some((fill, arrow));
+                return Some(material);
             }
-            let fill = kit.textures.instance(editor, kit.see_through);
-            let marker_material = if marker.is_null() {
-                reflection::find_object(MARKER_MATERIAL, "MaterialInstanceConstant")
-                    .unwrap_or(core::ptr::null_mut())
-            } else {
-                kit.meshes.material(marker, 0)
-            };
-            let arrow = if marker_material.is_null() {
-                log!("push/pull arrows don't show: material {MARKER_MATERIAL} not loaded");
-                core::ptr::null_mut()
-            } else {
-                kit.textures.instance(editor, marker_material)
-            };
-            let white = model_io::image::Image {
-                width: 4,
-                height: 4,
-                rgba: vec![255; 64],
-            }
-            .to_png()
-            .ok()
-            .map(|png| kit.textures.import_buffer(editor, &png))
-            .unwrap_or(core::ptr::null_mut());
-            if fill.is_null() || white.is_null() {
-                log!("faces show without a fill or an arrow: their materials couldn't be made");
-                self.failed = true;
-                return None;
-            }
-            kit.textures.set_texture(fill, SEE_THROUGH_TEXTURE, white);
-            kit.textures
-                .set_scalar(fill, SEE_THROUGH_ALPHA_FROM_TEXTURE, 0.0);
-            kit.textures
-                .set_color(fill, SEE_THROUGH_TINT, [r, g, b, FILL_OPACITY]);
-            let arrow = (!arrow.is_null()).then_some(arrow);
-            if let Some(arrow) = arrow {
-                for name in MARKER_COLORS {
-                    kit.textures.set_color(arrow, name, [r, g, b, 1.0]);
-                }
-            }
-            self.materials = Some((
-                WeakObject::new(fill),
-                arrow.map(|arrow| WeakObject::new(arrow)),
-                accent,
-            ));
-            Some((fill, arrow))
+            let material = match self {
+                Look::Fill => fill_material(kit, editor),
+                Look::Arrow => arrow_material(kit, editor, marker),
+            }?;
+            self.color(kit, material, accent);
+            shown.material = Some((WeakObject::new(material), accent));
+            Some(material)
         }
     }
+
+    /// # Safety
+    /// `material` must be a live material of this look. Game thread only.
+    unsafe fn color(self, kit: &Kit, material: *mut UObjectBase, [r, g, b]: [f32; 3]) {
+        // SAFETY: per the contract.
+        unsafe {
+            match self {
+                Look::Fill => {
+                    let tint = [r, g, b, FILL_OPACITY];
+                    kit.textures.set_color(material, SEE_THROUGH_TINT, tint);
+                }
+                Look::Arrow => {
+                    for name in MARKER_COLORS {
+                        kit.textures.set_color(material, name, [r, g, b, 1.0]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A see-through material for the fill, without its color; `None` if it can't be made (logged).
+///
+/// # Safety
+/// `editor` must be the live editor. Game thread only.
+unsafe fn fill_material(kit: &Kit, editor: *mut UObjectBase) -> Option<*mut UObjectBase> {
+    let white = model_io::image::Image {
+        width: 4,
+        height: 4,
+        rgba: vec![255; 64],
+    }
+    .to_png()
+    .ok();
+    // SAFETY: per the contract; the instance and the texture are live, just made.
+    unsafe {
+        let fill = kit.textures.instance(editor, kit.see_through);
+        let white = white.map_or(core::ptr::null_mut(), |png| {
+            kit.textures.import_buffer(editor, &png)
+        });
+        if fill.is_null() || white.is_null() {
+            log!("faces show without a fill or an arrow: the fill's material couldn't be made");
+            return None;
+        }
+        kit.textures.set_texture(fill, SEE_THROUGH_TEXTURE, white);
+        kit.textures
+            .set_scalar(fill, SEE_THROUGH_ALPHA_FROM_TEXTURE, 0.0);
+        Some(fill)
+    }
+}
+
+/// An instance of the center of mass marker's material for the arrow, without its color; `None` if
+/// that material isn't there (logged once).
+///
+/// # Safety
+/// `editor` must be the live editor, `marker` null or its live marker. Game thread only.
+unsafe fn arrow_material(
+    kit: &Kit,
+    editor: *mut UObjectBase,
+    marker: *mut UObjectBase,
+) -> Option<*mut UObjectBase> {
+    // Looking by name goes through all the game's objects: not again each frame.
+    if marker.is_null() && LOG_NO_ARROW.is_completed() {
+        return None;
+    }
+    // SAFETY: per the contract; the material found is loaded.
+    let arrow = unsafe {
+        let base = if marker.is_null() {
+            reflection::find_object(MARKER_MATERIAL, "MaterialInstanceConstant")
+                .unwrap_or(core::ptr::null_mut())
+        } else {
+            kit.meshes.material(marker, 0)
+        };
+        if base.is_null() {
+            base
+        } else {
+            kit.textures.instance(editor, base)
+        }
+    };
+    if arrow.is_null() {
+        LOG_NO_ARROW
+            .call_once(|| log!("push/pull arrows don't show: no material {MARKER_MATERIAL}"));
+        return None;
+    }
+    Some(arrow)
 }
 
 /// Hides `shown`'s mesh.

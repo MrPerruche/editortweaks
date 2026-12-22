@@ -15,9 +15,9 @@
 //! - the ways' keys (Ctrl + the mouse wheel) over a piece switch how that kind of piece drags (see
 //!   [`ways`]): an edge resizes, or swings about the opposite edge, the brick stretching to reach
 //!   the mouse (see [`resize::Resize::swing_target`]; the edge it turns about shows meanwhile);
-//! - entering the mode gives the keyboard back to the 3D view (`game::game_focus`): a game button
-//!   hovered on the way keeps it otherwise, and Enter would press that button instead of typing a
-//!   length;
+//! - the keyboard goes back to the 3D view on entering the mode, and whenever the mouse comes back
+//!   over the view (`game::game_focus`): the button clicked last keeps it otherwise, and Enter and
+//!   Space would press that button instead of typing a length or snapping;
 //! - while snapping is on ([`keybinds::SNAP`], Space: tapped it toggles, held it flips, see
 //!   [`key_mode`]), a drag snaps the part to the point of another brick nearest the mouse among
 //!   its corners, the middles of its edges and faces, where bricks' edges cross each other or
@@ -1281,9 +1281,12 @@ impl State {
             self.line_shows = show_line;
             let controller = game.editor.player_controller(editor);
             if started {
-                // A game button hovered or clicked before (the mode's, say) keeps the keyboard:
+                // A game button clicked before (the mode's, say) keeps the keyboard:
                 // Enter would press it.
                 self.line_labels.give_keyboard_to_view(controller);
+            } else if held {
+                // As one clicked since, once the mouse is back over the view.
+                self.line_labels.keep_keyboard_in_view(controller);
             }
             // Where the vehicle is: from its bricks, else from when the line was placed.
             let vehicle = match &self.scene {
