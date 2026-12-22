@@ -7,6 +7,8 @@
 //! - **Ways**: how each kind of piece drags in the tool chosen (as Ctrl + the wheel over it);
 //! - **Copies** (Copy/Array): the gap between copies (as the wheel during a drag), and how copies
 //!   change step by step: rising, twisting, growing;
+//! - **Constraints** (in that tool, or while there are some): whether they count, how many, taking
+//!   the last one or all away;
 //! - **Fast editing settings**: what snapping snaps to and the rest of the mode's settings (also in
 //!   the game's options).
 //!
@@ -22,6 +24,7 @@ use brickrust::ue::coreuobject::UObjectBase;
 use fast_geometry::array::Steps;
 
 use super::array_tool::{self, EdgeArray, FaceArray};
+use super::constraints::{self, CornerShape, EdgeShape, FaceShape};
 use super::ways::{self, EdgeWay, Ways};
 use super::{SETTINGS, is_fast_editing, key_mode};
 use crate::features::editor_modes::{self, Submode};
@@ -37,11 +40,12 @@ use crate::prelude::*;
 const EDITOR_SETTINGS: &str = "Properties.Editor";
 
 /// The tools of the panel's list, in the bar's order.
-const TOOLS: [(Submode, &str); 4] = [
+const TOOLS: [(Submode, &str); 5] = [
     (Submode::Resize, "Resize"),
     (Submode::Move, "Move"),
     (Submode::Bridge, "Bridge"),
     (Submode::Array, "Copy/Array"),
+    (Submode::Constraints, "Constraints"),
 ];
 
 struct Kit {
@@ -114,6 +118,44 @@ pub fn install() -> Result<(), String> {
             Value::List(&EDGE_ARRAY),
         )?
         .when(|| editor_modes::submode() == Submode::Array),
+        row(
+            "FaceShape",
+            "Faces",
+            "What clicking a face makes (Ctrl + wheel over one): its plane, or the brick's box (its surface).",
+            Value::List(&FACE_SHAPE),
+        )?
+        .when(in_constraints),
+        row(
+            "EdgeShape",
+            "Edges",
+            "What clicking an edge makes (Ctrl + wheel over one): its line, or the cylinder about the brick's middle along it.",
+            Value::List(&EDGE_SHAPE),
+        )?
+        .when(in_constraints),
+        row(
+            "CornerShape",
+            "Corners",
+            "What clicking a corner makes (Ctrl + wheel over one): the point, or the ball in the brick's box.",
+            Value::List(&CORNER_SHAPE),
+        )?
+        .when(in_constraints),
+    ];
+    let shows_constraints = || in_constraints() || !constraints::made().is_empty();
+    let constraint_rows = vec![
+        row(
+            "UseConstraints",
+            "Use constraints",
+            "Keep what moving, resizing and copying drag on the constraints made (off: they're kept, drawn faint).",
+            Value::Check(&USE_CONSTRAINTS),
+        )?
+        .when(shows_constraints),
+        row(
+            "Constraints",
+            "Constraints",
+            "Take the last constraint made away, or all of them.",
+            Value::List(&CONSTRAINT_BUTTONS),
+        )?
+        .when(shows_constraints),
     ];
     let in_array = || editor_modes::submode() == Submode::Array;
     let copies = vec![
@@ -157,6 +199,7 @@ pub fn install() -> Result<(), String> {
             ("Fast Edit", fast_edit),
             ("Ways", ways),
             ("Copies", copies),
+            ("Constraints", constraint_rows),
             ("Fast editing settings", settings),
         ],
         is_fast_editing,
@@ -174,10 +217,17 @@ struct Look {
     edge_array: EdgeArray,
     gap: f64,
     steps: Steps,
+    shapes: constraints::ShapeWays,
+    constraints: usize,
+    constraints_used: bool,
 }
 
 fn look() -> Look {
-    let Ways { edge, array } = ways::current();
+    let Ways {
+        edge,
+        array,
+        shapes,
+    } = ways::current();
     let options = array_tool::options();
     Look {
         submode: editor_modes::submode(),
@@ -188,7 +238,14 @@ fn look() -> Look {
         edge_array: array.edge,
         gap: options.gap,
         steps: options.steps,
+        shapes,
+        constraints: constraints::made().len(),
+        constraints_used: constraints::is_used(),
     }
+}
+
+fn in_constraints() -> bool {
+    editor_modes::submode() == Submode::Constraints
 }
 
 /// The panel's state: what its rows showed last, and the panel found (by editor).
@@ -241,7 +298,9 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     if before == now {
         return;
     }
-    if before.submode != now.submode {
+    // Rows that show or not: listed again.
+    let constraints_shown = |look: &Look| look.constraints > 0;
+    if before.submode != now.submode || constraints_shown(&before) != constraints_shown(&now) {
         editor_modes::refresh_panel();
         return;
     }
@@ -376,6 +435,62 @@ static EDGE_ARRAY: WayList<EdgeArray> = WayList {
     get: |ways| ways.array.edge,
     set: |ways, way| ways.array.edge = way,
 };
+
+static FACE_SHAPE: WayList<FaceShape> = WayList {
+    all: &FaceShape::ALL,
+    name: FaceShape::name,
+    get: |ways| ways.shapes.face,
+    set: |ways, way| ways.shapes.face = way,
+};
+
+static EDGE_SHAPE: WayList<EdgeShape> = WayList {
+    all: &EdgeShape::ALL,
+    name: EdgeShape::name,
+    get: |ways| ways.shapes.edge,
+    set: |ways, way| ways.shapes.edge = way,
+};
+
+static CORNER_SHAPE: WayList<CornerShape> = WayList {
+    all: &CornerShape::ALL,
+    name: CornerShape::name,
+    get: |ways| ways.shapes.corner,
+    set: |ways, way| ways.shapes.corner = way,
+};
+
+static USE_CONSTRAINTS: Switch = Switch {
+    get: constraints::is_used,
+    set: constraints::set_used,
+};
+
+/// Buttons taking constraints away: none stays chosen (the chosen index is past them).
+struct ConstraintButtons;
+
+static CONSTRAINT_BUTTONS: ConstraintButtons = ConstraintButtons;
+
+impl List for ConstraintButtons {
+    fn items(&self) -> Vec<String> {
+        let made = constraints::made();
+        let last = made.last().map_or_else(
+            || "Remove last".to_owned(),
+            |shape| format!("Remove {}", shape.name().to_lowercase()),
+        );
+        vec![last, format!("Clear all ({})", made.len())]
+    }
+
+    fn chosen(&self) -> usize {
+        2
+    }
+
+    fn choose(&self, index: usize) -> bool {
+        match index {
+            0 => constraints::remove_last(),
+            1 => constraints::clear(),
+            _ => return false,
+        }
+        // The count changed: the next tick updates the rows.
+        true
+    }
+}
 
 impl<T: Copy + PartialEq + Sync> List for WayList<T> {
     fn items(&self) -> Vec<String> {

@@ -144,6 +144,7 @@
 mod array_tool;
 mod bridge_tool;
 mod chip_image;
+mod constraints;
 mod copies;
 mod draw;
 mod face_mesh;
@@ -1051,10 +1052,10 @@ struct State {
     commit_after_drag: bool,
     /// The notice telling the way just chosen (see [`ways`]).
     notice: Option<Notice>,
-    /// The Bridge submode (see [`bridge_tool`]), and whether its press was taken (then so is its
-    /// release).
+    /// The Bridge submode (see [`bridge_tool`]), and whether a click of it or of Constraints was
+    /// taken (then so is its release).
     bridge: BridgeTool,
-    bridge_pressed: bool,
+    tool_pressed: bool,
     /// The Copy/Array submode (see [`array_tool`]).
     array: ArrayTool,
     /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
@@ -1178,7 +1179,7 @@ impl State {
             commit_after_drag: false,
             notice: None,
             bridge: BridgeTool::new(),
-            bridge_pressed: false,
+            tool_pressed: false,
             array: ArrayTool::new(),
             select_held: false,
             seen_changes: 0,
@@ -1209,6 +1210,10 @@ impl State {
             return;
         }
         self.on_models = key_mode::models();
+        if held {
+            // SAFETY: the live editor ticking, per the contract.
+            constraints::belong_to(unsafe { WeakObject::new(editor) });
+        }
         if let Some(drag) = &self.drag
             && !drag.editor.is(editor)
         {
@@ -1933,8 +1938,11 @@ impl State {
         // SAFETY: per the contract.
         let selected = |placed: &Placed| unsafe { is_selected(game, placed) };
         // Bridging, the brick in front: a bridge just made is selected, and would hide others.
-        let bridging =
-            !moving && matches!(editor_modes::submode(), Submode::Bridge | Submode::Array);
+        let bridging = !moving
+            && matches!(
+                editor_modes::submode(),
+                Submode::Bridge | Submode::Array | Submode::Constraints
+            );
         let pointed = if bridging {
             pick(&|_| false)
         } else {
@@ -2099,12 +2107,15 @@ impl State {
         let Some(hover) = self.hover else {
             return;
         };
-        if editor_modes::submode() == Submode::Array
+        let submode = editor_modes::submode();
+        if matches!(submode, Submode::Array | Submode::Constraints)
             && let Some(scene) = &self.scene
         {
             let part = box_part(scene.get(hover.index), hover.piece, hover.point);
-            let text = ways::change(|ways| {
-                ways::step_array(&mut ways.array, part.dimensions_fixed(), steps)
+            let fixed = part.dimensions_fixed();
+            let text = ways::change(|ways| match submode {
+                Submode::Constraints => ways::step_shapes(&mut ways.shapes, fixed, steps),
+                _ => ways::step_array(&mut ways.array, fixed, steps),
             });
             log!("way: {text}");
             self.notice = Some(Notice {
@@ -2189,6 +2200,29 @@ impl State {
             self.face = None;
         }
         started
+    }
+
+    /// In the Constraints submode, a click on the hovered brick's piece makes its shape, or takes it
+    /// away if it's made already (see [`constraints`]). Whether there was a brick.
+    fn press_constraint(&mut self) -> bool {
+        let (Some(scene), Some(hover)) = (&self.scene, self.hover) else {
+            return false;
+        };
+        let placed = scene.get(hover.index);
+        let part = box_part(placed, hover.piece, hover.point);
+        let shape = constraints::shape_for(placed, part, ways::current().shapes);
+        let text = match shape {
+            Some(shape) => constraints::toggle(shape).1,
+            None => "No shape there".into(),
+        };
+        log!("constraints: {text}");
+        self.notice = Some(Notice {
+            since: Instant::now(),
+            at: hover.point,
+            text,
+        });
+        self.tool_pressed = true;
+        true
     }
 
     /// In the Move submode, a press on the hovered brick (`add`: with Shift): a click or a move's drag,
@@ -2315,8 +2349,9 @@ impl State {
             Submode::Move if editing => return self.press_to_move(add),
             // SAFETY: per the contract.
             Submode::Array if editing => return unsafe { self.press_array(game) },
+            Submode::Constraints if editing => return self.press_constraint(),
             Submode::Bridge if editing => {
-                self.bridge_pressed = true;
+                self.tool_pressed = true;
                 match self.bridge.click() {
                     Clicked::Nothing => {}
                     Clicked::Told(text) => {
@@ -2330,7 +2365,7 @@ impl State {
                     }
                     // The game selects what's under the mouse, as in Select.
                     Clicked::Select => {
-                        self.bridge_pressed = false;
+                        self.tool_pressed = false;
                         return false;
                     }
                 }
@@ -2691,7 +2726,7 @@ impl State {
             self.array.release();
             return true;
         }
-        if core::mem::take(&mut self.bridge_pressed) {
+        if core::mem::take(&mut self.tool_pressed) {
             return true;
         }
         if core::mem::take(&mut self.idle_pressed) {
@@ -3207,6 +3242,19 @@ impl State {
                 let depth = geometry::length(geometry::sub(grab, view.ray.origin));
                 drawing.pointer(geometry::along(&view.ray, depth), draw::POINTER);
             }
+        } else if editor_modes::submode() == Submode::Constraints
+            && matches!(self.gathered, Some(Gathered::Editing))
+        {
+            // The piece a click would make a shape of, and the shape.
+            if let Some(hover) = &self.hover {
+                let placed = scene.get(hover.index);
+                let part = box_part(placed, hover.piece, hover.point);
+                drawing.outline(&placed.frame, &placed.bounds, box_pen);
+                drawing.part(&placed.frame, &placed.bounds, part, draw::PART);
+                if let Some(shape) = constraints::shape_for(placed, part, ways::current().shapes) {
+                    constraints::draw(&mut drawing, &shape, constraints::PREVIEW);
+                }
+            }
         } else if let (Some((control, _)), Some(chain)) = (self.curve_hover, &self.chain) {
             chain.draw(&mut drawing, Some(control));
         } else if let Some(hover) = &self.hover
@@ -3284,6 +3332,17 @@ impl State {
             drawing.see_through_box(&frame, &bounds, draw::BRIDGE);
         }
         self.array.draw(&mut drawing);
+        // The constraints made, faint while they're turned off.
+        if is_fast_editing() {
+            let pen = if constraints::is_used() {
+                constraints::SHAPE
+            } else {
+                constraints::PREVIEW
+            };
+            for shape in constraints::made() {
+                constraints::draw(&mut drawing, &shape, pen);
+            }
+        }
         // The selected spinners' curve shows while nothing else is dragged.
         if self.drag.is_none()
             && self.curve_hover.is_none()
@@ -3541,12 +3600,26 @@ unsafe fn follow_resize(
         let started = Instant::now();
         let snapped = snapper.snap(&snap::snapping(), scene, view, models, is_resized);
         log_snap(snapped.map(|snapped| snapped.kind), started);
-        match snapped {
-            Some(snapped) => Some(resizing.resize.snap(&snapped.target)),
-            None => resizing.resize.follow(&view.ray),
+        let snapped_point = snapped.map(|snapped| snapped.target.point);
+        match (
+            constrained_target(&resizing.resize, snapped_point, &view.ray),
+            snapped,
+        ) {
+            (Some(point), _) => Some(resizing.resize.snap(&resize::Target {
+                point,
+                normal: None,
+            })),
+            (None, Some(snapped)) => Some(resizing.resize.snap(&snapped.target)),
+            (None, None) => resizing.resize.follow(&view.ray),
         }
     } else {
-        resizing.resize.follow(&view.ray)
+        match constrained_target(&resizing.resize, None, &view.ray) {
+            Some(point) => Some(resizing.resize.snap(&resize::Target {
+                point,
+                normal: None,
+            })),
+            None => resizing.resize.follow(&view.ray),
+        }
     };
     let Some(sides) = sides else {
         return true;
@@ -3580,9 +3653,14 @@ unsafe fn follow_swing(
         let started = Instant::now();
         let snapped = snapper.snap(&snap::snapping(), scene, view, models, is_resized);
         log_snap(snapped.map(|snapped| snapped.kind), started);
-        snapped.map(|snapped| resizing.resize.frame.local(snapped.target.point))
+        snapped.map(|snapped| snapped.target.point)
     });
-    let Some(target) = snapped.or_else(|| resizing.resize.swing_target(&view.ray)) else {
+    let constrained = constrained_target(&resizing.resize, snapped, &view.ray);
+    let target = constrained
+        .or(snapped)
+        .map(|point| resizing.resize.frame.local(point))
+        .or_else(|| resizing.resize.swing_target(&view.ray));
+    let Some(target) = target else {
         return true;
     };
     let Some(size) = resizing.resize.swing_size(target) else {
@@ -3747,6 +3825,9 @@ unsafe fn follow_move(
         moving.pressed_at = None;
     }
     let pressed = moving.turn.pressed(keybinds::NEXT_ORIENTATION.is_held());
+    // How the grabbed point is kept on the constraints: where the mouse ray meets them, or for a
+    // snapped move the point of them nearest the snap point; not about a line.
+    let mut kept_by_ray = moving.hinge.is_none();
     let motion = if moving.hinge.is_some() {
         follow_hinge(scene, moving, snapper, view, models, pressed)
     } else if let Some(snapper) = snapper {
@@ -3759,6 +3840,7 @@ unsafe fn follow_move(
         log_snap(snapped.map(|snapped| snapped.kind), started);
         match snapped {
             Some(snapped) => {
+                kept_by_ray = false;
                 let choice = moving.turn.choose(&snapped.on, pressed);
                 if pressed {
                     LOG_TURNED.call_once(|| log!("snapping turns the next way that matches"));
@@ -3774,6 +3856,14 @@ unsafe fn follow_move(
     } else {
         moving.grab.follow(&view.ray, moving.grid, &moving.kept)
     };
+    let motion = match motion {
+        Some(motion) if moving.hinge.is_none() => Some(kept_on_constraints(
+            motion,
+            moving.grab.point,
+            kept_by_ray.then_some(&view.ray),
+        )),
+        motion => motion,
+    };
     if let Some(motion) = motion
         && motion != moving.motion
     {
@@ -3786,6 +3876,39 @@ unsafe fn follow_move(
         unsafe { precise_moves::place_move(moves, mode, place) };
     }
     true
+}
+
+/// `motion` shifted so that the grabbed point (`grab`, where it was grabbed) stays on the
+/// constraints (see [`constraints`]): where the mouse `ray` meets them, or without one (a snapped
+/// move) their point nearest where it would go.
+fn kept_on_constraints(motion: Motion, grab: Vec3, ray: Option<&Ray>) -> Motion {
+    let shapes = constraints::active();
+    if shapes.is_empty() {
+        return motion;
+    }
+    let moved = motion.point(grab);
+    let target = match ray {
+        Some(ray) => constraints::under_ray(&shapes, ray, moved),
+        None => fast_geometry::shape::hold(&shapes, moved),
+    };
+    Motion {
+        to: geometry::add(motion.to, geometry::sub(target, moved)),
+        ..motion
+    }
+}
+
+/// The point the dragged piece of a resize goes to on the constraints (see [`constraints`]): the
+/// constraints' point nearest the snap point (`snapped`), else where the mouse `ray` meets them.
+/// `None` without constraints.
+fn constrained_target(resize: &resize::Resize, snapped: Option<Vec3>, ray: &Ray) -> Option<Vec3> {
+    let shapes = constraints::active();
+    if shapes.is_empty() {
+        return None;
+    }
+    Some(match snapped {
+        Some(point) => fast_geometry::shape::hold(&shapes, point),
+        None => constraints::under_ray(&shapes, ray, resize.frame.point(resize.grab)),
+    })
 }
 
 /// The motion of a move about the line (see [`hinge`]): turned, the grabbed point going round the

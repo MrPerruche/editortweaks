@@ -447,6 +447,15 @@ pub static SUBMODE_ARRAY: Keybind = Keybind::bar(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Copy.T_Copy"),
 );
 
+/// In Fast Edit: clicking a piece of a brick makes a shape (plane, line, point, box, cylinder,
+/// sphere) the other tools keep what they drag on (`brick_resize::constraints`).
+pub static SUBMODE_CONSTRAINTS: Keybind = Keybind::bar(
+    "EditorTweaks_SubmodeConstraints",
+    "Constraints",
+    "Click a face of a brick for its plane, an edge for its line, a corner for the point (Ctrl + wheel over a piece: the brick's box, cylinder, sphere); again to take it away. Moving, resizing and copies then stay on them. The side panel lists them.",
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Lock.T_Lock"),
+);
+
 /// Goes to the editor mode for how the vehicle works, which has nothing of its own yet
 /// (`editor_modes`). No key by default.
 pub static MODE_ENGINEERING: Keybind = Keybind::bar(
@@ -482,6 +491,7 @@ static SECTIONS: [Section; 7] = [
             &SUBMODE_MOVE,
             &SUBMODE_BRIDGE,
             &SUBMODE_ARRAY,
+            &SUBMODE_CONSTRAINTS,
         ],
     },
     Section {

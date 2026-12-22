@@ -63,6 +63,62 @@ impl Placement {
     pub fn direction(&self, direction: Vec3) -> Vec3 {
         rotate(self.rotation, direction)
     }
+
+    /// The copy, then turned by `turn` about `point` (where it is).
+    pub fn turned_about(&self, turn: [f64; 4], point: Vec3) -> Self {
+        // p -> turn(R(p - pivot) + pivot + offset - point) + point: same pivot, the rest in the
+        // offset.
+        let moved = sub(add(self.pivot, self.offset), point);
+        Self {
+            rotation: then(self.rotation, turn),
+            offset: sub(add(rotate(turn, moved), point), self.pivot),
+            ..*self
+        }
+    }
+}
+
+/// The rotation that turns the unit `from` onto the unit `to` the shortest way (about an axis
+/// square to both; half a turn about any such axis if they're opposite).
+pub fn turn_between(from: Vec3, to: Vec3) -> [f64; 4] {
+    let cosine = dot(from, to).clamp(-1.0, 1.0);
+    match normalized(cross(from, to)) {
+        Some(axis) => about(axis, cosine.acos().to_degrees()),
+        None if cosine > 0.0 => IDENTITY,
+        None => {
+            let other = if from[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            about(
+                normalized(cross(from, other)).unwrap_or([0.0, 0.0, 1.0]),
+                180.0,
+            )
+        }
+    }
+}
+
+/// `copies` of a group whose middle is `center` kept on the `surfaces` (`docs/fast-edit-mode.md`,
+/// "Round 4: Constraints"): each copy's middle moves to the surfaces' point nearest it, and turns as
+/// the surface turns from where the original's middle meets it (a row over a sphere stands on it).
+pub fn onto(copies: &mut [Placement], surfaces: &[crate::shape::Shape], center: Vec3) {
+    if surfaces.is_empty() {
+        return;
+    }
+    let normal_at = |point: Vec3| surfaces.last().and_then(|shape| shape.normal_at(point));
+    let start = normal_at(crate::shape::hold(surfaces, center));
+    for copy in copies {
+        let middle = copy.point(center, center);
+        let held = crate::shape::hold(surfaces, middle);
+        let mut placed = *copy;
+        placed.offset = add(placed.offset, sub(held, middle));
+        if let (Some(from), Some(to)) = (start, normal_at(held)) {
+            // The surface's turn, applied on top of the copy's own.
+            let from = copy.direction(from);
+            placed = placed.turned_about(turn_between(from, to), held);
+        }
+        *copy = placed;
+    }
 }
 
 /// The rotation that turns nothing.
@@ -171,7 +227,11 @@ pub fn ring(pivot: Vec3, axis: Vec3, step: f64, count: usize, both_ways: bool) -
     let count = count.min(MOST_COPIES);
     let mut copies = Vec::new();
     for index in 1..=count as i32 {
-        for sign in if both_ways { [1, -1].as_slice() } else { [1].as_slice() } {
+        for sign in if both_ways {
+            [1, -1].as_slice()
+        } else {
+            [1].as_slice()
+        } {
             copies.push(Placement {
                 rotation: about(axis, step * f64::from(index * sign)),
                 pivot,
@@ -365,11 +425,17 @@ mod tests {
     fn a_row_steps_by_its_pitch_on_one_or_both_sides() {
         let copies = row(X, 25.0, 3, false);
         let offsets: Vec<Vec3> = copies.iter().map(|copy| copy.offset).collect();
-        assert_eq!(offsets, [[25.0, 0.0, 0.0], [50.0, 0.0, 0.0], [75.0, 0.0, 0.0]]);
+        assert_eq!(
+            offsets,
+            [[25.0, 0.0, 0.0], [50.0, 0.0, 0.0], [75.0, 0.0, 0.0]]
+        );
         assert_eq!(copies[2].step, 3);
         let both = row(Y, 10.0, 2, true);
         assert_eq!(both.len(), 4);
-        assert!(both.iter().any(|copy| close(copy.offset, [0.0, -20.0, 0.0])));
+        assert!(
+            both.iter()
+                .any(|copy| close(copy.offset, [0.0, -20.0, 0.0]))
+        );
         assert!(both.iter().any(|copy| copy.step == -2));
     }
 
@@ -379,7 +445,11 @@ mod tests {
         // 3 x 2 places, less the original.
         assert_eq!(copies.len(), 5);
         assert!(copies.iter().all(|copy| copy.offset != [0.0; 3]));
-        assert!(copies.iter().any(|copy| close(copy.offset, [20.0, 20.0, 0.0])));
+        assert!(
+            copies
+                .iter()
+                .any(|copy| close(copy.offset, [20.0, 20.0, 0.0]))
+        );
         let both = grid([X, Y], [1.0, 1.0], [1, 1], true);
         assert_eq!(both.len(), 8);
         let huge = grid([X, Y], [1.0, 1.0], [100, 100], false);
@@ -421,7 +491,14 @@ mod tests {
         assert!((angle_about(Z, X, Y).unwrap() - 90.0).abs() < 1e-9);
         assert!((angle_about(Z, Y, X).unwrap() + 90.0).abs() < 1e-9);
         // Seen across the axis: what's along it doesn't count.
-        assert!((angle_about(Z, [1.0, 0.0, 5.0], [-1.0, 0.0, -3.0]).unwrap().abs() - 180.0).abs() < 1e-9);
+        assert!(
+            (angle_about(Z, [1.0, 0.0, 5.0], [-1.0, 0.0, -3.0])
+                .unwrap()
+                .abs()
+                - 180.0)
+                .abs()
+                < 1e-9
+        );
         assert!(angle_about(Z, Z, X).is_none());
     }
 
@@ -434,7 +511,10 @@ mod tests {
         assert_eq!(copies.len(), 4);
         assert!(close(copies[0].point([0.0; 3], [0.0; 3]), [10.0, 0.0, 0.0]));
         assert!(close(copies[0].direction(X), X));
-        assert!(close(copies[2].point([0.0; 3], [0.0; 3]), [20.0, 10.0, 0.0]));
+        assert!(close(
+            copies[2].point([0.0; 3], [0.0; 3]),
+            [20.0, 10.0, 0.0]
+        ));
         assert!(close(copies[2].direction(X), Y));
         assert!(along(&path[..1], 10.0, 3).is_empty());
     }
@@ -443,7 +523,10 @@ mod tests {
     fn the_smallest_rotation_between_directions_even_opposite() {
         assert!(close(rotate(between(X, Y), X), Y));
         assert!(close(rotate(between(X, X), X), X));
-        assert!(close(rotate(between(X, [-1.0, 0.0, 0.0]), X), [-1.0, 0.0, 0.0]));
+        assert!(close(
+            rotate(between(X, [-1.0, 0.0, 0.0]), X),
+            [-1.0, 0.0, 0.0]
+        ));
     }
 
     #[test]
@@ -495,7 +578,10 @@ mod tests {
         steps.apply(&mut copies, X, center);
         assert_eq!(copies[1].scale, 2.0);
         // A point 1 above the middle is 2 above the second copy's.
-        assert!(close(copies[1].point([0.0, 0.0, 1.0], center), [20.0, 0.0, 2.0]));
+        assert!(close(
+            copies[1].point([0.0, 0.0, 1.0], center),
+            [20.0, 0.0, 2.0]
+        ));
         let mut shrinking = row(X, 10.0, 30, false);
         Steps {
             grow: -0.5,
@@ -503,5 +589,43 @@ mod tests {
         }
         .apply(&mut shrinking, X, center);
         assert!(shrinking.iter().all(|copy| copy.scale >= 0.1));
+    }
+
+    #[test]
+    fn turning_a_copy_about_a_point_keeps_that_point() {
+        let copy = Placement::shifted([10.0, 0.0, 0.0], 1);
+        let turned = copy.turned_about(about(Z, 90.0), [10.0, 0.0, 0.0]);
+        // The original's origin went to (10, 0, 0), which stays; (1, 0, 0) turns to (10, 1, 0).
+        assert!(close(turned.point([0.0; 3], [0.0; 3]), [10.0, 0.0, 0.0]));
+        assert!(close(turned.point(X, [0.0; 3]), [10.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn the_rotation_between_two_directions_turns_one_onto_the_other() {
+        let turn = turn_between(X, Y);
+        assert!(close(rotate(turn, X), Y));
+        assert!(close(rotate(turn_between(Z, Z), X), X));
+        let back = turn_between(X, [-1.0, 0.0, 0.0]);
+        assert!(close(rotate(back, X), [-1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn copies_over_a_sphere_stand_on_it() {
+        use crate::shape::Shape;
+        let sphere = Shape::Sphere {
+            center: [0.0; 3],
+            radius: 100.0,
+        };
+        // The original on top of the sphere, a copy shifted far along X.
+        let mut copies = row(X, 100.0, 1, false);
+        onto(&mut copies, &[sphere], [0.0, 0.0, 100.0]);
+        let middle = copies[0].point([0.0, 0.0, 100.0], [0.0, 0.0, 100.0]);
+        assert!((length(middle) - 100.0).abs() < 1e-6, "{middle:?}");
+        // Its up (Z) points out of the sphere where it is.
+        let up = copies[0].direction(Z);
+        assert!(
+            close(up, normalized(middle).unwrap()),
+            "{up:?} at {middle:?}"
+        );
     }
 }

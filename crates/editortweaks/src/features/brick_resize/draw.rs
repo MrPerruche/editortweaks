@@ -192,6 +192,10 @@ pub const HUB: Pen = Pen::new(Ink::Own([0.55, 0.85, 1.0]), 1.5).in_world();
 /// Where the mouse points while resizing, when the engine hides the cursor.
 pub const POINTER: Pen = Pen::new(Ink::Own([1.0, 1.0, 1.0]), 2.0);
 
+/// A constraint shape (`constraints`), and the one a click would make.
+pub const CONSTRAINT: Pen = Pen::new(Ink::Own([1.0, 0.55, 0.1]), 1.5).dotted_behind();
+pub const CONSTRAINT_PREVIEW: Pen = Pen::new(Ink::Own([1.0, 0.55, 0.1]), 1.0).faded(0.6);
+
 /// A line moved bricks turn about or slide along (see `hinge`), its points, and what a click would
 /// place: purple, the line tool's own.
 pub const LINE: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 2.5);

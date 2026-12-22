@@ -32,7 +32,7 @@ use super::geometry::{self, Bounds, Frame, Ray, Vec3};
 use super::parts::Part;
 use super::scene::{Placed, Scene, View};
 use super::snap::Snapper;
-use super::{key_mode, snap, ways};
+use super::{constraints, key_mode, snap, ways};
 use crate::features::keybinds;
 use crate::features::mouse_moves::Pointer;
 use crate::game::weak_object::WeakObject;
@@ -137,10 +137,12 @@ enum Pattern {
         axes: [usize; 2],
         sides: [i8; 2],
     },
-    /// About the group's edge along `axis`, at `sides` of the two others (0 along `axis`).
+    /// About the group's edge along `axis`, at `sides` of the two others (0 along `axis`); or
+    /// `about` a constraint line (a point on it, its direction), if there was one.
     Ring {
         axis: usize,
         sides: [i8; 3],
+        about: Option<(Vec3, Vec3)>,
     },
 }
 
@@ -244,6 +246,7 @@ impl ArrayTool {
                 EdgeArray::Ring => Pattern::Ring {
                     axis: 3 - first - second,
                     sides: part.sides,
+                    about: constraints::ring_line(),
                 },
             },
             _ => {
@@ -313,6 +316,8 @@ impl ArrayTool {
         let (mut copies, told) = drag.lay_out(&view.ray, target, gap);
         let axis = drag.main_axis();
         steps.apply(&mut copies, axis, drag.center());
+        // Kept on the constraints' surfaces, turned with them.
+        array::onto(&mut copies, &constraints::surfaces(), drag.center());
         drag.copies = copies;
         drag.told = told;
     }
@@ -439,7 +444,9 @@ impl ArrayDrag {
             Pattern::Grid { axes, sides } => {
                 geometry::scale(self.frame.axes[axes[0]], f64::from(sides[0]))
             }
-            Pattern::Ring { axis, .. } => self.frame.axes[axis],
+            Pattern::Ring { axis, about, .. } => {
+                about.map_or(self.frame.axes[axis], |(_, direction)| direction)
+            }
         }
     }
 
@@ -552,9 +559,10 @@ impl ArrayDrag {
                 );
                 (copies, with_gap(told, gap))
             }
-            Pattern::Ring { axis, sides } => {
-                let direction = self.frame.axes[axis];
-                let pivot = self.box_point(sides);
+            Pattern::Ring { axis, sides, about } => {
+                // About the constraint line if there's one, else the group's edge.
+                let (pivot, direction) =
+                    about.unwrap_or_else(|| (self.box_point(sides), self.frame.axes[axis]));
                 let Some(point) = self.on_plane(direction, ray, target) else {
                     return (Vec::new(), String::new());
                 };

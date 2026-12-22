@@ -10,16 +10,29 @@ use crate::vector::{Vec3, add, cross, dot, length, normalized, scale, sub};
 const NOTHING: f64 = 1e-9;
 
 /// A shape points are kept on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Point(Vec3),
     /// The line through `point` along the unit `direction`.
-    Line { point: Vec3, direction: Vec3 },
+    Line {
+        point: Vec3,
+        direction: Vec3,
+    },
     /// The plane through `point` across the unit `normal`.
-    Plane { point: Vec3, normal: Vec3 },
-    Sphere { center: Vec3, radius: f64 },
+    Plane {
+        point: Vec3,
+        normal: Vec3,
+    },
+    Sphere {
+        center: Vec3,
+        radius: f64,
+    },
     /// The (endless) cylinder about the line through `point` along the unit `axis`.
-    Cylinder { point: Vec3, axis: Vec3, radius: f64 },
+    Cylinder {
+        point: Vec3,
+        axis: Vec3,
+        radius: f64,
+    },
     /// The surface of a box: its middle, its unit axes (square to each other) and half its size
     /// along each.
     Box {
@@ -27,35 +40,8 @@ pub enum Shape {
         axes: [Vec3; 3],
         half: Vec3,
     },
-    /// A path: the polyline through `points`.
-    Path(PathPoints),
-}
-
-/// A path's points, up to [`PATH_POINTS`] of them (a shape stays `Copy`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PathPoints {
-    pub points: [Vec3; PATH_POINTS],
-    pub count: usize,
-}
-
-/// The most points a path shape keeps.
-pub const PATH_POINTS: usize = 128;
-
-impl PathPoints {
-    /// The first [`PATH_POINTS`] of `points`.
-    pub fn new(points: &[Vec3]) -> Self {
-        let mut kept = [[0.0; 3]; PATH_POINTS];
-        let count = points.len().min(PATH_POINTS);
-        kept[..count].copy_from_slice(&points[..count]);
-        Self {
-            points: kept,
-            count,
-        }
-    }
-
-    pub fn as_slice(&self) -> &[Vec3] {
-        &self.points[..self.count]
-    }
+    /// A path: the polyline through its points.
+    Path(Vec<Vec3>),
 }
 
 impl Shape {
@@ -97,7 +83,7 @@ impl Shape {
                 add(foot, scale(out, radius))
             }
             Shape::Box { center, axes, half } => box_nearest(center, axes, half, point),
-            Shape::Path(path) => path_nearest(path.as_slice(), point).0,
+            Shape::Path(ref path) => path_nearest(path, point).0,
         }
     }
 
@@ -122,9 +108,8 @@ impl Shape {
                 })?;
                 Some(scale(axes[face], local[face].signum()))
             }
-            Shape::Path(path) => {
-                let (_, stretch) = path_nearest(path.as_slice(), point);
-                let points = path.as_slice();
+            Shape::Path(ref points) => {
+                let (_, stretch) = path_nearest(points, point);
                 normalized(sub(*points.get(stretch + 1)?, points[stretch]))
             }
         }
@@ -154,8 +139,7 @@ impl Shape {
                 if denominator < 1e-9 {
                     return Some(on_line(dot(sub(near, origin), direction)));
                 }
-                let distance =
-                    (cosine * dot(other, across) - dot(direction, across)) / denominator;
+                let distance = (cosine * dot(other, across) - dot(direction, across)) / denominator;
                 Some(on_line(distance))
             }
             Shape::Plane { point, normal } => {
@@ -212,8 +196,8 @@ impl Shape {
                 }
                 nearest_of(&distances)
             }
-            Shape::Path(path) => {
-                let target = path_nearest(path.as_slice(), near).0;
+            Shape::Path(ref path) => {
+                let target = path_nearest(path, near).0;
                 Some(on_line(dot(sub(target, origin), direction)))
             }
         }
@@ -240,6 +224,31 @@ pub fn hold(shapes: &[Shape], point: Vec3) -> Vec3 {
             }
             held
         }
+    }
+}
+
+/// Where the mouse ray (from `origin` along the unit `direction`) puts a point kept on every one of
+/// `shapes`: where the ray meets the last shape (the meeting nearest `near`, the point held so far),
+/// else the ray's point nearest `near`, then held on them all (see [`hold`]).
+pub fn under_ray(shapes: &[Shape], origin: Vec3, direction: Vec3, near: Vec3) -> Vec3 {
+    let on_ray = || {
+        add(
+            origin,
+            scale(direction, dot(sub(near, origin), direction).max(0.0)),
+        )
+    };
+    let met = shapes
+        .last()
+        .and_then(|shape| shape.along_line(origin, direction, near))
+        .unwrap_or_else(on_ray);
+    hold(shapes, met)
+}
+
+/// Whether points held on it can still spread out over it: copies are kept on surfaces and paths,
+/// not on a point or a line (they'd all meet there).
+impl Shape {
+    pub fn is_surface(&self) -> bool {
+        !matches!(self, Shape::Point(_) | Shape::Line { .. })
     }
 }
 
@@ -274,9 +283,7 @@ fn box_nearest(center: Vec3, axes: [Vec3; 3], half: Vec3, point: Vec3) -> Vec3 {
     let surface = if inside {
         // Out through the nearest face.
         let face = (0..3)
-            .min_by(|&a, &b| {
-                (half[a] - local[a].abs()).total_cmp(&(half[b] - local[b].abs()))
-            })
+            .min_by(|&a, &b| (half[a] - local[a].abs()).total_cmp(&(half[b] - local[b].abs())))
             .unwrap_or(0);
         let mut on = local;
         on[face] = half[face] * if local[face] < 0.0 { -1.0 } else { 1.0 };
@@ -284,7 +291,9 @@ fn box_nearest(center: Vec3, axes: [Vec3; 3], half: Vec3, point: Vec3) -> Vec3 {
     } else {
         clamped
     };
-    (0..3).fold(center, |sum, axis| add(sum, scale(axes[axis], surface[axis])))
+    (0..3).fold(center, |sum, axis| {
+        add(sum, scale(axes[axis], surface[axis]))
+    })
 }
 
 /// The point of the polyline nearest `point`, and the stretch it's on.
@@ -363,7 +372,10 @@ mod tests {
         // Outside, past a corner.
         assert!(close(shape.nearest([50.0, 50.0, 50.0]), [10.0, 20.0, 30.0]));
         assert!(close(shape.normal_at([10.0, 1.0, 1.0]).unwrap(), X));
-        assert!(close(shape.normal_at([0.0, 0.0, -30.0]).unwrap(), [0.0, 0.0, -1.0]));
+        assert!(close(
+            shape.normal_at([0.0, 0.0, -30.0]).unwrap(),
+            [0.0, 0.0, -1.0]
+        ));
     }
 
     #[test]
@@ -372,36 +384,60 @@ mod tests {
             point: [0.0, 0.0, 5.0],
             normal: Z,
         };
-        assert!(close(plane.along_line([1.0, 1.0, 0.0], Z, [0.0; 3]).unwrap(), [1.0, 1.0, 5.0]));
+        assert!(close(
+            plane.along_line([1.0, 1.0, 0.0], Z, [0.0; 3]).unwrap(),
+            [1.0, 1.0, 5.0]
+        ));
         assert!(plane.along_line([0.0; 3], X, [0.0; 3]).is_none());
         let sphere = Shape::Sphere {
             center: [0.0; 3],
             radius: 10.0,
         };
         // Through the middle along X: at -10 and 10; nearest the mouse at 8.
-        assert!(close(sphere.along_line([-50.0, 0.0, 0.0], X, [8.0, 0.0, 0.0]).unwrap(), [10.0, 0.0, 0.0]));
+        assert!(close(
+            sphere
+                .along_line([-50.0, 0.0, 0.0], X, [8.0, 0.0, 0.0])
+                .unwrap(),
+            [10.0, 0.0, 0.0]
+        ));
         assert!(sphere.along_line([0.0, 50.0, 0.0], X, [0.0; 3]).is_none());
         let cylinder = Shape::Cylinder {
             point: [0.0; 3],
             axis: Z,
             radius: 5.0,
         };
-        assert!(close(cylinder.along_line([0.0, 0.0, 3.0], Y, [0.0, -9.0, 3.0]).unwrap(), [0.0, -5.0, 3.0]));
+        assert!(close(
+            cylinder
+                .along_line([0.0, 0.0, 3.0], Y, [0.0, -9.0, 3.0])
+                .unwrap(),
+            [0.0, -5.0, 3.0]
+        ));
         assert!(cylinder.along_line([0.0; 3], Z, [0.0; 3]).is_none());
         let shape = unit_box();
-        assert!(close(shape.along_line([-100.0, 0.0, 0.0], X, [-20.0, 0.0, 0.0]).unwrap(), [-10.0, 0.0, 0.0]));
+        assert!(close(
+            shape
+                .along_line([-100.0, 0.0, 0.0], X, [-20.0, 0.0, 0.0])
+                .unwrap(),
+            [-10.0, 0.0, 0.0]
+        ));
     }
 
     #[test]
     fn a_line_meets_a_point_or_line_where_it_comes_nearest() {
         let point = Shape::Point([5.0, 3.0, 0.0]);
-        assert!(close(point.along_line([0.0; 3], X, [0.0; 3]).unwrap(), [5.0, 0.0, 0.0]));
+        assert!(close(
+            point.along_line([0.0; 3], X, [0.0; 3]).unwrap(),
+            [5.0, 0.0, 0.0]
+        ));
         let line = Shape::Line {
             point: [0.0, 0.0, 7.0],
             direction: Y,
         };
         // Our line along X at z 0; theirs along Y at x 0, z 7: nearest at the origin.
-        assert!(close(line.along_line([-4.0, 0.0, 0.0], X, [9.0; 3]).unwrap(), [0.0; 3]));
+        assert!(close(
+            line.along_line([-4.0, 0.0, 0.0], X, [9.0; 3]).unwrap(),
+            [0.0; 3]
+        ));
     }
 
     #[test]
@@ -425,9 +461,31 @@ mod tests {
 
     #[test]
     fn a_path_holds_points_on_its_stretches() {
-        let path = Shape::Path(PathPoints::new(&[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]));
+        let path = Shape::Path(vec![[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]);
         assert!(close(path.nearest([5.0, 3.0, 0.0]), [5.0, 0.0, 0.0]));
         assert!(close(path.nearest([12.0, 6.0, 0.0]), [10.0, 6.0, 0.0]));
         assert!(close(path.normal_at([10.0, 6.0, 0.0]).unwrap(), Y));
+    }
+
+    #[test]
+    fn the_mouse_ray_puts_points_where_it_meets_the_shapes() {
+        let plane = Shape::Plane {
+            point: [0.0, 0.0, 10.0],
+            normal: Z,
+        };
+        let down = [0.0, 0.0, -1.0];
+        assert!(close(
+            under_ray(&[plane], [3.0, 4.0, 100.0], down, [0.0; 3]),
+            [3.0, 4.0, 10.0]
+        ));
+        // A line it doesn't cross: the nearest point on the line.
+        let line = Shape::Line {
+            point: [0.0, 0.0, 10.0],
+            direction: X,
+        };
+        assert!(close(
+            under_ray(&[line], [3.0, 4.0, 100.0], down, [0.0, 0.0, 10.0]),
+            [3.0, 0.0, 10.0]
+        ));
     }
 }

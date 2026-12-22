@@ -4,11 +4,13 @@
 //!
 //! So far only edges have two: resizing (across their length) or swinging (turning about the
 //! opposite edge, see `resize::Resize::swing_target`). The Copy/Array submode has its own (see
-//! [`step_array`]): faces a row or a spread, edges a grid or a ring.
+//! [`step_array`]): faces a row or a spread, edges a grid or a ring; so has Constraints (see
+//! [`step_shapes`]): the shape a click makes.
 
 use std::sync::{Mutex, PoisonError};
 
 use super::array_tool::{ArrayWays, EdgeArray, FaceArray};
+use super::constraints::{CornerShape, EdgeShape, FaceShape, ShapeWays};
 
 /// The kinds of pieces that may have ways.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,11 +53,12 @@ impl EdgeWay {
     }
 }
 
-/// The way of each kind, in the Resize submode and in Copy/Array.
+/// The way of each kind, in the Resize submode, in Copy/Array and in Constraints.
 #[derive(Clone, Copy, Default)]
 pub struct Ways {
     pub edge: EdgeWay,
     pub array: ArrayWays,
+    pub shapes: ShapeWays,
 }
 
 /// The ways chosen, kept while the game runs: the ways' keys and the Fast Edit panel change them.
@@ -64,6 +67,11 @@ static CURRENT: Mutex<Ways> = Mutex::new(Ways {
     array: ArrayWays {
         face: FaceArray::Row,
         edge: EdgeArray::Grid,
+    },
+    shapes: ShapeWays {
+        face: FaceShape::Plane,
+        edge: EdgeShape::Line,
+        corner: CornerShape::Point,
     },
 });
 
@@ -106,6 +114,25 @@ pub fn step_array(ways: &mut ArrayWays, fixed: usize, steps: i32) -> String {
             format!("Edges: {}", ways.edge.name())
         }
         _ => "Corners: grid (no other way yet)".into(),
+    }
+}
+
+/// In the Constraints submode, goes `steps` ways on for the pieces fixing `fixed` axes: what the
+/// notice says then.
+pub fn step_shapes(ways: &mut ShapeWays, fixed: usize, steps: i32) -> String {
+    match fixed {
+        1 => {
+            ways.face = cycled(&FaceShape::ALL, ways.face, steps);
+            format!("Faces: {}", ways.face.name())
+        }
+        2 => {
+            ways.edge = cycled(&EdgeShape::ALL, ways.edge, steps);
+            format!("Edges: {}", ways.edge.name())
+        }
+        _ => {
+            ways.corner = cycled(&CornerShape::ALL, ways.corner, steps);
+            format!("Corners: {}", ways.corner.name())
+        }
     }
 }
 
