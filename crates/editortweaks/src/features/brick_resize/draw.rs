@@ -126,7 +126,7 @@ impl Pen {
     }
 
     /// Only `opacity` of its color showing.
-    const fn faded(self, opacity: f32) -> Self {
+    pub const fn faded(self, opacity: f32) -> Self {
         Self { opacity, ..self }
     }
 
@@ -192,9 +192,12 @@ pub const HUB: Pen = Pen::new(Ink::Own([0.55, 0.85, 1.0]), 1.5).in_world();
 /// Where the mouse points while resizing, when the engine hides the cursor.
 pub const POINTER: Pen = Pen::new(Ink::Own([1.0, 1.0, 1.0]), 2.0);
 
-/// A constraint shape (`constraints`), and the one a click would make: purple like the line tool's,
-/// both being guides the tools keep to.
+/// A constraint (`constraints`), one that doesn't count, and the one a click would make: purple
+/// like the line tool's, both being guides the tools keep to; grey while it doesn't count.
 pub const CONSTRAINT: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.5).dotted_behind();
+pub const CONSTRAINT_OFF: Pen = Pen::new(Ink::Own([0.35, 0.35, 0.35]), 1.0)
+    .faded(0.7)
+    .dotted_behind();
 pub const CONSTRAINT_PREVIEW: Pen = Pen::new(Ink::Own([0.6, 0.1, 1.0]), 1.0).faded(0.6);
 
 /// A line moved bricks turn about or slide along (see `hinge`), its points, and what a click would

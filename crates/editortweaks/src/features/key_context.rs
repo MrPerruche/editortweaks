@@ -202,9 +202,27 @@ static CONDITIONS: &[Condition] = &[
         },
     },
     Condition {
+        keybind: &keybinds::POINT_KIND,
+        when: "in Fast Edit's Constraints submode",
+        holds: |now| {
+            brick_resize::is_fast_editing()
+                && now.moving.is_none()
+                && editor_modes::submode() == editor_modes::Submode::Constraints
+        },
+    },
+    Condition {
+        keybind: &keybinds::USE_CONSTRAINTS,
+        when: "in Fast Edit",
+        holds: |_| brick_resize::is_fast_editing(),
+    },
+    Condition {
         keybind: &keybinds::NEXT_SPINNER_VARIANT,
         when: "while fast editing, over a spinner",
-        holds: |now| brick_resize::is_fast_editing() && now.moving.is_none(),
+        holds: |now| {
+            brick_resize::is_fast_editing()
+                && now.moving.is_none()
+                && editor_modes::submode() == editor_modes::Submode::Resize
+        },
     },
     Condition {
         keybind: &keybinds::NEXT_SPINNER_SHAPE,
@@ -228,7 +246,7 @@ static CONDITIONS: &[Condition] = &[
     },
     Condition {
         keybind: &keybinds::TYPE_LENGTH,
-        when: "over a face while fast editing, with a line placed, or with copies laid out",
+        when: "over a face while fast editing, with a line placed, with copies laid out, or while making a constraint",
         holds: |_| brick_resize::takes_typed_keys(),
     },
     Condition {

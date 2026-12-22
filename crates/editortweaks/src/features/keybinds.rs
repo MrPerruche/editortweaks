@@ -106,6 +106,25 @@ pub static USE_MODELS: Keybind = Keybind::bar_keys(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Show.T_Show"),
 );
 
+/// In Fast Edit, tapped, has the constraints count or not; held, flips that while held
+/// (`brick_resize::constraints`). Also a button of the editor's bottom bar there.
+pub static USE_CONSTRAINTS: Keybind = Keybind::bar_keys(
+    "EditorTweaks_UseConstraints",
+    "Use constraints",
+    "In Fast Edit, tap to have moving, resizing and copying go by the constraints or not, or hold to flip that only while held (to drag a brick past them, say).",
+    &["Ctrl+Tab"],
+    Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Lock.T_Lock"),
+);
+
+/// In Fast Edit's Constraints, switches points of constraints between relative to a brick and global
+/// (`brick_resize::constraint_tool`).
+pub static POINT_KIND: Keybind = Keybind::new(
+    "EditorTweaks_PointKind",
+    "Relative or global point",
+    "Press in Fast Edit's Constraints to switch the chosen points (or the one under the mouse, or just placed) between relative (a cross: they follow the nearest brick) and global (a circle: they stay where they are).",
+    &["R"],
+);
+
 /// In Fast Edit, over a piece of a brick, switches how dragging that kind of piece acts to the next
 /// way, e.g. a box's edge resizes or swings (`brick_resize`). On the mouse wheel, which the mod reads
 /// as it's turned.
@@ -452,12 +471,12 @@ pub static SUBMODE_ARRAY: Keybind = Keybind::bar(
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Copy.T_Copy"),
 );
 
-/// In Fast Edit: clicking a piece of a brick makes a shape (plane, line, point, box, cylinder,
-/// sphere) the other tools keep what they drag on (`brick_resize::constraints`).
+/// In Fast Edit: makes and edits constraints, points and the lines and planes they make, which the
+/// other tools keep what they drag on or turn it about (`brick_resize::constraint_tool`).
 pub static SUBMODE_CONSTRAINTS: Keybind = Keybind::bar(
     "EditorTweaks_SubmodeConstraints",
     "Constraints",
-    "Click a face of a brick for its plane, an edge for its line, a corner for the point (Ctrl + wheel over a piece: the brick's box, cylinder, sphere); again to take it away. Moving, resizing and copies then stay on them. The side panel lists them.",
+    "Click points one after another, then press Enter: two make a line, more a plane, one a point to turn about. Or click an edge or a face of a brick for its line or plane. Click and drag points to move them, Delete deletes them. Moving, resizing and copies go by them.",
     Icon::Game("/Game/BrickRigs/UI/Textures/Icons/T_Lock.T_Lock"),
 );
 
@@ -507,6 +526,8 @@ static SECTIONS: [Section; 7] = [
             &SNAP,
             &GAME_SNAPPING,
             &USE_MODELS,
+            &USE_CONSTRAINTS,
+            &POINT_KIND,
             &NEXT_WAY,
             &PREVIOUS_WAY,
             &ARRAY_MORE,

@@ -2,9 +2,10 @@
 //!
 //! - fast editing is on in its editor mode (`editor_modes`), only there: until 1.0 a key held (Alt)
 //!   or tapped turned it on in the other modes;
-//! - snapping ([`keybinds::SNAP`], Space) and models ([`keybinds::USE_MODELS`], Tab) are
-//!   [`Latch`]es: a tap toggles them, holding the key flips them while held. A mouse button pressed
-//!   while the key is down makes it a hold;
+//! - snapping ([`keybinds::SNAP`], Space), models ([`keybinds::USE_MODELS`], Tab) and whether
+//!   constraints count ([`keybinds::USE_CONSTRAINTS`], Ctrl + Tab) are [`Latch`]es: a tap toggles
+//!   them, holding the key flips them while held. A mouse button pressed while the key is down makes
+//!   it a hold;
 //! - in the mode, the game doesn't get the keys fast editing takes from it ([`keeps_from_game`]):
 //!   the snap key (Space is the game's snapping and camera pivot), and the ways' keys on the mouse
 //!   wheel (zoom), which only this sees turning ([`take_way_steps`]).
@@ -25,6 +26,7 @@ use crate::platform::keyboard;
 
 static SNAPPING: Mutex<Latch> = Mutex::new(Latch::new(false));
 static MODELS: Mutex<Latch> = Mutex::new(Latch::new(false));
+static CONSTRAINTS: Mutex<Latch> = Mutex::new(Latch::new(true));
 
 /// Whether fast editing is on now: the editor is in its mode. Game thread only.
 pub fn is_on() -> bool {
@@ -46,6 +48,7 @@ pub(super) fn update() -> bool {
     for (latch, key) in [
         (&SNAPPING, &keybinds::SNAP),
         (&MODELS, &keybinds::USE_MODELS),
+        (&CONSTRAINTS, &keybinds::USE_CONSTRAINTS),
     ] {
         let mut latch = latch.lock().unwrap_or_else(PoisonError::into_inner);
         latch.step(now, on && key.is_held(), interrupted);
@@ -70,6 +73,22 @@ pub fn models() -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_on()
+}
+
+/// Whether the constraints switched on count now (as of the last [`update`]).
+pub fn constraints() -> bool {
+    CONSTRAINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_on()
+}
+
+/// Has constraints count or not (the Fast Edit panel, the bottom bar), as a tap of their key would.
+pub fn set_constraints(on: bool) {
+    CONSTRAINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set(on);
 }
 
 /// Turns snapping on or off (the Fast Edit panel), as a tap of its key would.

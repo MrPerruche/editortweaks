@@ -53,6 +53,12 @@
 //! [`key_mode::keeps_from_game`]); Ctrl + Space ([`keybinds::GAME_SNAPPING`]) runs the game's own
 //! snapping toggle instead.
 //!
+//! In the Constraints submode, clicks make and edit constraints: points, and the lines and planes
+//! they make (see [`constraint_tool`]). While they count ([`keybinds::USE_CONSTRAINTS`], Ctrl + Tab,
+//! a switch like snapping's), moved bricks turn about the line or point nearest what's grabbed, or
+//! slide along the line; without any, what's dragged stays on the planes (see [`constraints`]).
+//! They're saved with the vehicle's references, and their points follow the bricks they're on.
+//!
 //! What shows takes its colors from the player's UI style (see [`draw::Ink`]): the brick under the
 //! mouse or resized and what a drag snaps to are outlined by the editor's own outline, in its
 //! `Highlight` and `Positive` colors (see [`Outlined`]; their boxes show as lines where it can't),
@@ -144,6 +150,7 @@
 mod array_tool;
 mod bridge_tool;
 mod chip_image;
+mod constraint_tool;
 mod constraints;
 mod copies;
 mod draw;
@@ -161,6 +168,7 @@ mod move_press;
 mod overlay;
 mod panel;
 mod parts;
+mod pivot;
 mod resize;
 mod scene;
 mod screen_lines;
@@ -170,6 +178,7 @@ mod spinner;
 mod spinner_curve;
 mod spinner_shape;
 mod typed_length;
+mod vehicle_bricks;
 mod ways;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -213,8 +222,10 @@ use crate::prelude::*;
 
 use array_tool::{ArrayTool, Released};
 use bridge_tool::{Anchor, BridgeTool, Clicked};
+use constraint_tool::{ConstraintTool, Under};
 use draw::{Drawing, Palette, PixelSize};
 use face_mesh::FaceMeshes;
+use fast_geometry::constraint::Guide;
 use geometry::{Bounds, Frame, Ray, Vec3};
 use hinge::Hinge;
 use line_label::{LineLabels, Segment};
@@ -222,6 +233,7 @@ use line_tool::LineTool;
 use model::{BrickModel, Element, Models};
 use motion::{Aim, Grab, Motion, Orientation};
 use move_press::{MovePress, Phase};
+use pivot::Pivot;
 use resize::{Grip, Resize, Turn};
 use scene::{Piece, Placed, Scene, View};
 use screen_lines::ScreenLines;
@@ -229,6 +241,7 @@ use snap::Snapper;
 use snap_chip::SnapChips;
 use spinner::{SpinnerBrick, SpinnerModels};
 use typed_length::Ready;
+use vehicle_bricks::VehicleBricks;
 use ways::EdgeWay;
 
 /// Whether fast editing is on: the editor is in the Fast Edit mode (see [`key_mode`]).
@@ -396,6 +409,13 @@ impl Feature for BrickResize {
             || key_mode::set_models(!key_mode::models()),
             is_fast_editing,
             key_mode::models,
+        );
+        editor_menu::toggle_when(
+            &keybinds::USE_CONSTRAINTS,
+            "Use constraints",
+            || key_mode::set_constraints(!key_mode::constraints()),
+            || is_fast_editing() && constraints::count() > 0,
+            key_mode::constraints,
         );
         brick_editor::after_tick(after_tick)
     }
@@ -630,6 +650,9 @@ fn on_button(press: &Press) -> bool {
             (Button::Select | Button::AddToSelection, Click::Released) => state.release(game),
             (Button::MoveCamera, click) => state.right_click(click),
             (Button::PivotCamera, click) => state.pivot_click(click),
+            (Button::Delete | Button::Hide | Button::Cancel, Click::Pressed) => {
+                state.constraint_key(press.button)
+            }
             // Shift + click and the keys.
             _ => false,
         }
@@ -710,7 +733,7 @@ pub fn takes_typed_keys() -> bool {
 /// only.
 pub fn is_dragging() -> bool {
     let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    state.drag.is_some() || state.array.drag.is_some()
+    state.drag.is_some() || state.array.drag.is_some() || state.constraint_tool.is_pressed()
 }
 
 /// Takes the mouse's movement while resizing: the camera stays still, and the movement moves the
@@ -728,6 +751,10 @@ fn take_movement(movement: &Movement) -> Handling {
         return Handling::Take;
     }
     state.array.mouse_moved(moved);
+    if let Some(pointer) = state.constraint_tool.pointer() {
+        pointer.moved(moved);
+        return Handling::Take;
+    }
     if let Some(press) = &mut state.move_press {
         press.pointer.moved(moved);
         return Handling::Take;
@@ -881,8 +908,15 @@ struct Moving {
     /// The game's grid and angle steps for moves (0 while its snapping is off).
     grid: f64,
     angle: f64,
-    /// While a line is placed: turning the bricks about it, or sliding them along it.
+    /// While a line is placed, or by a constraint's: turning the bricks about it, or sliding them
+    /// along it.
     hinge: Option<Hinge>,
+    /// The constraint the move goes about, if no line is placed; whether it was grabbed away from it
+    /// on the screen (then, while snapping, the mouse on it puts the grabbed point there); and
+    /// whether it's on it now.
+    guide: Option<Guide>,
+    away_from_guide: bool,
+    on_guide: bool,
     /// Whether dragged by the line key: then they slide along the line.
     by_line_key: bool,
     /// The motion given last.
@@ -1088,6 +1122,9 @@ struct State {
     /// taken (then so is its release).
     bridge: BridgeTool,
     tool_pressed: bool,
+    /// The Constraints submode (see [`constraint_tool`]), and the mouse when it was last pointed.
+    constraint_tool: ConstraintTool,
+    pointed_from: Option<View>,
     /// The Copy submode (see [`array_tool`]), and the mouse while copies are laid out.
     array: ArrayTool,
     placed_view: Option<View>,
@@ -1215,6 +1252,8 @@ impl State {
             notice: None,
             bridge: BridgeTool::new(),
             tool_pressed: false,
+            constraint_tool: ConstraintTool::new(),
+            pointed_from: None,
             array: ArrayTool::new(),
             placed_view: None,
             last_mouse: None,
@@ -1234,8 +1273,14 @@ impl State {
     unsafe fn tick(&mut self, game: &Game, editor: *mut UObjectBase) {
         let started = key_mode::update();
         let held = is_fast_editing();
+        if !held || editor_modes::submode() != Submode::Constraints {
+            self.constraint_tool.leave();
+        }
+        // SAFETY: per the contract.
+        unsafe { self.follow_constraints(game, editor, held) };
         if !held
             && self.drag.is_none()
+            && self.constraint_tool.is_idle()
             && self.array.is_idle()
             && self.scene.is_none()
             && !self.drawn
@@ -1247,10 +1292,6 @@ impl State {
             return;
         }
         self.on_models = key_mode::models();
-        if held {
-            // SAFETY: the live editor ticking, per the contract.
-            constraints::belong_to(unsafe { WeakObject::new(editor) });
-        }
         if let Some(drag) = &self.drag
             && !drag.editor.is(editor)
         {
@@ -1265,7 +1306,10 @@ impl State {
         self.array.do_asked();
         // SAFETY: per the contract.
         unsafe {
-            if self.drag.is_none() && self.array.drag.is_none() {
+            if self.drag.is_none()
+                && self.array.drag.is_none()
+                && !self.constraint_tool.is_pressed()
+            {
                 // Gathered again when the editor's mode changes, or the move does (moved bricks
                 // show elsewhere).
                 let wanted = if held { wanted(game, editor) } else { None };
@@ -1351,6 +1395,10 @@ impl State {
                             .drag
                             .as_mut()
                             .map(|drag| drag.pointer.point(cursor)),
+                        _ if self.constraint_tool.is_pressed() => self
+                            .constraint_tool
+                            .pointer()
+                            .map(|pointer| pointer.point(cursor)),
                         (Some(drag), _) => Some(drag.pointer.point(cursor)),
                         // Where it was pressed, until the move's drag starts there.
                         (None, Some(press)) => Some(press.pointer.start()),
@@ -1368,6 +1416,16 @@ impl State {
                     self.release_array(game);
                 } else if let (Some(view), Some(scene)) = (&view, &self.scene) {
                     self.array.follow(scene, view, self.on_models);
+                }
+                self.hover = None;
+            } else if self.constraint_tool.is_pressed() {
+                if !keyboard::is_mouse_button_down() {
+                    // The release went elsewhere (another window).
+                    self.constraint_tool.release();
+                } else if let (Some(view), Some(scene)) = (&view, &self.scene) {
+                    let bricks = VehicleBricks::new(game, editor);
+                    self.constraint_tool
+                        .follow(&bricks, scene, view, self.on_models);
                 }
                 self.hover = None;
             } else if let Some(drag) = &self.drag {
@@ -1391,12 +1449,15 @@ impl State {
                 self.point(game, editor, view);
                 self.follow_move_press(game, cursor);
                 self.switch_way();
+                self.point_constraints(game, editor, view);
                 self.point_bridge(game);
                 if DOUBLE_CLICK_SELECTS {
                     self.select_key();
                 }
             } else {
                 // The mouse is off the view, or turns the camera.
+                self.constraint_tool.unpoint();
+                self.pointed_from = None;
                 self.hover = None;
                 self.curve_hover = None;
             }
@@ -1525,7 +1586,7 @@ impl State {
             typed_length::take_committed();
             self.typing_moves = moves;
         }
-        typed_length::set_droppable(!self.array.is_idle());
+        typed_length::set_droppable(!self.array.is_idle() || self.constraint_tool.is_making());
         // SAFETY: per the contract.
         unsafe {
             match wanted {
@@ -1537,6 +1598,11 @@ impl State {
                     self.face = None;
                     self.forget_turn();
                     self.type_copies();
+                }
+                Some(Gathered::Editing) if editor_modes::submode() == Submode::Constraints => {
+                    self.face = None;
+                    self.forget_turn();
+                    self.type_constraint();
                 }
                 Some(Gathered::Editing) if editor_modes::submode() != Submode::Resize => {
                     // Nothing to type there.
@@ -1557,6 +1623,34 @@ impl State {
         }
         if !matches!(self.refused, Some(refusal) if refusal.since.elapsed() < REFUSAL_SHOWS) {
             self.refused = None;
+        }
+    }
+
+    /// The type key finishes the constraint being made; Escape drops it.
+    fn type_constraint(&mut self) {
+        match typed_length::take_asked() {
+            Some(array_tool::Ask::Make) => {
+                let told = self.constraint_tool.finish();
+                self.tell(told);
+            }
+            Some(array_tool::Ask::Drop) => self.constraint_tool.drop_pending(),
+            None => {}
+        }
+        typed_length::set_ready(if self.constraint_tool.is_making() {
+            Ready::Make
+        } else {
+            Ready::No
+        });
+    }
+
+    /// Tells what the constraints' tool did, beside where.
+    fn tell(&mut self, told: constraint_tool::Told) {
+        if let Some((at, text)) = told {
+            self.notice = Some(Notice {
+                since: Instant::now(),
+                at,
+                text,
+            });
         }
     }
 
@@ -2006,6 +2100,10 @@ impl State {
             shown.spot = line_label::Spot::Beside;
             measured.push(shown);
         }
+        if self.in_constraints() && view.is_some() {
+            // SAFETY: per the contract.
+            measured.extend(unsafe { self.constraint_tool.labels() });
+        }
         if let Some(notice) = &self.notice {
             if notice.since.elapsed() < NOTICE_SHOWS {
                 let mut shown = Segment::face([notice.at, notice.at], None);
@@ -2358,27 +2456,81 @@ impl State {
         true
     }
 
-    /// In the Constraints submode, a click on the hovered brick's piece makes its shape, or takes it
-    /// away if it's made already (see [`constraints`]). Whether there was a brick.
-    fn press_constraint(&mut self) -> bool {
-        let (Some(scene), Some(hover)) = (&self.scene, self.hover) else {
-            return false;
+    /// Whether the Constraints submode's clicks and keys work now.
+    fn in_constraints(&self) -> bool {
+        is_fast_editing()
+            && editor_modes::submode() == Submode::Constraints
+            && matches!(self.gathered, Some(Gathered::Editing))
+    }
+
+    /// Constraints go where their bricks go (see [`constraints::update`]), in any of the editor's
+    /// modes, but not while a drag or a move shows bricks elsewhere than they are.
+    ///
+    /// # Safety
+    /// `editor` must be the live editor ticking. Game thread only.
+    unsafe fn follow_constraints(&mut self, game: &Game, editor: *mut UObjectBase, held: bool) {
+        // SAFETY: per the contract.
+        unsafe {
+            constraints::belong_to(WeakObject::new(editor));
+            let busy = self.drag.is_some() || self.constraint_tool.is_pressed();
+            if !busy && game.modes.is_editing(editor) {
+                constraints::update(&VehicleBricks::new(game, editor), held);
+            }
+        }
+    }
+
+    /// In the Constraints submode, finds what a click would do, and switches points' kind (see
+    /// [`constraint_tool`]).
+    ///
+    /// # Safety
+    /// `editor` must be the live editor ticking. Game thread only.
+    unsafe fn point_constraints(&mut self, game: &Game, editor: *mut UObjectBase, view: &View) {
+        self.pointed_from = None;
+        if !self.in_constraints() {
+            return;
+        }
+        let Some(scene) = &self.scene else {
+            return;
         };
-        let placed = scene.get(hover.index);
-        let part = box_part(placed, hover.piece, hover.point);
-        let shape = constraints::shape_for(placed, part, ways::current().shapes);
-        let text = match shape {
-            Some(shape) => constraints::toggle(shape).1,
-            None => "No shape there".into(),
-        };
-        log!("constraints: {text}");
-        self.notice = Some(Notice {
-            since: Instant::now(),
-            at: hover.point,
-            text,
+        let under = self.hover.map(|hover| {
+            let placed = scene.get(hover.index);
+            Under {
+                placed,
+                part: box_part(placed, hover.piece, hover.point),
+                at: hover.point,
+            }
         });
+        // SAFETY: per the contract; nothing here destroys bricks.
+        let bricks = unsafe { VehicleBricks::new(game, editor) };
+        self.constraint_tool
+            .point(&bricks, scene, view, self.on_models, under);
+        self.constraint_tool.switch_kind(&bricks, scene);
+        self.pointed_from = Some(*view);
+    }
+
+    /// A press in the Constraints submode (`add`: with Shift). Always the submode's.
+    fn press_constraint(&mut self, add: bool) -> bool {
         self.tool_pressed = true;
+        if let Some(view) = self.pointed_from {
+            let told = self.constraint_tool.press(&view, add);
+            self.tell(told);
+        }
         true
+    }
+
+    /// The editor's Delete, Hide or Cancel key: whether it's for the constraints chosen or being
+    /// made in their submode.
+    fn constraint_key(&mut self, button: Button) -> bool {
+        if !self.in_constraints() {
+            return false;
+        }
+        match button {
+            Button::Delete => constraints::remove_chosen(),
+            Button::Hide => constraints::chosen_enabled()
+                .is_some_and(|enabled| constraints::set_chosen_enabled(!enabled)),
+            Button::Cancel => self.constraint_tool.cancel(),
+            _ => false,
+        }
     }
 
     /// In the Move submode, a press on the hovered brick (`add`: with Shift): a click or a move's drag,
@@ -2518,7 +2670,7 @@ impl State {
                 self.tool_pressed = self.array.drag.is_none();
                 return true;
             }
-            Submode::Constraints if editing => return self.press_constraint(),
+            Submode::Constraints if editing => return self.press_constraint(add),
             Submode::Bridge if editing => {
                 self.tool_pressed = true;
                 match self.bridge.click() {
@@ -2756,6 +2908,14 @@ impl State {
         let own = self.grab_snap.as_ref().and_then(Snapper::snapped);
         let (piece, point) = grabbed(scene, &hover, own);
         let hinge = self.line_tool.line().map(|line| Hinge::new(line, point));
+        // Without a line of its own, the move goes about the nearest constraint's line or point.
+        let guide = match hinge {
+            Some(_) => None,
+            None => constraints::guide_at(point),
+        };
+        let away_from_guide = guide
+            .and_then(|guide| constraints::from_mouse(&guide, &hover.view))
+            .is_some_and(|(_, pixels)| pixels > 2.0 * constraints::SNAP_PIXELS);
         if hinge.is_some() {
             LOG_HINGE.call_once(|| log!("moving bricks about a line"));
         }
@@ -2785,6 +2945,9 @@ impl State {
             grid: f64::from(now.grid),
             angle: f64::from(now.angle),
             hinge,
+            guide,
+            away_from_guide,
+            on_guide: false,
             by_line_key: held_by == HeldBy::LineKey,
             motion: Motion::NONE,
             kept: Motion::NONE,
@@ -2904,6 +3067,7 @@ impl State {
             return true;
         }
         if core::mem::take(&mut self.tool_pressed) {
+            self.constraint_tool.release();
             return true;
         }
         if core::mem::take(&mut self.idle_pressed) {
@@ -3422,15 +3586,14 @@ impl State {
         } else if editor_modes::submode() == Submode::Constraints
             && matches!(self.gathered, Some(Gathered::Editing))
         {
-            // The piece a click would make a shape of, and the shape.
-            if let Some(hover) = &self.hover {
+            // The piece a click would make a constraint of (which the tool draws).
+            if let Some(hover) = &self.hover
+                && self.constraint_tool.is_on_piece()
+            {
                 let placed = scene.get(hover.index);
                 let part = box_part(placed, hover.piece, hover.point);
                 drawing.outline(&placed.frame, &placed.bounds, box_pen);
                 drawing.part(&placed.frame, &placed.bounds, part, draw::PART);
-                if let Some(shape) = constraints::shape_for(placed, part, ways::current().shapes) {
-                    constraints::draw(&mut drawing, &shape, constraints::PREVIEW);
-                }
             }
         } else if let (Some((control, _)), Some(chain)) = (self.curve_hover, &self.chain) {
             chain.draw(&mut drawing, Some(control));
@@ -3509,16 +3672,9 @@ impl State {
             drawing.see_through_box(&frame, &bounds, draw::BRIDGE);
         }
         self.array.draw(&mut drawing, view);
-        // The constraints made, faint while they're turned off.
         if is_fast_editing() {
-            let pen = if constraints::is_used() {
-                constraints::SHAPE
-            } else {
-                constraints::PREVIEW
-            };
-            for shape in constraints::made() {
-                constraints::draw(&mut drawing, &shape, pen);
-            }
+            self.constraint_tool
+                .draw(&mut drawing, self.in_constraints());
         }
         // The selected spinners' curve shows while nothing else is dragged.
         if self.drag.is_none()
@@ -3783,7 +3939,7 @@ unsafe fn follow_resize(
         log_snap(snapped.map(|snapped| snapped.kind), started);
         let snapped_point = snapped.map(|snapped| snapped.target.point);
         match (
-            constrained_target(&resizing.resize, snapped_point, &view.ray),
+            constrained_target(resizing, true, snapped_point, view),
             snapped,
         ) {
             (Some(point), _) => Some(resizing.resize.snap(&resize::Target {
@@ -3794,7 +3950,7 @@ unsafe fn follow_resize(
             (None, None) => follow(&resizing.resize),
         }
     } else {
-        match constrained_target(&resizing.resize, None, &view.ray) {
+        match constrained_target(resizing, false, None, view) {
             Some(point) => Some(resizing.resize.snap(&resize::Target {
                 point,
                 normal: None,
@@ -3828,6 +3984,7 @@ unsafe fn follow_swing(
     view: &View,
     models: bool,
 ) -> bool {
+    let snaps = snapper.is_some();
     let snapped = snapper.and_then(|snapper| {
         let resized = resizing.objects();
         let is_resized = |placed: &Placed| resized.iter().any(|&object| placed.object.is(object));
@@ -3836,7 +3993,7 @@ unsafe fn follow_swing(
         log_snap(snapped.map(|snapped| snapped.kind), started);
         snapped.map(|snapped| snapped.target.point)
     });
-    let constrained = constrained_target(&resizing.resize, snapped, &view.ray);
+    let constrained = constrained_target(resizing, snaps, snapped, view);
     let target = constrained
         .or(snapped)
         .map(|point| resizing.resize.frame.local(point))
@@ -4025,11 +4182,56 @@ unsafe fn follow_move(
         moving.pressed_at = None;
     }
     let pressed = moving.turn.pressed(keybinds::NEXT_ORIENTATION.is_held());
-    // How the grabbed point is kept on the constraints: where the mouse ray meets them, or for a
-    // snapped move the point of them nearest the snap point; not about a line.
-    let mut kept_by_ray = moving.hinge.is_none();
-    let motion = if moving.hinge.is_some() {
+    // A constraint's line or point, while constraints count (their key may flip that meanwhile).
+    let guide = moving.guide.filter(|_| key_mode::constraints());
+    if let Some(Guide::Line { point, direction }) = moving.guide {
+        let line = hinge::Line { point, direction };
+        moving.hinge = match (guide, moving.hinge) {
+            (None, _) => None,
+            (Some(_), None) => Some(Hinge::new(line, moving.grab.point)),
+            (Some(_), hinge) => hinge,
+        };
+    }
+    let pivot = match guide {
+        Some(Guide::Pivot(at)) => Pivot::new(at, moving.grab.point),
+        _ => None,
+    };
+    // While snapping, the mouse on the line or point puts the grabbed point there.
+    let onto_guide = guide
+        .filter(|_| snapper.is_some() && moving.away_from_guide)
+        .and_then(|guide| constraints::on_guide(&guide, view));
+    moving.on_guide = onto_guide.is_some();
+    // How the grabbed point is kept on the other constraints: where the mouse ray meets them, or
+    // for a snapped move the point of them nearest the snap point; not about a line or a point.
+    let about = moving.hinge.is_some() || pivot.is_some();
+    let mut kept_by_ray = true;
+    let motion = if let Some(onto) = onto_guide {
+        if let Some(snapper) = snapper {
+            snapper.stop();
+        }
+        if let Some(hinge) = &mut moving.hinge {
+            (hinge.turned, hinge.slid) = (0.0, 0.0);
+        }
+        Some(Motion {
+            pivot: moving.grab.point,
+            to: onto,
+            ..Motion::NONE
+        })
+    } else if moving.hinge.is_some() {
         follow_hinge(scene, moving, snapper, view, models, pressed)
+    } else if let Some(pivot) = &pivot {
+        let snapped = snapper.and_then(|snapper| {
+            snapper.snap(&snap::snapping(), scene, view, models, |placed| {
+                placed.moving || placed.mirroring
+            })
+        });
+        Some(match snapped {
+            Some(snapped) => pivot.toward(snapped.target.point, 0.0),
+            None => {
+                let now = moving.motion.point(moving.grab.point);
+                pivot.follow(&view.ray, now, moving.angle)
+            }
+        })
     } else if let Some(snapper) = snapper {
         let free = moving.grab.follow(&view.ray, moving.grid, &moving.kept);
         let started = Instant::now();
@@ -4057,7 +4259,7 @@ unsafe fn follow_move(
         moving.grab.follow(&view.ray, moving.grid, &moving.kept)
     };
     let motion = match motion {
-        Some(motion) if moving.hinge.is_none() => Some(kept_on_constraints(
+        Some(motion) if !about => Some(kept_on_constraints(
             motion,
             moving.grab.point,
             kept_by_ray.then_some(&view.ray),
@@ -4082,7 +4284,7 @@ unsafe fn follow_move(
 /// constraints (see [`constraints`]): where the mouse `ray` meets them, or without one (a snapped
 /// move) their point nearest where it would go.
 fn kept_on_constraints(motion: Motion, grab: Vec3, ray: Option<&Ray>) -> Motion {
-    let shapes = constraints::active();
+    let shapes = constraints::surfaces();
     if shapes.is_empty() {
         return motion;
     }
@@ -4097,17 +4299,27 @@ fn kept_on_constraints(motion: Motion, grab: Vec3, ray: Option<&Ray>) -> Motion 
     }
 }
 
-/// The point the dragged piece of a resize goes to on the constraints (see [`constraints`]): the
-/// constraints' point nearest the snap point (`snapped`), else where the mouse `ray` meets them.
-/// `None` without constraints.
-fn constrained_target(resize: &resize::Resize, snapped: Option<Vec3>, ray: &Ray) -> Option<Vec3> {
-    let shapes = constraints::active();
+/// The point the dragged piece of a resize goes to by the constraints (see [`constraints`]): while
+/// it `snaps`, the line or point the mouse is on; else on the surfaces, nearest the snap point
+/// (`snapped`), or where the mouse ray meets them. `None` if none of them says.
+fn constrained_target(
+    resizing: &Resizing,
+    snaps: bool,
+    snapped: Option<Vec3>,
+    view: &View,
+) -> Option<Vec3> {
+    let resized = &resizing.brick.object;
+    if snaps && let Some(point) = constraints::snap_under(view, resized) {
+        return Some(point);
+    }
+    let shapes = constraints::surfaces_for(resized);
     if shapes.is_empty() {
         return None;
     }
+    let resize = &resizing.resize;
     Some(match snapped {
         Some(point) => fast_geometry::shape::hold(&shapes, point),
-        None => constraints::under_ray(&shapes, ray, resize.frame.point(resize.grab)),
+        None => constraints::under_ray(&shapes, &view.ray, resize.frame.point(resize.grab)),
     })
 }
 
@@ -4385,6 +4597,7 @@ fn spinner_grip(
 fn draw_moving(drawing: &mut Drawing, moving: &Moving) {
     if let Some(hinge) = &moving.hinge
         && !moving.slides()
+        && !moving.on_guide
     {
         let step = 360.0 / CIRCLE_SEGMENTS as f64;
         let points: Vec<Vec3> = (0..=CIRCLE_SEGMENTS)
@@ -4393,6 +4606,13 @@ fn draw_moving(drawing: &mut Drawing, moving: &Moving) {
         for pair in points.windows(2) {
             drawing.segment(pair[0], pair[1], draw::CIRCLE);
         }
+    }
+    if let Some(Guide::Pivot(at)) = moving.guide
+        && key_mode::constraints()
+        && !moving.on_guide
+    {
+        // The arm it turns by.
+        drawing.segment(at, moving.motion.point(moving.grab.point), draw::CIRCLE);
     }
     let frame = moving.motion.frame(&moving.frame);
     match &moving.spinner {
@@ -4661,6 +4881,28 @@ unsafe fn carry(
     }
 }
 
+/// Where a brick is in the vehicle (as stored: a move going on doesn't show), its box in its own
+/// space, if it has one, and the axes it's mirrored along.
+///
+/// # Safety
+/// `object` must be a live brick. Game thread only.
+unsafe fn boxed(game: &Game, object: *mut UObjectBase) -> Option<(Frame, Bounds, [bool; 3])> {
+    // SAFETY: per the contract.
+    unsafe {
+        let [a, b] = game.bounds.of(object)?.map(math::widen);
+        let (location, rotation) = game.spawn.read(object)?;
+        // A negative size (typed) mirrors the brick, which may turn its box inside out.
+        let min = core::array::from_fn(|axis| a[axis].min(b[axis]));
+        let max = core::array::from_fn(|axis| a[axis].max(b[axis]));
+        let mut bounds = Bounds { min, max };
+        if game.sizes.is_scalable(object) {
+            bounds = sized(bounds, math::widen(game.sizes.size(object)));
+        }
+        let mirrored = core::array::from_fn(|axis| a[axis] > b[axis]);
+        Some((Frame::of_place(location, rotation), bounds, mirrored))
+    }
+}
+
 /// A brick's box in the vehicle, if it has one; a spinner's shape too (made with `spinners`).
 ///
 /// # Safety
@@ -4672,26 +4914,18 @@ unsafe fn placed(
 ) -> Option<Placed> {
     // SAFETY: per the contract.
     unsafe {
-        let [a, b] = game.bounds.of(object)?.map(math::widen);
-        let (location, rotation) = game.spawn.read(object)?;
-        // A negative size (typed) mirrors the brick, which may turn its box inside out.
-        let min = core::array::from_fn(|axis| a[axis].min(b[axis]));
-        let max = core::array::from_fn(|axis| a[axis].max(b[axis]));
+        let (frame, bounds, mirrored) = boxed(game, object)?;
         let scalable = game.sizes.is_scalable(object);
-        let mut bounds = Bounds { min, max };
-        if scalable {
-            bounds = sized(bounds, math::widen(game.sizes.size(object)));
-        }
         let (spinner, model) = match spinner_brick(game, object, spinners, &bounds) {
             Some((brick, model)) => (Some(brick), Some(model)),
             None => (None, None),
         };
         Some(Placed {
             object: WeakObject::new(object),
-            frame: Frame::of_place(location, rotation),
+            frame,
             bounds,
             scalable,
-            mirrored: core::array::from_fn(|axis| a[axis] > b[axis]),
+            mirrored,
             model,
             spinner,
             moving: false,

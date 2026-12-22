@@ -1,4 +1,4 @@
-//! Undo and redo of the references, with the game's keys and in one order with its steps: the
+//! Undo and redo of the references (and Fast Edit's constraints, see [`super::constraints`]), with the game's keys and in one order with its steps: the
 //! editor's undo goes back through both, newest first, whichever made it (`model_io::history`, the
 //! game's position from `game::undo_redo`, which asks us about every undo before the game makes it).
 //!
@@ -19,9 +19,8 @@ use std::time::Instant;
 
 use brickrust::ue::coreuobject::UObjectBase;
 use model_io::history;
-use model_io::sidecar::Reference;
 
-use super::{Code, State, edit, state};
+use super::{Code, State, Undoable, edit, state};
 use crate::game::undo_redo;
 use crate::prelude::*;
 
@@ -75,9 +74,10 @@ fn asked(editor: *mut UObjectBase, redo: bool) -> bool {
         return false;
     };
     log!(
-        "{}: {} references",
+        "{}: {} references, {} constraints",
         if redo { "redone" } else { "undone" },
-        restored.len()
+        restored.references.len(),
+        restored.constraints.len()
     );
     restore(state, restored);
     true
@@ -85,18 +85,21 @@ fn asked(editor: *mut UObjectBase, redo: bool) -> bool {
 
 /// Goes back to `restored`, showing it at the next tick and writing it a moment later. What differs
 /// from what's shown gets selected.
-fn restore(state: &mut State, restored: Vec<Reference>) {
-    let selected = history::changed(&state.sidecar.references, &restored)
+fn restore(state: &mut State, restored: Undoable) {
+    let selected = history::changed(&state.sidecar.references, &restored.references)
         .into_iter()
         .map(|reference| reference.id.clone())
         .collect();
     if let Some(folder) = state.folder.clone() {
-        for problem in edit::remove_copies_left(&state.sidecar.references, &restored, &folder) {
+        for problem in
+            edit::remove_copies_left(&state.sidecar.references, &restored.references, &folder)
+        {
             log!("{problem}");
         }
     }
     state.baseline.clone_from(&restored);
-    state.sidecar.references = restored;
+    state.sidecar.references = restored.references;
+    state.sidecar.constraints = restored.constraints;
     state.select(selected);
     state.refresh_panel = true;
     state.last_poll = None;

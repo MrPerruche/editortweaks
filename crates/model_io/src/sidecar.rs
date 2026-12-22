@@ -1,5 +1,6 @@
-//! The per-vehicle file that remembers the references (`<vehicle folder>/editortweaks.toml`), and
-//! the copies of their files kept next to it (`<vehicle folder>/editortweaks/`).
+//! The per-vehicle file that remembers the references and Fast Edit's constraints
+//! (`<vehicle folder>/editortweaks.toml`), and the copies of the references' files kept next to it
+//! (`<vehicle folder>/editortweaks/`).
 //!
 //! A reference is either a link (only the original path is stored) or a copy (the file is copied
 //! into the vehicle's folder). The file is TOML so it can be edited by hand, and every field has a
@@ -30,8 +31,8 @@ pub const CURRENT_VERSION: u32 = 1;
 pub const DEFAULT_COPY_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// What the written file starts with (the toml crate can't emit comments).
-const HEADER: &str = "# Belongs to the editortweaks mod for Brick Rigs: lists this vehicle's reference images and \
-                      models. Safe to delete.\n";
+const HEADER: &str = "# Belongs to the editortweaks mod for Brick Rigs: lists this vehicle's reference images, \
+                      models and constraints. Safe to delete.\n";
 
 /// Everything in the sidecar file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +48,9 @@ pub struct Sidecar {
     /// The references, in the order they were added (`[[reference]]` in the file).
     #[serde(rename = "reference")]
     pub references: Vec<Reference>,
+    /// Fast Edit's constraints, in the order they were made (`[[constraint]]` in the file).
+    #[serde(rename = "constraint", skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<Constraint>,
     /// What the file holds besides that this version doesn't know, kept when it's written.
     #[serde(skip)]
     pub unknown: Unknown,
@@ -58,9 +62,76 @@ impl Default for Sidecar {
             version: CURRENT_VERSION,
             vehicle: None,
             references: Vec::new(),
+            constraints: Vec::new(),
             unknown: Unknown::new(),
         }
     }
+}
+
+/// How a constraint's points make its shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConstraintForm {
+    /// By how they lie: a point, a line or a plane.
+    #[default]
+    Points,
+    /// A box: its middle, then the middles of three of its faces.
+    Box,
+    /// A cylinder: the ends of its axis, then a point on it.
+    Cylinder,
+    /// A ball: its middle, then a point on it.
+    Ball,
+}
+
+/// A constraint of Fast Edit's: what its tools keep bricks on or turn them about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Constraint {
+    pub form: ConstraintForm,
+    /// Whether it counts.
+    pub enabled: bool,
+    /// `[[constraint.point]]` in the file.
+    #[serde(rename = "point")]
+    pub points: Vec<ConstraintPoint>,
+    /// What the file holds about it that this version doesn't know, kept when it's written.
+    #[serde(skip)]
+    pub unknown: Unknown,
+}
+
+impl Default for Constraint {
+    fn default() -> Self {
+        Self {
+            form: ConstraintForm::Points,
+            enabled: true,
+            points: Vec::new(),
+            unknown: Unknown::new(),
+        }
+    }
+}
+
+/// A point of a [`Constraint`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConstraintPoint {
+    /// In cm, in the vehicle's space.
+    pub at: [f64; 3],
+    /// The brick it's relative to; none for a global point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brick: Option<PointBrick>,
+}
+
+/// The brick a [`ConstraintPoint`] is relative to: bricks have no name in the vehicle's file, so
+/// it's told by its class and where it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointBrick {
+    pub class: String,
+    /// The brick's place, in cm, in the vehicle's space.
+    pub at: [f64; 3],
+    /// Where the point is on it, along each of the brick's axes: from its box's middle to its side
+    /// (-1 to 1), then the cm past the side.
+    pub share: [f64; 3],
+    pub extra: [f64; 3],
 }
 
 /// A vehicle file as it was when the sidecar was written: its name in the vehicle's folder and a
@@ -362,16 +433,18 @@ impl Sidecar {
         })
     }
 
-    /// Nothing to write: no references, and nothing of other versions either.
+    /// Nothing to write: no references or constraints, and nothing of other versions either.
     pub fn is_empty(&self) -> bool {
-        self.references.is_empty() && self.unknown.is_empty()
+        self.references.is_empty() && self.constraints.is_empty() && self.unknown.is_empty()
     }
 
     /// Finds what `text`, the file this was just parsed from, holds that this version doesn't know.
     fn find_unknown(&mut self, text: &str) -> Result<(), toml::de::Error> {
         let mut read: Table = text.parse()?;
-        // Each reference keeps its own, and a mark is only for the write it was made by.
+        // Each reference and constraint keeps its own, and a mark is only for the write it was
+        // made by.
         let references = read.remove("reference");
+        let constraints = read.remove("constraint");
         read.remove("vehicle");
         self.unknown = Unknown::of(&read, &as_table(self));
         if let Some(Value::Array(references)) = references {
@@ -381,13 +454,21 @@ impl Sidecar {
                 }
             }
         }
+        if let Some(Value::Array(constraints)) = constraints {
+            for (constraint, read) in self.constraints.iter_mut().zip(constraints) {
+                if let Value::Table(read) = read {
+                    constraint.unknown = Unknown::of(&read, &as_table(constraint));
+                }
+            }
+        }
         Ok(())
     }
 
     /// The file's text, without its header.
     fn to_toml(&self) -> Result<String, toml::ser::Error> {
         let all_known = self.unknown.is_empty()
-            && (self.references.iter()).all(|reference| reference.unknown.is_empty());
+            && (self.references.iter()).all(|reference| reference.unknown.is_empty())
+            && (self.constraints.iter()).all(|constraint| constraint.unknown.is_empty());
         if all_known {
             return toml::to_string(self);
         }
@@ -397,6 +478,13 @@ impl Sidecar {
             for (reference, written) in self.references.iter().zip(references) {
                 if let Value::Table(written) = written {
                     reference.unknown.add_to(written);
+                }
+            }
+        }
+        if let Some(Value::Array(constraints)) = file.get_mut("constraint") {
+            for (constraint, written) in self.constraints.iter().zip(constraints) {
+                if let Value::Table(written) = written {
+                    constraint.unknown.add_to(written);
                 }
             }
         }
@@ -890,6 +978,55 @@ pivot = "bottom"
         sidecar.write(&folder.0).unwrap();
         let written: Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
         assert_eq!(written["nodes"]["grid"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn constraints_are_written_and_read_back() {
+        let folder = TempFolder::new("constraints");
+        let relative = ConstraintPoint {
+            at: [1.0 / 3.0, -2.5, 1e-7],
+            brick: Some(PointBrick {
+                class: "Brick_1x1_C".into(),
+                at: [10.0, 20.0, 30.0],
+                share: [1.0, -1.0, 0.1],
+                extra: [0.0, 0.0, 2.0],
+            }),
+        };
+        let sidecar = Sidecar {
+            constraints: vec![
+                Constraint {
+                    points: vec![relative, ConstraintPoint::default()],
+                    ..Constraint::default()
+                },
+                Constraint {
+                    form: ConstraintForm::Ball,
+                    enabled: false,
+                    ..Constraint::default()
+                },
+            ],
+            ..Sidecar::default()
+        };
+        // Constraints alone are worth a file.
+        assert!(!sidecar.is_empty());
+        sidecar.write(&folder.0).unwrap();
+        assert_eq!(Sidecar::read(&folder.0).unwrap().unwrap(), sidecar);
+        // None left: no file either.
+        Sidecar::default().write(&folder.0).unwrap();
+        assert_eq!(Sidecar::read(&folder.0).unwrap(), None);
+    }
+
+    #[test]
+    fn unknown_keys_of_constraints_are_written_back() {
+        let folder = TempFolder::new("constraints_unknown");
+        let text = "version = 1\n[[constraint]]\nroundness = 0.5\n[[constraint.point]]\nat = [1.0, 2.0, 3.0]\n";
+        std::fs::write(folder.0.join(FILE_NAME), text).unwrap();
+        let read = Sidecar::read(&folder.0).unwrap().unwrap();
+        let constraint = &read.constraints[0];
+        assert!(constraint.enabled && constraint.form == ConstraintForm::Points);
+        assert_eq!(constraint.points[0].at, [1.0, 2.0, 3.0]);
+        read.write(&folder.0).unwrap();
+        let written = std::fs::read_to_string(folder.0.join(FILE_NAME)).unwrap();
+        assert!(written.contains("roundness = 0.5"), "{written}");
     }
 
     #[test]

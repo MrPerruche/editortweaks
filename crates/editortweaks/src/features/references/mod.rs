@@ -24,10 +24,14 @@
 //! The "Reference fit" view mode (`view_modes`) measures bricks against the model references
 //! ([`fit_key`], [`fit_triangles`]), and makes its material with [`looks`].
 //!
+//! The sidecar also holds Fast Edit's constraints, which this feature keeps for it, with the same
+//! undo history ([`constraints`]).
+//!
 //! In a coop session a member shows the session's references instead of the sidecar's, and keeps
 //! them with the vehicle when it's saved ([`received`]). Its changes of them go to the host, which
 //! makes them for everyone.
 
+pub mod constraints;
 mod edit;
 mod files;
 mod loading;
@@ -48,7 +52,7 @@ use std::time::{Duration, Instant, SystemTime};
 use brickrust::ue::coreuobject::UObjectBase;
 use model_io::fit::Surface;
 use model_io::history::History;
-use model_io::sidecar::{Kind, Reference, Sidecar, SourceMode};
+use model_io::sidecar::{Constraint, Kind, Reference, Sidecar, SourceMode};
 
 use self::loading::Loaded;
 use self::looks::Looks;
@@ -164,9 +168,9 @@ struct State {
     /// Changes not written to the sidecar yet: since when.
     unwritten: Option<Instant>,
     /// The changes that can be undone ([`undo`]), of the list of references.
-    history: History<Vec<Reference>>,
-    /// The references as of the last step in [`Self::history`], which the next one starts from.
-    baseline: Vec<Reference>,
+    history: History<Undoable>,
+    /// What's undone as of the last step in [`Self::history`], which the next one starts from.
+    baseline: Undoable,
     /// Changes not in the history yet: where the game's history was at the first one.
     edited_at: Option<i64>,
     /// The game's steps taken at the last undo or redo asked: more now end the redos.
@@ -193,6 +197,45 @@ struct State {
     /// The folder's vehicle file when last looked at while showing the session's references: it
     /// changing means the game saved over it.
     saved_stamp: Option<(PathBuf, Option<Stamp>)>,
+    /// The constraints as Fast Edit has them, and their version (see [`constraints`]).
+    constraints_told: Vec<Constraint>,
+    constraints_version: u64,
+    /// The version they had when another vehicle's took their place, and whether the folder changed
+    /// since they were last told.
+    constraints_vehicle: u64,
+    folder_changed: bool,
+    /// Whether they only moved with their bricks since they were written: they're written once the
+    /// vehicle is saved with the bricks there (its file as last looked at).
+    constraints_moved: bool,
+    vehicle_stamp: Option<(PathBuf, Option<Stamp>)>,
+}
+
+/// What the player's changes are undone in: the sidecar's lists.
+#[derive(Clone, Debug, PartialEq)]
+struct Undoable {
+    references: Vec<Reference>,
+    constraints: Vec<Constraint>,
+}
+
+impl Undoable {
+    const fn new() -> Self {
+        Self {
+            references: Vec::new(),
+            constraints: Vec::new(),
+        }
+    }
+
+    fn of(sidecar: &Sidecar) -> Self {
+        Self {
+            references: sidecar.references.clone(),
+            constraints: sidecar.constraints.clone(),
+        }
+    }
+
+    /// Whether it's what `sidecar` has.
+    fn is(&self, sidecar: &Sidecar) -> bool {
+        self.references == sidecar.references && self.constraints == sidecar.constraints
+    }
 }
 
 // SAFETY: weak pointers and the scene, only used on the game thread.
@@ -211,6 +254,7 @@ impl State {
                 version: model_io::sidecar::CURRENT_VERSION,
                 vehicle: None,
                 references: Vec::new(),
+                constraints: Vec::new(),
                 unknown: file_compat::Unknown::new(),
             },
             sidecar_stamp: None,
@@ -227,7 +271,7 @@ impl State {
             key_held: false,
             unwritten: None,
             history: History::new(),
-            baseline: Vec::new(),
+            baseline: Undoable::new(),
             edited_at: None,
             seen_steps: 0,
             browsing: None,
@@ -239,6 +283,12 @@ impl State {
             received_sent: Vec::new(),
             received_held: Vec::new(),
             saved_stamp: None,
+            constraints_told: Vec::new(),
+            constraints_version: 0,
+            constraints_vehicle: 0,
+            folder_changed: false,
+            constraints_moved: false,
+            vehicle_stamp: None,
         }
     }
 
@@ -316,8 +366,8 @@ impl State {
         let Some(at) = self.edited_at.take() else {
             return;
         };
-        if self.sidecar.references != self.baseline {
-            let after = self.sidecar.references.clone();
+        if !self.baseline.is(&self.sidecar) {
+            let after = Undoable::of(&self.sidecar);
             let before = core::mem::replace(&mut self.baseline, after.clone());
             self.history.record(before, after, at);
         }
@@ -326,9 +376,9 @@ impl State {
     /// Forgets the steps to undo if the references aren't what the last one left, with no change
     /// under way: another vehicle's, or changed on disk.
     fn forget_outside_changes(&mut self) {
-        if self.edited_at.is_none() && self.sidecar.references != self.baseline {
+        if self.edited_at.is_none() && !self.baseline.is(&self.sidecar) {
             self.history.clear();
-            self.baseline.clone_from(&self.sidecar.references);
+            self.baseline = Undoable::of(&self.sidecar);
         }
     }
 
@@ -357,7 +407,8 @@ impl State {
             log!("{problem}");
         }
         // Copies made aren't changes of the player's.
-        self.baseline.clone_from(&self.sidecar.references);
+        self.baseline = Undoable::of(&self.sidecar);
+        self.constraints_moved = false;
         self.sidecar.vehicle = vehicle::mark_for(&folder);
         match received::seal(&self.sidecar).write(&folder) {
             Ok(()) => {
@@ -564,6 +615,8 @@ unsafe fn tick(
         unsafe { state.scene.sync(code, looks, editor, &wanted, sender) };
     }
 
+    constraints::tell(state);
+
     while let Ok(loaded) = receiver.try_recv() {
         state.scene.loaded(loaded);
     }
@@ -693,6 +746,7 @@ unsafe fn poll(code: &Code, editor: *mut UObjectBase, state: &mut State) -> Vec<
         // Another vehicle: an unsaved one starts without references.
         state.last_seen = None;
         state.folder = folder;
+        state.folder_changed = true;
         state.sidecar = Sidecar::default();
         state.sidecar_stamp = None;
         state.unreadable = false;
@@ -709,6 +763,7 @@ unsafe fn poll(code: &Code, editor: *mut UObjectBase, state: &mut State) -> Vec<
     if !show_session_references(state)
         && let Some(folder) = state.folder.clone()
     {
+        constraints::write_with_vehicle(state, &folder);
         read_sidecar(state, &folder);
     }
     state.forget_outside_changes();
@@ -873,9 +928,10 @@ fn read_sidecar(state: &mut State, folder: &Path) {
                 );
             }
             log!(
-                "{}: {} references",
+                "{}: {} references, {} constraints",
                 path.display(),
-                sidecar.references.len()
+                sidecar.references.len(),
+                sidecar.constraints.len()
             );
             state.sidecar = sidecar;
             state.unreadable = false;

@@ -40,6 +40,8 @@ use std::time::{Duration, Instant};
 
 use brickrust::ue::coreuobject::UObjectBase;
 
+use fast_geometry::constraint::Measure;
+
 use super::geometry::{self, Frame, Vec3};
 use super::typed_length::Closed;
 use crate::game::brick_border::{self, BrickBorders};
@@ -336,6 +338,31 @@ pub unsafe fn edit_text(now: f64) -> String {
     // SAFETY: per the contract.
     let unit = unsafe { unit_text(kit, now) };
     format!("{number} {unit}").trim_end().to_owned()
+}
+
+/// How `measure` shows, in the editor's unit (squared or cubed); `None` if lengths can't show.
+///
+/// # Safety
+/// Game thread only.
+pub unsafe fn measure_text(measure: Measure) -> Option<String> {
+    let kit = kit()?;
+    let cm = typed_formula::cm_per_unit(kit.units.factor(kit.unit));
+    if !(cm.is_finite() && cm > 0.0) {
+        return None;
+    }
+    let (value, power, now) = match measure {
+        Measure::Length(length) => (length / cm, "", length),
+        Measure::Area(area) => (area / cm.powi(2), "\u{b2}", area.sqrt()),
+        Measure::Volume(volume) => (volume / cm.powi(3), "\u{b3}", volume.cbrt()),
+    };
+    // SAFETY: per the contract.
+    let unit = unsafe { unit_text(kit, now) };
+    let number = format!("{value:.*}", DECIMALS as usize);
+    let number = number.trim_end_matches('0').trim_end_matches('.');
+    Some(match unit.as_str() {
+        "" => number.to_owned(),
+        unit => format!("{number} {unit}{power}"),
+    })
 }
 
 /// The unit the length `now` (cm) shows in (e.g. "m"; empty in brick units): the text of its

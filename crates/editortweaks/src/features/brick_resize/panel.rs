@@ -6,8 +6,8 @@
 //! - **Ways**: how each kind of piece drags in the tool chosen (as Ctrl + the wheel over it);
 //! - **Copies** (Copy): the values of the copies laid out (as their handles), the gap the next ones
 //!   start with, how copies change step by step: rising, twisting, growing; making them or not;
-//! - **Constraints** (in that tool, or while there are some): whether they count, how many, taking
-//!   the last one or all away;
+//! - **Constraints** (in that tool, or while there are some): whether they count, clearing them; for
+//!   those chosen, whether each counts, its points relative or global, deleting them;
 //! - **Grid**: the game's grid snapping, whose steps every tool's drags go by ([`super::grid`]);
 //! - **Fast editing settings**: what snapping snaps to and the rest of the mode's settings (also in
 //!   the game's options).
@@ -26,6 +26,7 @@ use fast_geometry::array::{MOST_COPIES, Steps};
 use fast_geometry::layout::{Handle, Layout, Pattern, Value as HandleValue};
 
 use super::array_tool::{self, Ask, EdgeArray, FaceArray};
+use super::constraint_tool;
 use super::constraints::{self, CornerShape, EdgeShape, FaceShape};
 use super::grid;
 use super::ways::{self, EdgeWay, Ways};
@@ -88,27 +89,41 @@ pub fn install() -> Result<(), String> {
         row(
             "CornerShape",
             "Corners",
-            "What clicking a corner makes (Ctrl + wheel over one): the point, or the ball in the brick's box.",
+            "What clicking a corner makes (Ctrl + wheel over one): a point, or the ball in the brick's box.",
             Value::List(&CORNER_SHAPE),
         )?
         .when(in_constraints),
     ];
-    let shows_constraints = || in_constraints() || !constraints::made().is_empty();
+    let shows_constraints = || in_constraints() || constraints::count() > 0;
     let constraint_rows = vec![
         row(
             "UseConstraints",
             "Use constraints",
-            "Keep what moving, resizing and copying drag on the constraints made (off: they're kept, drawn faint).",
+            "Moving, resizing and copying go by the constraints (off: they're kept, drawn grey). The bottom bar's button and its key switch it too.",
             Value::Check(&USE_CONSTRAINTS),
         )?
         .when(shows_constraints),
         row(
             "Constraints",
             "Constraints",
-            "Take the last constraint made away, or all of them.",
+            "Delete the chosen points (Delete), or every constraint.",
             Value::List(&CONSTRAINT_BUTTONS),
         )?
         .when(shows_constraints),
+        row(
+            "ConstraintEnabled",
+            "Chosen: enabled",
+            "Whether the chosen constraints count (the Hide key switches it too).",
+            Value::Check(&CHOSEN_ENABLED),
+        )?
+        .when(has_chosen),
+        row(
+            "PointKind",
+            "Chosen: points",
+            "Relative points (crosses) follow the brick they're on, global ones (circles) stay where they are.",
+            Value::List(&POINT_KIND),
+        )?
+        .when(has_chosen),
     ];
     let in_array = || editor_modes::submode() == Submode::Array;
     let copies = vec![
@@ -240,6 +255,8 @@ struct Look {
     shapes: constraints::ShapeWays,
     constraints: usize,
     constraints_used: bool,
+    /// Whether the chosen constraints count, and whether their points are relative.
+    chosen: (Option<bool>, Option<bool>),
 }
 
 fn look() -> Look {
@@ -261,8 +278,12 @@ fn look() -> Look {
         steps: options.steps,
         copies: array_tool::placed_layout(),
         shapes,
-        constraints: constraints::made().len(),
-        constraints_used: constraints::is_used(),
+        constraints: constraints::count(),
+        constraints_used: key_mode::constraints(),
+        chosen: (
+            constraints::chosen_enabled(),
+            constraints::chosen_relative(),
+        ),
     }
 }
 
@@ -292,6 +313,11 @@ fn in_array_kind() -> Option<Kind> {
 /// Whether the copies laid out have `handle`.
 fn has(handle: Handle) -> bool {
     array_tool::placed_layout().is_some_and(|layout| layout.value(handle).is_some())
+}
+
+/// Whether points of constraints are chosen.
+fn has_chosen() -> bool {
+    constraints::chosen_enabled().is_some()
 }
 
 fn in_constraints() -> bool {
@@ -352,7 +378,15 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
         return;
     }
     // The bottom bar's buttons show them.
-    let switches = |look: &Look| (look.snapping, look.models, look.grid.enabled);
+    let switches = |look: &Look| {
+        (
+            look.snapping,
+            look.models,
+            look.grid.enabled,
+            look.constraints_used,
+            look.constraints > 0,
+        )
+    };
     if BAR_CHANGED.swap(false, Ordering::Relaxed) || switches(&before) != switches(&now) {
         editor_menu::refresh_bottom_bar();
     }
@@ -361,6 +395,7 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     let copies = |look: &Look| look.copies.as_ref().map(Kind::of);
     if before.submode != now.submode
         || constraints_shown(&before) != constraints_shown(&now)
+        || before.chosen.0.is_some() != now.chosen.0.is_some()
         || copies(&before) != copies(&now)
     {
         editor_modes::refresh_panel();
@@ -504,9 +539,37 @@ static CORNER_SHAPE: WayList<CornerShape> = WayList {
 };
 
 static USE_CONSTRAINTS: Switch = Switch {
-    get: constraints::is_used,
-    set: constraints::set_used,
+    get: key_mode::constraints,
+    set: key_mode::set_constraints,
 };
+
+static CHOSEN_ENABLED: Switch = Switch {
+    get: || constraints::chosen_enabled().unwrap_or(false),
+    set: |on| {
+        constraints::set_chosen_enabled(on);
+    },
+};
+
+/// Whether the chosen points are relative or global.
+struct PointKind;
+
+static POINT_KIND: PointKind = PointKind;
+
+impl List for PointKind {
+    fn items(&self) -> Vec<String> {
+        vec!["Relative".into(), "Global".into()]
+    }
+
+    fn chosen(&self) -> usize {
+        usize::from(constraints::chosen_relative() == Some(false))
+    }
+
+    fn choose(&self, index: usize) -> bool {
+        // Done at the editor's next tick, which knows the bricks.
+        constraint_tool::ask(constraint_tool::Ask::Relative(index == 0));
+        true
+    }
+}
 
 /// Buttons making the copies laid out or dropping them: none stays chosen.
 struct CopyButtons;
@@ -540,12 +603,10 @@ static CONSTRAINT_BUTTONS: ConstraintButtons = ConstraintButtons;
 
 impl List for ConstraintButtons {
     fn items(&self) -> Vec<String> {
-        let made = constraints::made();
-        let last = made.last().map_or_else(
-            || "Remove last".to_owned(),
-            |shape| format!("Remove {}", shape.name().to_lowercase()),
-        );
-        vec![last, format!("Clear all ({})", made.len())]
+        vec![
+            "Delete chosen".into(),
+            format!("Clear all ({})", constraints::count()),
+        ]
     }
 
     fn chosen(&self) -> usize {
@@ -554,7 +615,9 @@ impl List for ConstraintButtons {
 
     fn choose(&self, index: usize) -> bool {
         match index {
-            0 => constraints::remove_last(),
+            0 => {
+                constraints::remove_chosen();
+            }
             1 => constraints::clear(),
             _ => return false,
         }
