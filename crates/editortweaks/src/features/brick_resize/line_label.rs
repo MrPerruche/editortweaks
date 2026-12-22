@@ -280,6 +280,29 @@ impl Segment {
 /// # Safety
 /// Game thread only.
 pub unsafe fn typed_length(text: &str, now: f64) -> Option<f64> {
+    // SAFETY: per the contract.
+    unsafe { typed_in_unit(text, now, typed_formula::typed_length) }
+}
+
+/// [`typed_length`] for an offset, which may be negative: a leading `+` or `-` is its sign (see
+/// [`typed_formula::typed_offset`]).
+///
+/// # Safety
+/// Game thread only.
+pub unsafe fn typed_offset(text: &str, now: f64) -> Option<f64> {
+    // SAFETY: per the contract.
+    unsafe { typed_in_unit(text, now, typed_formula::typed_offset) }
+}
+
+/// What `read` makes of `text` (given the shown unit's name and the value `now` in it), in cm.
+///
+/// # Safety
+/// Game thread only.
+unsafe fn typed_in_unit(
+    text: &str,
+    now: f64,
+    read: fn(&str, &str, f64) -> Option<f64>,
+) -> Option<f64> {
     let kit = kit()?;
     let cm = typed_formula::cm_per_unit(kit.units.factor(kit.unit));
     if !(cm.is_finite() && cm > 0.0) {
@@ -287,8 +310,7 @@ pub unsafe fn typed_length(text: &str, now: f64) -> Option<f64> {
     }
     // SAFETY: per the contract.
     let unit = unsafe { unit_text(kit, now) };
-    let length = typed_formula::typed_length(text, &unit, now / cm)? * cm;
-    (length.is_finite() && length >= 0.0).then_some(length)
+    Some(read(text, &unit, now / cm)? * cm).filter(|value| value.is_finite())
 }
 
 /// What the text box opens with for the length `now` (cm): the number in the shown unit, as short
@@ -556,7 +578,11 @@ impl LineLabels {
                 self.editing = None;
             }
             if slot.is_none() {
-                *slot = edits.add(&kit.canvas, panel, tint.style());
+                let boxed = kit
+                    .boxes
+                    .as_ref()
+                    .map(|(borders, _)| (borders, BOX_PADDING));
+                *slot = edits.add(&kit.canvas, panel, tint.style(), boxed);
             }
             let Some(edit) = slot.as_mut() else {
                 LOG_NO_EDIT.call_once(|| log!("lengths can't be typed: no text box could be made"));

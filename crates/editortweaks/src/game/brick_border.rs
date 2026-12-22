@@ -248,21 +248,41 @@ impl BrickBorders {
         // SAFETY: per the contract; the new border and text block are live, and each setter was
         // found on its class.
         unsafe {
-            let border = canvas.make(panel, self.border)?;
-            self.set_brush_style.0.call(border, self.panel);
             let block = canvas.make(panel, self.text_block)?;
             self.set_text_style.0.call(block, self.bold);
             self.set_text_color.call(block.cast(), color_style);
+            let border = self.make_box(canvas, panel, block, padding)?;
+            Some((border, block))
+        }
+    }
+
+    /// A new box like the game's panels holding the widget `content`, `padding` (left, top, right,
+    /// bottom) around it, not on `panel` yet (add it with [`ViewCanvas::add_widget`]).
+    ///
+    /// # Safety
+    /// `panel` must be a live canvas panel of an editor widget, `content` a live widget in nothing
+    /// yet. Game thread only.
+    pub unsafe fn make_box(
+        &self,
+        canvas: &ViewCanvas,
+        panel: *mut UObjectBase,
+        content: *mut UObjectBase,
+        padding: [f32; 4],
+    ) -> Option<*mut UObjectBase> {
+        // SAFETY: per the contract; the new border is live, and each setter was found on its class.
+        unsafe {
+            let border = canvas.make(panel, self.border)?;
+            self.set_brush_style.0.call(border, self.panel);
             // Before the content comes in: its slot copies them.
             self.set_padding_style.0.call(border, self.custom_padding);
             self.set_padding.call(border, padding);
             self.set_horizontal.0.call(border, self.middle[0]);
             self.set_vertical.0.call(border, self.middle[1]);
             let mut parameters = Parameters::new();
-            put(&mut parameters, self.content, block);
+            put(&mut parameters, self.content, content);
             self.set_content.call(border, &mut parameters);
             let slot: *mut UObjectBase = take(&parameters, self.content_slot);
-            (!slot.is_null()).then_some((border, block))
+            (!slot.is_null()).then_some(border)
         }
     }
 

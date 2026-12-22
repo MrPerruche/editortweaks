@@ -179,12 +179,12 @@ static CONDITIONS: &[Condition] = &[
     },
     Condition {
         keybind: &keybinds::ARRAY_MORE,
-        when: "while laying copies out in Fast Edit's Copy/Array",
+        when: "while laying copies out in Fast Edit's Copy",
         holds: |_| brick_resize::takes_array_wheel(),
     },
     Condition {
         keybind: &keybinds::ARRAY_FEWER,
-        when: "while laying copies out in Fast Edit's Copy/Array",
+        when: "while laying copies out in Fast Edit's Copy",
         holds: |_| brick_resize::takes_array_wheel(),
     },
     Condition {
@@ -228,7 +228,7 @@ static CONDITIONS: &[Condition] = &[
     },
     Condition {
         keybind: &keybinds::TYPE_LENGTH,
-        when: "over a face while fast editing, or with a line placed",
+        when: "over a face while fast editing, with a line placed, or with copies laid out",
         holds: |_| brick_resize::takes_typed_keys(),
     },
     Condition {

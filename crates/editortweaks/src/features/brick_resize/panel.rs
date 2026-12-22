@@ -4,8 +4,8 @@
 //! models and mirroring are the bottom bar's):
 //!
 //! - **Ways**: how each kind of piece drags in the tool chosen (as Ctrl + the wheel over it);
-//! - **Copies** (Copy): the gap between copies (as the wheel during a drag), and how copies
-//!   change step by step: rising, twisting, growing;
+//! - **Copies** (Copy): the values of the copies laid out (as their handles), the gap the next ones
+//!   start with, how copies change step by step: rising, twisting, growing; making them or not;
 //! - **Constraints** (in that tool, or while there are some): whether they count, how many, taking
 //!   the last one or all away;
 //! - **Fast editing settings**: what snapping snaps to and the rest of the mode's settings (also in
@@ -20,9 +20,10 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use brickrust::ue::coreuobject::UObjectBase;
-use fast_geometry::array::Steps;
+use fast_geometry::array::{MOST_COPIES, Steps};
+use fast_geometry::layout::{Handle, Layout, Pattern, Value as HandleValue};
 
-use super::array_tool::{self, EdgeArray, FaceArray};
+use super::array_tool::{self, Ask, EdgeArray, FaceArray};
 use super::constraints::{self, CornerShape, EdgeShape, FaceShape};
 use super::ways::{self, EdgeWay, Ways};
 use super::{SETTINGS, is_fast_editing, key_mode};
@@ -109,23 +110,60 @@ pub fn install() -> Result<(), String> {
     let in_array = || editor_modes::submode() == Submode::Array;
     let copies = vec![
         row(
+            "Copies",
+            "Copies",
+            "How many copies there are (the arrow past the last one). A grid's: along its first direction.",
+            Value::Number(&COUNT),
+        )?
+        .when(|| has(Handle::End(0))),
+        row(
+            "CopiesAcross",
+            "Copies across",
+            "How many copies there are along the grid's second direction.",
+            Value::Number(&COUNT_ACROSS),
+        )?
+        .when(|| has(Handle::End(1))),
+        row(
             "Gap",
             "Gap",
-            "The gap between copies of rows and grids (the wheel during a drag); negative overlaps them.",
+            "The gap between copies of rows and grids (the diamond at the first copy, or the wheel during a drag); negative overlaps them.",
             Value::Number(&GAP),
         )?
-        .when(in_array),
+        .when(|| {
+            editor_modes::submode() == Submode::Array && in_array_kind() != Some(Kind::Ring)
+        }),
+        row(
+            "GapAcross",
+            "Gap across",
+            "The gap between copies along the grid's second direction.",
+            Value::Number(&GAP_ACROSS),
+        )?
+        .when(|| has(Handle::End(1))),
+        row(
+            "RingAngle",
+            "Angle per copy",
+            "How far round the ring each copy is from the one before (the diamond at the first copy).",
+            Value::Number(&RING_ANGLE),
+        )?
+        .when(|| in_array_kind() == Some(Kind::Ring)),
+        row(
+            "RingRadius",
+            "Radius",
+            "How far the ring's middle is from the middle of what's copied (the plus at its middle).",
+            Value::Number(&RING_RADIUS),
+        )?
+        .when(|| in_array_kind() == Some(Kind::Ring)),
         row(
             "Rise",
             "Rise per copy",
-            "How far each copy rises from the one before, along the row (or the ring's axis: a helix).",
+            "How far each copy rises from the one before (the triangle over the last copy): a row makes stairs, a ring a helix.",
             Value::Number(&RISE),
         )?
         .when(in_array),
         row(
             "Twist",
             "Twist per copy",
-            "How much each copy turns from the one before, about the row's direction (or the ring's axis).",
+            "How much each copy turns from the one before (the circle beside the last copy): about the row's direction, out of a grid's plane, or about the ring's axis.",
             Value::Number(&TWIST),
         )?
         .when(in_array),
@@ -136,6 +174,13 @@ pub fn install() -> Result<(), String> {
             Value::Number(&GROW),
         )?
         .when(in_array),
+        row(
+            "MakeCopies",
+            "Finish",
+            "Make the copies (Enter, or a click elsewhere in the view), or drop them (Escape, or a right click).",
+            Value::List(&COPY_BUTTONS),
+        )?
+        .when(|| in_array_kind().is_some()),
     ];
     let settings = SETTINGS[0]
         .settings
@@ -165,6 +210,7 @@ struct Look {
     edge_array: EdgeArray,
     gap: f64,
     steps: Steps,
+    copies: Option<Layout>,
     shapes: constraints::ShapeWays,
     constraints: usize,
     constraints_used: bool,
@@ -186,10 +232,39 @@ fn look() -> Look {
         edge_array: array.edge,
         gap: options.gap,
         steps: options.steps,
+        copies: array_tool::placed_layout(),
         shapes,
         constraints: constraints::made().len(),
         constraints_used: constraints::is_used(),
     }
+}
+
+/// The kinds of patterns, which have different rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Row,
+    Grid,
+    Ring,
+}
+
+impl Kind {
+    fn of(layout: &Layout) -> Self {
+        match layout.pattern {
+            Pattern::Row(_) => Self::Row,
+            Pattern::Grid(_) => Self::Grid,
+            Pattern::Ring(_) => Self::Ring,
+        }
+    }
+}
+
+/// The kind of copies laid out in the Copy submode; `None`: there are none (or not there).
+fn in_array_kind() -> Option<Kind> {
+    array_tool::placed_layout().map(|layout| Kind::of(&layout))
+}
+
+/// Whether the copies laid out have `handle`.
+fn has(handle: Handle) -> bool {
+    array_tool::placed_layout().is_some_and(|layout| layout.value(handle).is_some())
 }
 
 fn in_constraints() -> bool {
@@ -252,7 +327,11 @@ pub unsafe fn after_tick(editor: *mut UObjectBase) {
     }
     // Rows that show or not: listed again.
     let constraints_shown = |look: &Look| look.constraints > 0;
-    if before.submode != now.submode || constraints_shown(&before) != constraints_shown(&now) {
+    let copies = |look: &Look| look.copies.as_ref().map(Kind::of);
+    if before.submode != now.submode
+        || constraints_shown(&before) != constraints_shown(&now)
+        || copies(&before) != copies(&now)
+    {
         editor_modes::refresh_panel();
         return;
     }
@@ -342,6 +421,31 @@ static USE_CONSTRAINTS: Switch = Switch {
     set: constraints::set_used,
 };
 
+/// Buttons making the copies laid out or dropping them: none stays chosen.
+struct CopyButtons;
+
+static COPY_BUTTONS: CopyButtons = CopyButtons;
+
+impl List for CopyButtons {
+    fn items(&self) -> Vec<String> {
+        vec!["Make copies".into(), "Cancel".into()]
+    }
+
+    fn chosen(&self) -> usize {
+        2
+    }
+
+    fn choose(&self, index: usize) -> bool {
+        // Done at the editor's next tick.
+        array_tool::ask(match index {
+            0 => Ask::Make,
+            1 => Ask::Drop,
+            _ => return false,
+        });
+        true
+    }
+}
+
 /// Buttons taking constraints away: none stays chosen (the chosen index is past them).
 struct ConstraintButtons;
 
@@ -403,6 +507,126 @@ fn capitalized(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A value of the copies laid out: a handle's (without any, what the next ones start with).
+struct HandleNumber {
+    handle: Handle,
+    without: fn(&array_tool::Options) -> f64,
+    /// Sets what the next ones start with.
+    prepare: fn(&mut array_tool::Options, f64),
+    range: (f32, f32),
+    limit: (f32, f32),
+    unit: Unit,
+}
+
+const MOST: f32 = MOST_COPIES as f32;
+
+const fn count_of(index: usize) -> HandleNumber {
+    HandleNumber {
+        handle: Handle::End(index),
+        without: |_| 0.0,
+        prepare: |_, _| {},
+        range: (1.0, 20.0),
+        limit: (0.0, MOST),
+        unit: Unit::Integer,
+    }
+}
+
+const fn gap_of(index: usize) -> HandleNumber {
+    HandleNumber {
+        handle: Handle::Gap(index),
+        without: |options| options.gap,
+        prepare: |options, gap| options.gap = gap,
+        range: (-100.0, 500.0),
+        limit: (-10_000.0, 10_000.0),
+        unit: Unit::Distance,
+    }
+}
+
+static COUNT: HandleNumber = count_of(0);
+static COUNT_ACROSS: HandleNumber = count_of(1);
+static GAP: HandleNumber = gap_of(0);
+static GAP_ACROSS: HandleNumber = gap_of(1);
+
+static RING_ANGLE: HandleNumber = HandleNumber {
+    handle: Handle::Gap(0),
+    without: |_| 0.0,
+    prepare: |_, _| {},
+    range: (-180.0, 180.0),
+    limit: (-180.0, 180.0),
+    unit: Unit::Angle,
+};
+
+static RING_RADIUS: HandleNumber = HandleNumber {
+    handle: Handle::Center,
+    without: |_| 0.0,
+    prepare: |_, _| {},
+    range: (0.0, 1000.0),
+    limit: (0.0, 100_000.0),
+    unit: Unit::Distance,
+};
+
+static RISE: HandleNumber = HandleNumber {
+    handle: Handle::Rise,
+    without: |options| options.steps.rise,
+    prepare: |options, rise| options.steps.rise = rise,
+    range: (-200.0, 200.0),
+    limit: (-10_000.0, 10_000.0),
+    unit: Unit::Distance,
+};
+
+static TWIST: HandleNumber = HandleNumber {
+    handle: Handle::Twist,
+    without: |options| options.steps.twist,
+    prepare: |options, twist| options.steps.twist = twist,
+    range: (-180.0, 180.0),
+    limit: (-360.0, 360.0),
+    unit: Unit::Angle,
+};
+
+impl Number for HandleNumber {
+    fn values(&self) -> Vec<f32> {
+        let value = match array_tool::placed_layout().and_then(|layout| layout.value(self.handle)) {
+            Some(HandleValue::Count(count)) => count as f64,
+            Some(HandleValue::Length(value) | HandleValue::Angle(value)) => value,
+            None => (self.without)(&array_tool::options()),
+        };
+        vec![value as f32]
+    }
+
+    fn set_values(&self, values: &[f32]) {
+        let Some(&value) = values.first() else {
+            return;
+        };
+        let (low, high) = self.limit;
+        let value = f64::from(value.clamp(low, high));
+        if array_tool::placed_layout().is_some() {
+            array_tool::set_value(
+                self.handle,
+                match self.unit {
+                    Unit::Integer => HandleValue::Count(value.round() as usize),
+                    Unit::Angle => HandleValue::Angle(value),
+                    _ => HandleValue::Length(value),
+                },
+            );
+        } else {
+            array_tool::change_options(|options| (self.prepare)(options, value));
+        }
+        changed_by_panel();
+    }
+
+    fn range(&self) -> (f32, f32) {
+        self.range
+    }
+
+    fn limit(&self) -> (f32, f32) {
+        self.limit
+    }
+
+    fn unit(&self) -> Unit {
+        self.unit
+    }
+}
+
 /// One of the arrays' options.
 struct ArrayNumber {
     get: fn(&array_tool::Options) -> f64,
@@ -411,30 +635,6 @@ struct ArrayNumber {
     limit: (f32, f32),
     unit: Unit,
 }
-
-static GAP: ArrayNumber = ArrayNumber {
-    get: |options| options.gap,
-    set: |options, value| options.gap = value,
-    range: (-100.0, 500.0),
-    limit: (-10_000.0, 10_000.0),
-    unit: Unit::Distance,
-};
-
-static RISE: ArrayNumber = ArrayNumber {
-    get: |options| options.steps.rise,
-    set: |options, value| options.steps.rise = value,
-    range: (-200.0, 200.0),
-    limit: (-10_000.0, 10_000.0),
-    unit: Unit::Distance,
-};
-
-static TWIST: ArrayNumber = ArrayNumber {
-    get: |options| options.steps.twist,
-    set: |options, value| options.steps.twist = value,
-    range: (-180.0, 180.0),
-    limit: (-360.0, 360.0),
-    unit: Unit::Angle,
-};
 
 static GROW: ArrayNumber = ArrayNumber {
     get: |options| options.steps.grow,

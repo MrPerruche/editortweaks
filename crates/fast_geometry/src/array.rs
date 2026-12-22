@@ -352,8 +352,8 @@ pub fn between(from: Vec3, to: Vec3) -> [f64; 4] {
 }
 
 /// How copies change step by step, by their [`Placement::step`]: each step rises `rise` cm along
-/// `axis` and twists `twist` degrees about it (through the copy's own middle), and grows by `grow`
-/// of the original's size (0.1: 10 % bigger each step; never below a tenth of it).
+/// one direction and twists `twist` degrees about another (through the copy's own middle), and grows
+/// by `grow` of the original's size (0.1: 10 % bigger each step; never below a tenth of it).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Steps {
     pub rise: f64,
@@ -366,9 +366,10 @@ impl Steps {
         self.rise == 0.0 && self.twist == 0.0 && self.grow == 0.0
     }
 
-    /// `copies` changed step by step: the twist turns each copy about the line along `axis` through
-    /// its own middle (`center`, the original's middle, where it goes), the rise shifts it.
-    pub fn apply(&self, copies: &mut [Placement], axis: Vec3, center: Vec3) {
+    /// `copies` changed step by step: the twist turns each copy about the line along `twist` through
+    /// its own middle (`center`, the original's middle, where it goes), the rise shifts it along
+    /// `rise` (both of length 1).
+    pub fn apply(&self, copies: &mut [Placement], rise: Vec3, twist: Vec3, center: Vec3) {
         if self.is_none() {
             return;
         }
@@ -376,14 +377,14 @@ impl Steps {
             let steps = f64::from(copy.step);
             let middle = copy.point(center, center);
             if self.twist != 0.0 {
-                let twist = about(copy.direction(axis), self.twist * steps);
+                let twist = about(copy.direction(twist), self.twist * steps);
                 // Turned about its middle where it is: the pivot moves there, the rest follows.
                 let rotation = then(copy.rotation, twist);
                 let placed = add(rotate(rotation, sub(center, copy.pivot)), copy.pivot);
                 copy.offset = sub(middle, placed);
                 copy.rotation = rotation;
             }
-            copy.offset = add(copy.offset, scale(axis, self.rise * steps));
+            copy.offset = add(copy.offset, scale(rise, self.rise * steps));
             copy.scale = (1.0 + self.grow * steps).max(0.1);
         }
     }
@@ -544,7 +545,7 @@ mod tests {
             rise: 5.0,
             ..Steps::default()
         };
-        steps.apply(&mut copies, Z, [10.0, 0.0, 0.0]);
+        steps.apply(&mut copies, Z, Z, [10.0, 0.0, 0.0]);
         let point = [10.0, 0.0, 0.0];
         assert!(close(copies[0].point(point, point), [0.0, 10.0, 5.0]));
         assert!(close(copies[3].point(point, point), [10.0, 0.0, 20.0]));
@@ -558,7 +559,7 @@ mod tests {
             twist: 90.0,
             ..Steps::default()
         };
-        steps.apply(&mut copies, X, center);
+        steps.apply(&mut copies, X, X, center);
         // Middles stay on the row.
         assert!(close(copies[0].point(center, center), [10.0, 0.0, 0.0]));
         assert!(close(copies[1].point(center, center), [20.0, 0.0, 0.0]));
@@ -575,7 +576,7 @@ mod tests {
             grow: 0.5,
             ..Steps::default()
         };
-        steps.apply(&mut copies, X, center);
+        steps.apply(&mut copies, X, X, center);
         assert_eq!(copies[1].scale, 2.0);
         // A point 1 above the middle is 2 above the second copy's.
         assert!(close(
@@ -587,7 +588,7 @@ mod tests {
             grow: -0.5,
             ..Steps::default()
         }
-        .apply(&mut shrinking, X, center);
+        .apply(&mut shrinking, X, X, center);
         assert!(shrinking.iter().all(|copy| copy.scale >= 0.1));
     }
 

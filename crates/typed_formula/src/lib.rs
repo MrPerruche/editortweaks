@@ -72,12 +72,19 @@ pub fn typed_angle(text: &str, now: f64) -> Option<f64> {
     typed_value(text, DEGREE, now, Signs::Absolute)
 }
 
+/// The offset that a typed text asks for, `now` being the offset now, in the unit `unit`: read like
+/// [`typed_length`], but it may be negative, so a leading `+` or `-` is the number's sign as for
+/// [`typed_angle`]. `None` for unreadable text or a result that isn't finite.
+pub fn typed_offset(text: &str, unit: &str, now: f64) -> Option<f64> {
+    typed_value(text, unit, now, Signs::Absolute)
+}
+
 /// What a leading `+` or `-` means in a typed value.
 #[derive(Clone, Copy, PartialEq)]
 enum Signs {
     /// Adds to the value now, or takes from it (lengths: they can't be negative).
     Relative,
-    /// The number's sign (angles).
+    /// The number's sign (angles, offsets).
     Absolute,
 }
 
@@ -379,6 +386,14 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_offset_may_be_negative_and_its_sign_is_its_own() {
+        assert_eq!(typed_offset("-20 cm", "cm", 50.0), Some(-20.0));
+        assert_eq!(typed_offset("+=5", "cm", -20.0), Some(-15.0));
+        assert_eq!(typed_offset("x*2", "", -3.0), Some(-6.0));
+        assert_eq!(typed_offset("", "cm", 1.0), None);
+    }
 
     #[test]
     fn unit_sizes_are_exact() {

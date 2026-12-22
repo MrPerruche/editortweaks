@@ -114,12 +114,12 @@ pub static NEXT_WAY: Keybind = Keybind::new(
     &["Ctrl+MouseScrollUp"],
 );
 
-/// While laying copies out in Fast Edit's Copy/Array: a wider gap between them (rows, grids), or
+/// While laying copies out in Fast Edit's Copy: a wider gap between them (rows, grids), or
 /// more of them (spreads, rings). The game doesn't zoom with it meanwhile.
 pub static ARRAY_MORE: Keybind = Keybind::new(
     "EditorTweaks_ArrayMore",
     "Array: more",
-    "While dragging copies out in Fast Edit's Copy/Array: a wider gap between them (rows and grids), or one more (spreads and rings).",
+    "While dragging copies out in Fast Edit's Copy: a wider gap between them (rows and grids), or one more (spreads and rings). While dragging the gap's handle: one more.",
     &["MouseScrollUp"],
 );
 
@@ -127,7 +127,7 @@ pub static ARRAY_MORE: Keybind = Keybind::new(
 pub static ARRAY_FEWER: Keybind = Keybind::new(
     "EditorTweaks_ArrayFewer",
     "Array: less",
-    "While dragging copies out in Fast Edit's Copy/Array: a narrower gap between them (rows and grids, down to overlapping), or one fewer (spreads and rings).",
+    "While dragging copies out in Fast Edit's Copy: a narrower gap between them (rows and grids, down to overlapping), or one fewer (spreads and rings).",
     &["MouseScrollDown"],
 );
 
@@ -213,7 +213,7 @@ pub static CLEAR_LINE: Keybind = Keybind::new(
 pub static TYPE_LENGTH: Keybind = Keybind::new(
     "EditorTweaks_TypeLength",
     "Type length",
-    "Press to type an exact length, then Enter (Escape cancels; math like the sliders', x is the length now; start with + or - to add or take away): the size of the brick's face under the mouse while fast editing, or of the face just resized (for a few seconds); while fast editing moved bricks, the length of the line placed when one of its points is on the moved bricks (they slide along it), or right after turning them about the line, the angle they turned (in degrees).",
+    "Press to type an exact length, then Enter (Escape cancels; math like the sliders', x is the length now; start with + or - to add or take away): the size of the brick's face under the mouse while fast editing, or of the face just resized (for a few seconds); while fast editing moved bricks, the length of the line placed when one of its points is on the moved bricks (they slide along it), or right after turning them about the line, the angle they turned (in degrees); in Fast Edit's Copy, the value of the handle under the mouse, or elsewhere it makes the copies laid out.",
     &["Enter"],
 );
 

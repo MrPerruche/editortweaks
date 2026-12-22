@@ -16,6 +16,9 @@
 //! the size of a brick's face, the one hovered or just dragged. When the key can't type anything
 //! there, a press tells that (see [`take_refused`]) and opens nothing.
 //!
+//! In the Copy submode, the value of the handle under the mouse is typed; elsewhere the key makes the
+//! copies laid out, and Escape drops them ([`take_asked`]).
+//!
 //! How: keys reach this before the game and the keybinds do (`UPlayerInput::InputKey`, hooked by
 //! `click_swap`, which calls [`key`] through `brick_resize::typed_key`). The key's press opens the
 //! box and is taken, with its release, so the game doesn't act on it (Enter opens the chat in a
@@ -28,6 +31,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 
+use super::array_tool::Ask;
 use crate::features::keybinds;
 use crate::game::player_input;
 use crate::platform::keyboard;
@@ -42,6 +46,8 @@ pub enum Ready {
     Refused,
     /// Opens the box.
     Yes,
+    /// Makes the copies laid out (see `super::array_tool`).
+    Make,
 }
 
 /// How the text box closed (told by `super::line_label`, which shows it).
@@ -65,6 +71,10 @@ struct Typing {
     cancelled: bool,
     /// Escape reached the game while the box was open, for the box to close.
     escaped: bool,
+    /// Whether Escape drops something while the box isn't open (copies laid out).
+    droppable: bool,
+    /// The key was pressed to make the copies, or Escape to drop them, for the tick to do.
+    asked: Option<Ask>,
     /// For each virtual key: whether its press was taken, so that its release is too.
     taken: [bool; 256],
 }
@@ -76,6 +86,8 @@ static TYPING: Mutex<Typing> = Mutex::new(Typing {
     refused: false,
     cancelled: false,
     escaped: false,
+    droppable: false,
+    asked: None,
     taken: [false; 256],
 });
 
@@ -93,11 +105,25 @@ pub fn set_ready(ready: Ready) {
     }
 }
 
+/// Tells whether Escape drops something while the box isn't open.
+pub fn set_droppable(droppable: bool) {
+    let mut typing = typing();
+    typing.droppable = droppable;
+    if !droppable {
+        typing.asked = None;
+    }
+}
+
+/// What the keys asked for the copies laid out, since last asked.
+pub fn take_asked() -> Option<Ask> {
+    typing().asked.take()
+}
+
 /// Whether keys may be taken: a press of the key does something, the box is open, or a key's
 /// release is awaited.
 pub fn is_listening() -> bool {
     let typing = typing();
-    typing.ready != Ready::No || typing.open || typing.taken.contains(&true)
+    typing.ready != Ready::No || typing.open || typing.droppable || typing.taken.contains(&true)
 }
 
 /// Whether the box is open.
@@ -173,11 +199,18 @@ pub fn key(name: &str, event: i32) -> bool {
             if opens {
                 match typing.ready {
                     Ready::Yes => typing.open = true,
+                    Ready::Make => typing.asked = Some(Ask::Make),
                     _ => typing.refused = true,
                 }
             }
-            opens
+            let drops = typing.droppable && virtual_key == VK_ESCAPE;
+            if drops {
+                typing.asked = Some(Ask::Drop);
+            }
+            opens || drops
         }
+        // Held since a press taken.
+        player_input::REPEAT => typing.taken[index],
         _ => false,
     };
     if taken {

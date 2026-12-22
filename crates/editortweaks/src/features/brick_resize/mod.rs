@@ -210,7 +210,7 @@ use crate::math;
 use crate::platform::keyboard;
 use crate::prelude::*;
 
-use array_tool::ArrayTool;
+use array_tool::{ArrayTool, Released};
 use bridge_tool::{Anchor, BridgeTool, Clicked};
 use draw::{Drawing, Palette, PixelSize};
 use face_mesh::FaceMeshes;
@@ -493,7 +493,7 @@ fn after_tick(editor: *mut UObjectBase, _delta: f32) {
     if let Some((batch, copied)) = array {
         // SAFETY: `editor` is the live editor ticking, on the game thread; no lock held.
         if let Some(made) = unsafe { copies::make(game, editor, &batch) } {
-            LOG_ARRAY.call_once(|| log!("array made: {} bricks", made.len()));
+            LOG_ARRAY.call_once(|| log!("copies made: {} bricks", made.len()));
             // What was copied and its copies, to copy them all with the next drag.
             editor_modes::request(Request::Select {
                 objects: copied.into_iter().chain(made).collect(),
@@ -710,6 +710,7 @@ fn take_movement(movement: &Movement) -> Handling {
         drag.pointer.moved(moved);
         return Handling::Take;
     }
+    state.array.mouse_moved(moved);
     if let Some(press) = &mut state.move_press {
         press.pointer.moved(moved);
         return Handling::Take;
@@ -1070,8 +1071,11 @@ struct State {
     /// taken (then so is its release).
     bridge: BridgeTool,
     tool_pressed: bool,
-    /// The Copy submode (see [`array_tool`]).
+    /// The Copy submode (see [`array_tool`]), and the mouse while copies are laid out.
     array: ArrayTool,
+    placed_view: Option<View>,
+    /// Where the mouse was last over the view (screen pixels).
+    last_mouse: Option<[f32; 2]>,
     /// Whether [`keybinds::FAST_EDIT_SELECT`] was held at the last frame.
     select_held: bool,
     /// [`CHANGES`] when the scene was gathered.
@@ -1195,6 +1199,8 @@ impl State {
             bridge: BridgeTool::new(),
             tool_pressed: false,
             array: ArrayTool::new(),
+            placed_view: None,
+            last_mouse: None,
             select_held: false,
             seen_changes: 0,
             last_click: None,
@@ -1213,7 +1219,7 @@ impl State {
         let held = is_fast_editing();
         if !held
             && self.drag.is_none()
-            && self.array.drag.is_none()
+            && self.array.is_idle()
             && self.scene.is_none()
             && !self.drawn
             && !self.outlined
@@ -1234,11 +1240,12 @@ impl State {
             // Another editor: that one is gone or not ticking; drop the drag.
             self.drag = None;
         }
-        if let Some(drag) = &self.array.drag
-            && (!drag.editor.is(editor) || !held || editor_modes::submode() != Submode::Array)
+        if !self.array.is_idle()
+            && (!held || editor_modes::submode() != Submode::Array || !self.array.is_of(editor))
         {
             self.array.cancel();
         }
+        self.array.do_asked();
         // SAFETY: per the contract.
         unsafe {
             if self.drag.is_none() && self.array.drag.is_none() {
@@ -1247,8 +1254,15 @@ impl State {
                 let wanted = if held { wanted(game, editor) } else { None };
                 let changes = CHANGES.load(Ordering::Relaxed);
                 let changed = changes != self.seen_changes;
+                let mut check_copied = false;
                 self.seen_changes = changes;
                 if wanted != self.gathered || changed {
+                    // What's copied may have changed.
+                    let gathers = matches!(wanted, Some(Gathered::Editing));
+                    check_copied = !self.array.is_idle() && gathers;
+                    if !gathers {
+                        self.array.cancel();
+                    }
                     self.hover = None;
                     self.curve_hover = None;
                     self.slide_from = None;
@@ -1263,6 +1277,13 @@ impl State {
                 {
                     let spinners = self.spinner_models.get_or_insert_with(Default::default);
                     self.scene = Some(gather(game, editor, wanted, spinners));
+                }
+                if check_copied
+                    && let Some(scene) = &self.scene
+                    && !self.array.is_as_left(scene)
+                {
+                    log!("the copies laid out are dropped: what they copy changed");
+                    self.array.cancel();
                 }
                 self.gathered = wanted;
                 self.find_chain(game);
@@ -1304,6 +1325,7 @@ impl State {
             let cursor = (!controller.is_null())
                 .then(|| game.viewport.mouse(controller))
                 .flatten();
+            self.last_mouse = cursor.or(self.last_mouse);
             let view = match vehicle {
                 Some(vehicle) if !controller.is_null() => {
                     let mouse = match (&mut self.drag, &self.move_press) {
@@ -1315,6 +1337,8 @@ impl State {
                         (Some(drag), _) => Some(drag.pointer.point(cursor)),
                         // Where it was pressed, until the move's drag starts there.
                         (None, Some(press)) => Some(press.pointer.start()),
+                        // Copies laid out still show with the mouse off the view (in the panel).
+                        (None, None) if self.array.is_placed() => cursor.or(self.last_mouse),
                         (None, None) => cursor,
                     };
                     mouse.and_then(|mouse| view(game, controller, mouse, &vehicle))
@@ -1324,7 +1348,7 @@ impl State {
             if self.array.drag.is_some() {
                 if !keyboard::is_mouse_button_down() {
                     // The release went elsewhere (another window).
-                    self.array.release();
+                    self.release_array(game);
                 } else if let (Some(view), Some(scene)) = (&view, &self.scene) {
                     self.array.follow(scene, view, self.on_models);
                 }
@@ -1337,6 +1361,13 @@ impl State {
                 } else if let Some(view) = &view {
                     self.follow(game, editor, view);
                 }
+            } else if self.array.is_placed() {
+                // Only the handles are pointed at: a click elsewhere makes the copies.
+                let pointed = view.as_ref().filter(|_| cursor.is_some() && !camera_moves);
+                self.array.point(pointed);
+                self.placed_view = view;
+                self.hover = None;
+                self.curve_hover = None;
             } else if let Some(view) = &view
                 && !camera_moves
             {
@@ -1368,6 +1399,7 @@ impl State {
                 game,
                 controller,
                 vehicle.as_ref(),
+                view.as_ref(),
                 show_line && view.is_some(),
             );
             self.draw(game, editor, controller, view.as_ref(), show_line);
@@ -1476,12 +1508,18 @@ impl State {
             typed_length::take_committed();
             self.typing_moves = moves;
         }
+        typed_length::set_droppable(!self.array.is_idle());
         // SAFETY: per the contract.
         unsafe {
             match wanted {
                 Some(Gathered::Moving { mode, now }) => {
                     self.face = None;
                     self.type_length(game, editor, mode, &now);
+                }
+                Some(Gathered::Editing) if editor_modes::submode() == Submode::Array => {
+                    self.face = None;
+                    self.forget_turn();
+                    self.type_copies();
                 }
                 Some(Gathered::Editing) if editor_modes::submode() != Submode::Resize => {
                     // Nothing to type there.
@@ -1503,6 +1541,45 @@ impl State {
         if !matches!(self.refused, Some(refusal) if refusal.since.elapsed() < REFUSAL_SHOWS) {
             self.refused = None;
         }
+    }
+
+    /// Typing the values of copies laid out (see [`array_tool`]): the type key over a handle types
+    /// its value, elsewhere it makes the copies; Escape drops them.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn type_copies(&mut self) {
+        match typed_length::take_asked() {
+            Some(array_tool::Ask::Make) if self.array.is_placed() => self.array.make(),
+            Some(array_tool::Ask::Drop) => self.array.cancel(),
+            _ => {}
+        }
+        typed_length::take_refused();
+        let committed = typed_length::take_committed();
+        if let (Some(text), Some(handle)) = (committed, self.array.typing)
+            && let Some(now) = array_tool::layout().and_then(|layout| layout.value(handle))
+        {
+            // SAFETY: per the contract.
+            match unsafe { array_tool::typed(&text, now) } {
+                Some(value) => array_tool::set_value(handle, value),
+                None => log!("typed copy value '{text}' isn't one"),
+            }
+        }
+        typed_length::take_cancelled();
+        let open = typed_length::is_open();
+        if !open {
+            self.array.typing = None;
+        } else if self.array.typing.is_none() {
+            // The box just opened over a handle.
+            self.array.typing = self.array.hover;
+        }
+        typed_length::set_ready(if !self.array.is_placed() {
+            Ready::No
+        } else if self.array.typing.is_some() || (!open && self.array.hover.is_some()) {
+            Ready::Yes
+        } else {
+            Ready::Make
+        });
     }
 
     /// Tells that a press of the type key couldn't type a length (see [`Refusal`]).
@@ -1827,6 +1904,7 @@ impl State {
         game: &Game,
         controller: *mut UObjectBase,
         vehicle: Option<&Frame>,
+        view: Option<&View>,
         show_line: bool,
     ) {
         let open = typed_length::is_open();
@@ -1899,11 +1977,15 @@ impl State {
         {
             measured.push(Segment::refusal(at, text.to_owned()));
         }
-        if let Some((at, told)) = self.array.told_at()
-            && !told.is_empty()
-        {
-            let mut shown = Segment::face([at, at], None);
-            shown.text = Some(told.to_owned());
+        for label in view.map_or_else(Vec::new, |view| self.array.labels(view)) {
+            let typed = open && self.array.typing == Some(label.handle);
+            let value = array_tool::layout().and_then(|layout| layout.value(label.handle));
+            // SAFETY: on the game thread.
+            let edit = value
+                .filter(|_| typed)
+                .map(|value| unsafe { array_tool::edit_text(value) });
+            let mut shown = Segment::face([label.at, label.at], edit);
+            shown.text = Some(label.text);
             shown.spot = line_label::Spot::Beside;
             measured.push(shown);
         }
@@ -2165,7 +2247,7 @@ impl State {
     ///
     /// # Safety
     /// Game thread only.
-    unsafe fn press_array(&mut self, game: &Game) -> bool {
+    unsafe fn press_array(&mut self, game: &Game, add: bool) -> bool {
         let (Some(scene), Some(hover)) = (&self.scene, self.hover) else {
             return false;
         };
@@ -2211,12 +2293,52 @@ impl State {
         };
         let started = self
             .array
-            .press(editor, grabbed, part, hover.point, group, &hover.view);
+            .press(editor, grabbed, part, hover.point, group, &hover.view, add);
         if started {
             LOG_ARRAY_DRAG.call_once(|| log!("laying copies out (Copy)"));
             self.face = None;
         }
         started
+    }
+
+    /// The button went up in the Copy submode: a click selects the brick, as in Select (with
+    /// Shift, adds it, or takes it out). Whether it was the submode's.
+    ///
+    /// # Safety
+    /// Game thread only.
+    unsafe fn release_array(&mut self, game: &Game) -> bool {
+        let Some(released) = self.array.release() else {
+            return false;
+        };
+        let Released::Clicked(object, add) = released else {
+            return true;
+        };
+        // SAFETY: per the contract.
+        let selected = unsafe { is_selected_object(game, &object) };
+        let others: Vec<WeakObject> = match &self.scene {
+            Some(scene) if add && selected => scene
+                .bricks()
+                .iter()
+                // SAFETY: per the contract.
+                .filter(|placed| placed.object != object && unsafe { is_selected(game, placed) })
+                .map(|placed| placed.object)
+                .collect(),
+            _ => Vec::new(),
+        };
+        editor_modes::request(if add && selected {
+            Request::Select {
+                objects: others,
+                add: false,
+                then_move: false,
+            }
+        } else {
+            Request::Select {
+                objects: vec![object],
+                add,
+                then_move: false,
+            }
+        });
+        true
     }
 
     /// In the Constraints submode, a click on the hovered brick's piece makes its shape, or takes it
@@ -2364,8 +2486,21 @@ impl State {
         }
         match submode {
             Submode::Move if editing => return self.press_to_move(add),
-            // SAFETY: per the contract.
-            Submode::Array if editing => return unsafe { self.press_array(game) },
+            Submode::Array if editing => {
+                if !self.array.is_placed() {
+                    // SAFETY: per the contract.
+                    return unsafe { self.press_array(game, add) };
+                }
+                // While a value is typed, the click only commits it.
+                if !typed_length::is_open()
+                    && let Some(view) = self.placed_view
+                {
+                    self.array.press_placed(&view);
+                }
+                // Its release too, if it made the copies.
+                self.tool_pressed = self.array.drag.is_none();
+                return true;
+            }
             Submode::Constraints if editing => return self.press_constraint(),
             Submode::Bridge if editing => {
                 self.tool_pressed = true;
@@ -2662,6 +2797,14 @@ impl State {
     /// and release are the line key's (see [`line_tool`]): the camera would capture the mouse.
     fn right_click(&mut self, click: Click) -> bool {
         let pressed = click == Click::Pressed;
+        if self.array.drag.is_some() {
+            return true;
+        }
+        if pressed {
+            self.array.right_pressed();
+        } else {
+            self.array.right_released();
+        }
         if let Some(drag) = &mut self.drag {
             if pressed {
                 drag.snapper.deeper();
@@ -2739,8 +2882,8 @@ impl State {
     /// # Safety
     /// Game thread only.
     unsafe fn release(&mut self, game: &Game) -> bool {
-        if self.array.drag.is_some() {
-            self.array.release();
+        // SAFETY: per the contract.
+        if unsafe { self.release_array(game) } {
             return true;
         }
         if core::mem::take(&mut self.tool_pressed) {
@@ -3348,7 +3491,7 @@ impl State {
         if let Some((frame, bounds)) = self.bridge.preview() {
             drawing.see_through_box(&frame, &bounds, draw::BRIDGE);
         }
-        self.array.draw(&mut drawing);
+        self.array.draw(&mut drawing, view);
         // The constraints made, faint while they're turned off.
         if is_fast_editing() {
             let pen = if constraints::is_used() {

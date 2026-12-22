@@ -19,6 +19,7 @@ use brickrust::ue::coreuobject::{EObjectFlags, UObjectBase};
 use brickrust::ue::fname::FName;
 use brickrust::ue::uclass::{UClass, UStruct};
 
+use crate::game::brick_border::BrickBorders;
 use crate::game::kismet::{self, Texts};
 use crate::game::reflection::{
     self, BoolField, BoolFunction, Function, Parameters, SingleCall, put, take,
@@ -48,6 +49,10 @@ pub struct ViewEdits {
     /// `Font.OutlineSettings.OutlineColor` (`FLinearColor`).
     color: usize,
     size: usize,
+    /// Its font's `FontObject` (`UObject*`) and `TypefaceFontName` (`FName`), and those of a
+    /// `UTextBlock`'s `Font` with its `Size`.
+    font: [usize; 2],
+    label_font: [usize; 3],
     outline: usize,
     outline_color: usize,
     /// `UCanvasPanelSlot::SetAlignment(FVector2D InAlignment)`, `SetAutoSize(bool InbAutoSize)`.
@@ -62,15 +67,17 @@ unsafe impl Sync for ViewEdits {}
 /// A text box of ours on the view's canvas.
 pub struct ViewEdit {
     widget: WeakObject,
+    /// The box it's in, or itself: what's on the canvas.
+    outer: WeakObject,
     slot: WeakObject,
     alignment: Option<[f32; 2]>,
     visible: bool,
 }
 
 impl ViewEdit {
-    /// Its widget, if it's still there.
+    /// Its widget on the canvas, if it's still there.
     pub fn widget(&self) -> Option<*mut UObjectBase> {
-        self.widget.get()
+        self.outer.get()
     }
 }
 
@@ -94,6 +101,12 @@ pub fn find() -> Result<ViewEdits, String> {
             .map_err(|reason| format!("EditableText: {reason}"))
     };
     let font_at = style_at + font_at;
+    // SAFETY: a live class found through reflection.
+    let text_block = unsafe { &(*class("TextBlock")?).ustruct } as *const UStruct;
+    let (label_at, _) = view_text::struct_field(text_block, "Font")?;
+    let font_object = field(font, "FontObject", "ObjectProperty", 8)?;
+    let typeface = field(font, "TypefaceFontName", "NameProperty", 8)?;
+    let font_size = field(font, "Size", "IntProperty", 4)?;
     Ok(ViewEdits {
         editable_text,
         set_text_value: set_text.parameter("InText", "TextProperty", text_size)?,
@@ -106,7 +119,13 @@ pub fn find() -> Result<ViewEdits, String> {
         select_all: reflection::bool_field(edit, "SelectAllTextWhenFocused")
             .map_err(|reason| format!("EditableText: {reason}"))?,
         color: style_at + color_at + field(slate_color, "SpecifiedColor", "StructProperty", 16)?,
-        size: font_at + field(font, "Size", "IntProperty", 4)?,
+        size: font_at + font_size,
+        font: [font_at + font_object, font_at + typeface],
+        label_font: [
+            label_at + font_object,
+            label_at + typeface,
+            label_at + font_size,
+        ],
         outline: font_at + outline_at + field(outline, "OutlineSize", "IntProperty", 4)?,
         outline_color: font_at + outline_at + field(outline, "OutlineColor", "StructProperty", 16)?,
         set_alignment: SingleCall::find(slot, "SetAlignment", "InAlignment", "StructProperty", 8)?,
@@ -116,7 +135,8 @@ pub fn find() -> Result<ViewEdits, String> {
 
 impl ViewEdits {
     /// A new, empty text box on `panel` (from [`ViewCanvas::panel`]) looking as `style` says,
-    /// hidden until shown.
+    /// hidden until shown; `boxed`: in a box like the game's panels, in the game's font (as
+    /// `ViewTexts::add_in_box`'s texts), with that padding around it.
     ///
     /// # Safety
     /// `panel` must be a live canvas panel of an editor widget. Game thread only.
@@ -125,6 +145,7 @@ impl ViewEdits {
         canvas: &ViewCanvas,
         panel: *mut UObjectBase,
         style: &Style,
+        boxed: Option<(&BrickBorders, [f32; 4])>,
     ) -> Option<ViewEdit> {
         // SAFETY: per the contract. The new text box is live and not yet drawn; its fields are
         // plain data written at their reflected offsets, inside it.
@@ -157,10 +178,20 @@ impl ViewEdits {
                 .cast::<[f32; 4]>()
                 .write_unaligned(style.outline_color);
             self.select_all.set(base, true);
-            let slot = canvas.add_widget(panel, widget, view_text::Z_ORDER)?;
+            let outer = match boxed {
+                Some((borders, padding)) => {
+                    self.take_font(canvas, borders, panel, base);
+                    // The box sets it off from the bricks.
+                    base.add(self.outline).cast::<i32>().write_unaligned(0);
+                    borders.make_box(canvas, panel, widget, padding)?
+                }
+                None => widget,
+            };
+            let slot = canvas.add_widget(panel, outer, view_text::Z_ORDER)?;
             self.set_auto_size.call(slot, true);
             Some(ViewEdit {
                 widget: WeakObject::new(widget),
+                outer: WeakObject::new(outer),
                 slot: WeakObject::new(slot),
                 alignment: None,
                 visible: false,
@@ -168,9 +199,45 @@ impl ViewEdits {
         }
     }
 
+    /// Gives the text box at `edit` the font of the game's texts in boxes, if that's known.
+    ///
+    /// # Safety
+    /// `panel` as for [`Self::add`], `edit` a live text box not drawn yet. Game thread only.
+    unsafe fn take_font(
+        &self,
+        canvas: &ViewCanvas,
+        borders: &BrickBorders,
+        panel: *mut UObjectBase,
+        edit: *mut u8,
+    ) {
+        // SAFETY: per the contract; the label made is live (nothing shows it: it's deleted with
+        // the next garbage collection). The fields are plain data at their reflected offsets: an
+        // object pointer the engine tracks as a property, a name and a number.
+        unsafe {
+            let Some((_, label)) = borders.make_label(canvas, panel, 0, [0.0; 4]) else {
+                return;
+            };
+            let label = label.cast::<u8>();
+            let [object, typeface, size] = self.label_font;
+            let font = label.add(object).cast::<*mut UObjectBase>().read();
+            let points = label.add(size).cast::<i32>().read();
+            if font.is_null() || points <= 0 {
+                return;
+            }
+            let [edit_object, edit_typeface] = self.font;
+            edit.add(edit_object).cast::<*mut UObjectBase>().write(font);
+            edit.add(edit_typeface)
+                .cast::<FName>()
+                .write_unaligned(label.add(typeface).cast::<FName>().read_unaligned());
+            edit.add(self.size).cast::<i32>().write_unaligned(points);
+        }
+    }
+
     /// Whether `edit` is still there.
     pub fn is_alive(&self, edit: &ViewEdit) -> bool {
-        edit.widget.get().is_some() && edit.slot.get().is_some()
+        [&edit.widget, &edit.outer, &edit.slot]
+            .into_iter()
+            .all(|object| object.get().is_some())
     }
 
     /// Makes `edit` hold `string`.
@@ -248,7 +315,7 @@ impl ViewEdits {
         position: [f32; 2],
         alignment: [f32; 2],
     ) {
-        let (Some(widget), Some(slot)) = (edit.widget.get(), edit.slot.get()) else {
+        let (Some(outer), Some(slot)) = (edit.outer.get(), edit.slot.get()) else {
             return;
         };
         // SAFETY: per the contract; both are live (`WeakObject::get`), the slot a canvas slot.
@@ -257,7 +324,7 @@ impl ViewEdits {
                 edit.alignment = Some(alignment);
                 self.set_alignment.call(slot, alignment);
             }
-            canvas.show_clickable_widget(widget, slot, position);
+            canvas.show_clickable_widget(outer, slot, position);
         }
         edit.visible = true;
     }
@@ -271,9 +338,9 @@ impl ViewEdits {
             return;
         }
         edit.visible = false;
-        if let Some(widget) = edit.widget.get() {
+        if let Some(outer) = edit.outer.get() {
             // SAFETY: per the contract; the widget is live (`WeakObject::get`).
-            unsafe { canvas.hide_widget(widget) };
+            unsafe { canvas.hide_widget(outer) };
         }
     }
 }
