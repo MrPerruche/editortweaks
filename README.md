@@ -7,6 +7,7 @@ A mod for Brick Rigs that extends the vehicle editor.
 - Build with up to 31 friends using coop building
 - Extrude, move, rotate and edit bricks in an instant using fast editing
 - Import images and 3D models as references, and export your vehicles as 3D models
+- Sort your vehicles into folders and pin your favorites in the vehicle menu
 - Better sliders with close to no limits and higher precision
 - New and improved previews of brick behaviors (guns etc.)
 - Drag select, colored studs and more

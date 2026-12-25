@@ -1,4 +1,4 @@
-# FULL FEATURE LIST OF EDITOR TWEAKS 0.1.1
+# FULL FEATURE LIST OF EDITOR TWEAKS 0.2.0
 
 ## Coop Building
 Host your editor session at any time, and let up to 31 other friends build with you
@@ -8,7 +8,7 @@ Host your editor session at any time, and let up to 31 other friends build with 
 - Has its own auto save behavior:
   - On top of vanilla behavior, the vehicle is auto saved when leaving the editor / game ;
   - Has its own auto save, which saves every time a session starts (in order to fix griefing).
-- Shows each player's camera & selection live ;
+- Shows each player's camera & selection live (marker and sphere size are configurable) ;
 
 ## Fast Editing
 Fast Editing is a powerful feature which is meant to make working with scalables and spinners way easier and faster.
@@ -30,6 +30,16 @@ Fast Editing is a powerful feature which is meant to make working with scalables
 - Copy a brick's looks with `Middle Mouse Button` (Keybind: `Copy brick looks`) and a brick's full properties with `CTRL + Middle Mouse Button` (Keybind: `Copy brick properties`) ;
 - Customizable behavior in Editor Tweaks' config.
 
+## Vehicle Menu
+- Sort your local and subscribed vehicles into folders (and folders in folders)
+  - Create, rename, delete and pin folders ; deleting a folder never deletes its vehicles ;
+  - Drag vehicles and folders onto folders to move them, also across pages ;
+  - Folders are only saved on your computer: your vehicles' files don't move.
+- Pin vehicles and folders to always list them first ;
+- Navigation bar with back, forward, up, and the path of the current folder ;
+- 4 ways to list folders (`Vehicle folders`, in the vehicle menu itself), including the game's own list ;
+- When editing a server's vehicle whitelist, `Select all` and `Unselect all` pick or unpick every vehicle of the selected folder.
+
 ## User Interface
 - Slider property limits are increased to the highest reasonable value. *See APPENDIX 1* ;
 - Out of vanilla bounds sliders / illegal values are highlighted / painted red respectively ;
@@ -38,7 +48,7 @@ Fast Editing is a powerful feature which is meant to make working with scalables
 - Can now use `x` and `X` in sliders to use this brick's value and this slider's value respectively ;
 - Use `ALT` to increase / decrease slider values over time (Keybind: `Value scrubbing`) ;
 - All 3 scale axis are available for thruster bricks ;
-- Many bricks whose names were identical to others were renamed ;
+- Many bricks whose names were identical to others were renamed (`Distinct brick names` in the settings) ;
 - Tells you at start when a newer version is out (`Check for updates` in the settings).
 
 ## Behavior Previews
@@ -62,7 +72,12 @@ Fast Editing is a powerful feature which is meant to make working with scalables
   - Can pan around using `SHIFT Right click` (Keybind: `Pan view`) in orthographic view.
 - Teleport the camera to a camera brick's view (unbound, Keybind: `Go to camera view`);
 - Increased camera speed range ;
-- Can disable lightning.
+- Can disable lightning ;
+- Axis gizmo in the corner of the view: click an axis to look along it (`Axis gizmo` in the settings) ;
+- Save your vehicle and copy its `.brv` file to paste it anywhere, eg. Discord (File menu, Keybind: `Save and copy .brv`) ;
+- Add any `.brv` file on your computer to the current vehicle (File menu, Keybind: `Import .brv file`) ;
+- Match setting `Vehicle auto-removal delay` can go down to 1 second ;
+- Hold the camera key while driving to switch between third person and your last camera, like before 1.11 (`Hold for third person` in the settings, off by default).
 
 ## Selection
 - Drag select by selecting an area while holding `CTRL` (Keybind: `Drag select`) ;
@@ -72,7 +87,7 @@ Fast Editing is a powerful feature which is meant to make working with scalables
 
 ## View modes
 Many view modes were added & modified:
-- `Physics`: Added Center of Lift, Thrust, Drag, and Lift & Drag force arrows *See APPENDIX 3* ;
+- `Physics`: Added Center of Lift, Thrust, Drag, and Lift & Drag force arrows, and how much weight the lift holds up with the stall speed *See APPENDIX 3* ;
 - `Connections`: Color each group of connected bricks differently ;
 - `Mirror`: Shows what Brick Rigs consider "mirrored". Green is mirrored, orange shows different properties, and gray dots means centered ;
 - `Duplicates`: Highlights bricks with duplicates using shades of pink to red ;
